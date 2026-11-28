@@ -428,5 +428,9 @@ OMEMO2 latency: both clients now keep background fingerprint key fetching outsid
 foreground ratchet work. Peer/cache lifecycle fences, explicit refresh, orphan
 bundle recovery, block/trust checks and encrypted-only fallback remain. Android
 also indexes scoped reply IDs and paged media metadata to remove the database
-contention observed beside encryption. Deployment and final packaged-runtime
-verification of these changes are still pending.
+contention observed beside encryption. Both send paths first try validated,
+unblocked stored ratchets, retain verified device lists across restarts, refresh
+in the background and permit one fresh-key encryption retry before transmission.
+Unknown sessions, explicit blocks and own-device discovery remain enforced.
+Native/server, interoperability and migration regressions pass; physical-device
+sending timings remain a user acceptance check.

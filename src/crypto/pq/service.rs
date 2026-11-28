@@ -141,7 +141,7 @@ impl Handle {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("PQ crypto runtime");
             runtime.block_on(async move {
                 let worker = Worker { owner, generation, network, events, root: lifecycle::root(), local: None,
-                    online: false, ready: false, publication_pending: false, bundles: BTreeMap::new(), lists: BTreeMap::new() };
+                    online: false, ready: false, publication_pending: false, bundles: BTreeMap::new(), refresh_required: BTreeSet::new(), lists: BTreeMap::new() };
                 tokio::select! { _ = stopped => {}, _ = worker.run(requests,frames,preview,review_results) => {} }
             });
         }).expect("PQ crypto worker");
@@ -244,6 +244,7 @@ struct Worker {
     publication_pending: bool,
     bundles: BTreeMap<(String, u32), (Instant, Option<Bundle>)>,
     lists: BTreeMap<String, (Instant, BTreeSet<u32>)>,
+    refresh_required: BTreeSet<String>,
 }
 fn archive(frame: &Frame) -> Option<(&str, &str)> {
     frame
@@ -361,6 +362,7 @@ impl Worker {
                     let mut pending_reviews = BTreeMap::<String, Request>::new();
                     let mut review_revisions = BTreeMap::<String,u64>::new();
                     let mut review_revision = 0u64;
+                    let mut background_refresh = BTreeMap::<String,Instant>::new();
                     loop { tokio::select! { biased;
                         _ = recovery.tick(), if worker.online && worker.local.is_none() => { if crate::crypto::vault::unlocked().await { worker.process(Request::Online(true)).await; } },
                         request = requests.recv() => {
@@ -376,8 +378,20 @@ impl Worker {
                             if matches!(request, Request::Online(_)) { reviews.abort_all();pending_reviews.clear();review_revisions.clear(); }
                             if let Request::DiscoveryReady(ref fetched)=request {
                                 if review_revisions.get(&fetched.conversation)!=Some(&fetched.revision) {continue;}
+                                review_revisions.remove(&fetched.conversation);
                             }
+                            let refresh=worker.refresh_after_send(&request);
                             worker.process(request).await;
+                            if let Some(refresh)=refresh {
+                                let peer=review_peer(&refresh).unwrap().to_owned();
+                                if !review_revisions.contains_key(&peer) && background_refresh.get(&peer).is_none_or(|last|last.elapsed()>=Duration::from_secs(60)) {
+                                    if background_refresh.len()>=256 {background_refresh.clear();}
+                                    background_refresh.insert(peer.clone(),Instant::now());
+                                    review_revision=review_revision.wrapping_add(1);
+                                    review_revisions.insert(peer.clone(),review_revision);
+                                    pending_reviews.insert(peer,refresh);
+                                }
+                            }
                         },
                         _ = reviews.join_next(), if !reviews.is_empty() => {},
                         _ = std::future::ready(()), if !pending_reviews.is_empty() && reviews.len()<4 => {
@@ -402,6 +416,22 @@ impl Worker {
                     }}
     }
 
+    fn refresh_after_send(&self, request: &Request) -> Option<Request> {
+        if !self.ready {return None;}
+        match request {
+            Request::Send{peer,..}|Request::Probe{peer,..} => {
+                if [peer.as_str(),self.owner.as_str()].iter().any(|peer|self.lists.get(*peer).is_none_or(|(time,_)|time.elapsed()>=Duration::from_secs(60))) {
+                    Some(Request::Review(peer.clone()))
+                } else {None}
+            }
+            Request::SendRoom{recipients,..}|Request::ProbeRoom{recipients,..} => {
+                if recipients.members.keys().any(|peer|self.lists.get(peer).is_none_or(|(time,_)|time.elapsed()>=Duration::from_secs(60))) {
+                    Some(Request::ReviewRoom{peer:recipients.room.clone(),members:recipients.members.keys().cloned().collect()})
+                } else {None}
+            }
+            _=>None,
+        }
+    }
     fn emit(&self, event: BackendEvent) {
         let _ = self
             .events
@@ -483,6 +513,7 @@ impl Worker {
             Ok(peers)=>peers,
             Err(error)=>{
                 for peer in fetched.before.keys() {
+                    self.refresh_required.insert(peer.clone());
                     self.bundles.retain(|(address,_),_|address!=peer);
                     self.lists.remove(peer);
                 }
@@ -492,6 +523,7 @@ impl Worker {
         let mut devices=Vec::new();
         for found in peers {
             if self.lists.len()>=256 && !self.lists.contains_key(&found.peer) {self.lists.clear();}
+            self.remember_devices(&found.peer,&found.ids)?;
             self.lists.insert(found.peer.clone(),(fetched.started,found.ids));
             let blind=self.blind(&found.peer,Some(&fetched.conversation))?;
             for (id,bundle) in found.bundles {
@@ -501,6 +533,7 @@ impl Worker {
                 if self.bundles.len()>=1024 {self.bundles.clear();}
                 self.bundles.insert((found.peer.clone(),id),(fetched.started,bundle));
             }
+            self.refresh_required.remove(&found.peer);
             devices.extend(self.reviews(&found.peer)?);
         }
         self.emit(BackendEvent::PqDevices{peer:fetched.conversation.clone(),devices});
@@ -535,6 +568,22 @@ impl Worker {
         self.retry("").await;
         Ok(())
     }
+    fn remember_devices(&mut self, peer: &str, ids: &BTreeSet<u32>) -> Result<()> {
+        let key=format!("cached-devices/{}",native::peer_key(peer,1)?);
+        let value=serde_json::to_vec(ids).map_err(|_|Error::Incomplete)?;
+        let tx=self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
+        if tx.get(&key)?.as_deref().map(|v|v.as_slice())!=Some(value.as_slice()) {tx.put(&key,Some(&value))?;tx.commit()?;}
+        Ok(())
+    }
+    fn remembered_devices(&mut self, peer: &str) -> Result<Option<BTreeSet<u32>>> {
+        let key=format!("cached-devices/{}",native::peer_key(peer,1)?);
+        let tx=self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
+        let Some(value)=tx.get(&key)? else{return Ok(None);};
+        let ids:BTreeSet<u32>=serde_json::from_slice(&value).map_err(|_|Error::Incomplete)?;
+        if ids.len()>128 {return Err(Error::Incomplete);}
+        for id in &ids {crate::crypto::address(peer,*id)?;}
+        Ok(Some(ids))
+    }
     async fn devices(&mut self, peer: &str, force: bool) -> Result<BTreeSet<u32>> {
         crate::crypto::address(peer, 1)?;
         if !force {
@@ -548,6 +597,7 @@ impl Worker {
             }
         }
         let ids = pep::ids(self.pep()?.devices(peer).await.map_err(pep_error)?.as_ref())?;
+        self.remember_devices(peer,&ids)?;
         if self.lists.len() >= 256 && !self.lists.contains_key(peer) {
             self.lists.clear();
         }
@@ -606,6 +656,24 @@ impl Worker {
             .insert((peer.into(), id), (Instant::now(), Some(bundle.clone())));
         Ok(Some(bundle))
     }
+    fn session_targets(&mut self, peer: &str, optional: bool) -> Result<Option<Vec<Target>>> {
+        if self.refresh_required.contains(peer) {return Ok(None);}
+        let known=self.reviews(peer)?;
+        let cached=match self.lists.get(peer) {Some((_,ids))=>Some(ids.clone()),None=>self.remembered_devices(peer)?};
+        if optional && cached.is_none() {return Ok(None);}
+        let ids=cached.unwrap_or_else(||known.iter().map(|key|key.device).collect());
+        let local=self.local.as_mut().ok_or(Error::Incomplete)?;
+        let local_id=local.id;
+        let tx=local.begin()?;
+        let mut targets=Vec::new();
+        for id in ids {
+            if peer==self.owner && id==local_id {continue;}
+            if tx.get(&format!("blocked/{}",native::peer_key(peer,id)?))?.is_some() {continue;}
+            if native::trust_record(&tx,peer,id)?.is_none() || !native::has_session(&tx,peer,id)? {return Ok(None);}
+            targets.push(Target{peer:peer.into(),device:id,bundle:None});
+        }
+        Ok((optional || !targets.is_empty()).then_some(targets))
+    }
     async fn targets(
         &mut self,
         peer: &str,
@@ -613,8 +681,13 @@ impl Worker {
         force: bool,
         conversation: Option<&str>,
     ) -> Result<Option<Vec<Target>>> {
+        if !force {
+            if let Some(targets)=self.session_targets(peer,optional)? {return Ok(Some(targets));}
+        }
+        self.refresh_required.insert(peer.to_owned());
         let ids = self.devices(peer, force).await?;
         if ids.is_empty() {
+            self.refresh_required.remove(peer);
             return if optional { Ok(Some(vec![])) } else { Ok(None) };
         }
         let local_id = self.local.as_ref().ok_or(Error::Incomplete)?.id;
@@ -682,6 +755,7 @@ impl Worker {
                 Error::TrustRequired
             });
         }
+        self.refresh_required.remove(peer);
         Ok(Some(result))
     }
     async fn discover(&mut self, peer: &str, conversation: Option<&str>) -> Result<Vec<Review>> {
@@ -692,6 +766,7 @@ impl Worker {
                 self.observe(peer, id, true, conversation).await?;
             }
         }
+        self.refresh_required.remove(peer);
         self.reviews(peer)
     }
     fn reviews(&mut self, peer: &str) -> Result<Vec<Review>> {
@@ -824,8 +899,20 @@ impl Worker {
             return Err(Error::Changed);
         }
         let (root, plain) = self.clear_message(peer, message, quote, room.is_some())?;
-        let encrypted =
-            wire::encrypt(self.local.as_mut().unwrap(), &plain, &targets, false).await?;
+        let encrypted = match wire::encrypt(self.local.as_mut().unwrap(), &plain, &targets, false).await {
+            Ok(encrypted)=>encrypted,
+            Err(Error::Native(_)|Error::TrustRequired|Error::OwnDeviceTrustRequired)=>{
+                let mut refreshed=Vec::new();
+                let mut peers:BTreeSet<_>=targets.iter().map(|target|target.peer.clone()).collect();
+                peers.insert(self.owner.clone());
+                for address in peers {
+                    let own=address==self.owner;
+                    refreshed.extend(self.targets(&address,own,true,Some(peer)).await?.ok_or(Error::Unavailable(NO_DEVICES))?);
+                }
+                wire::encrypt(self.local.as_mut().unwrap(),&plain,&refreshed,false).await?
+            }
+            Err(error)=>return Err(error),
+        };
         let mut outer = Element::builder("message", payload::CLIENT)
             .attr("from".try_into().unwrap(), &self.owner)
             .attr("to".try_into().unwrap(), peer)
@@ -1363,7 +1450,7 @@ mod actor_tests {
                     let _=reply.send(Ok(Some(Element::builder("pubsub",PUBSUB).append(items.build()).build())));
                 }
             });
-            let mut worker=Worker{owner:OWNER.into(),generation:1,network,events,root:root.clone(),local:Some(local),online:true,ready:true,publication_pending:false,bundles:BTreeMap::new(),lists:BTreeMap::new()};
+            let mut worker=Worker{owner:OWNER.into(),generation:1,network,events,root:root.clone(),local:Some(local),online:true,ready:true,publication_pending:false,bundles:BTreeMap::new(),refresh_required:BTreeSet::new(),lists:BTreeMap::new()};
             let targets=worker.recipients(PEER).await.unwrap().unwrap();
             assert_eq!(targets.iter().map(|target|(target.peer.as_str(),target.device)).collect::<Vec<_>>(),vec![(PEER,83),(OWNER,82)]);
             let rows=worker.reviews(OWNER).unwrap();assert!(rows.iter().any(|row|row.device==82 && row.trust=="trusted"));assert!(rows.iter().any(|row|row.device==85 && row.trust=="rejected"));
@@ -1486,7 +1573,7 @@ mod actor_tests {
                     ready: false,
                     publication_pending: false,
                     bundles: BTreeMap::new(),
-                    lists: BTreeMap::new(),
+                    refresh_required: BTreeSet::new(), lists: BTreeMap::new(),
                 };
                 assert!(matches!(
                     worker.incoming(frame.clone(), None).await,
@@ -1906,7 +1993,7 @@ mod actor_tests {
                 ready: true,
                 publication_pending: false,
                 bundles: BTreeMap::new(),
-                lists: BTreeMap::new(),
+                refresh_required: BTreeSet::new(), lists: BTreeMap::new(),
             };
             (worker, server, root)
         }
@@ -1926,12 +2013,20 @@ mod actor_tests {
 
         #[test]
         fn stalled_background_discovery_does_not_delay_a_warm_send() {
+            send_with_stalled_discovery(false);
+        }
+        #[test]
+        fn first_send_with_persisted_session_does_not_wait_for_discovery() {
+            send_with_stalled_discovery(true);
+        }
+        fn send_with_stalled_discovery(cold_cache: bool) {
             runtime().block_on(tokio::task::LocalSet::new().run_until(async {
                 let (mut worker,server,root)=new_worker(true,false).await;
                 let targets=worker.recipients(BOB).await.unwrap().unwrap();
                 let plain:Element=format!("<message xmlns='jabber:client' from='{OWNER}' to='{BOB}'><body>initial fixture</body></message>").parse().unwrap();
                 wire::encrypt(worker.local.as_mut().unwrap(),&plain,&targets,false).await.unwrap();
                 server.abort();
+                if cold_cache {worker.lists.clear();worker.bundles.clear();}
                 let (network,mut remote)=channel::unbounded_channel();worker.network=network;
                 let (seen,seen_rx)=oneshot::channel();let (wire,wire_rx)=oneshot::channel();
                 let remote=tokio::spawn(async move {
@@ -1954,8 +2049,10 @@ mod actor_tests {
                 let (tx,requests)=channel::unbounded_channel();let (_incoming,frames)=channel::channel(1);
                 let (_previews,previews)=channel::channel(1);
                 let actor=tokio::task::spawn_local(worker.run(requests,frames,previews,tx.clone()));
-                tx.send(Request::Review(BOB.into())).unwrap();
-                tokio::time::timeout(Duration::from_secs(2),seen_rx).await.unwrap().unwrap();
+                if !cold_cache {
+                    tx.send(Request::Review(BOB.into())).unwrap();
+                    tokio::time::timeout(Duration::from_secs(2),seen_rx).await.unwrap().unwrap();
+                }
                 let message=Message{wire_id:"fast-send".into(),text:"fixture".into(),..Default::default()};
                 let started=Instant::now();
                 tx.send(Request::Send{peer:BOB.into(),message,quote:String::new()}).unwrap();

@@ -114,3 +114,15 @@ The `stale_own_bundle_does_not_block_conversation_blind_trust` regression still
 requires a fresh probe to recover republished keys; negative caching removes its
 duplicate missing-bundle query. Native tests also cover sends during stalled
 background discovery and rejection of a delayed observation after identity change.
+
+Established sessions also precede per-send discovery: the actor first checks
+stored fingerprint-bound, unblocked ratchets, using the cached authoritative list
+or the persisted verified list when its memory cache is empty. Previously observed
+contact sessions can bootstrap a cache, while own copies always require a verified
+device list. A missing/changed/untrusted
+session still needs discovery. Send/probe completion schedules coalesced background
+refreshes, bounded to one per minute per conversation. Failed explicit refreshes
+fence this fast path until fresh discovery succeeds. A cryptographic failure may
+refresh keys and retry encryption once before network transmission; wire-send
+uncertainty is never retried or downgraded. The original bounded availability
+fallback remains for conversations without usable sessions.
