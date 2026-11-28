@@ -126,3 +126,12 @@ fence this fast path until fresh discovery succeeds. A cryptographic failure may
 refresh keys and retry encryption once before network transmission; wire-send
 uncertainty is never retried or downgraded. The original bounded availability
 fallback remains for conversations without usable sessions.
+
+### Idle-send follow-up
+
+Successful sends no longer schedule key discovery. Authenticated incoming ratchet
+messages carry the protocol's normal key exchange. Existing pinned sessions remain
+usable when an unrelated background metadata refresh fails; metadata failures do
+not revoke the local identity or ratchet. Explicit review and bootstrap/recovery
+can still discover keys. Tests cover a failed background refresh followed by a
+send with zero key IQs, in addition to stalled discovery and empty memory caches.

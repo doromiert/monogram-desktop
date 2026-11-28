@@ -434,3 +434,11 @@ in the background and permit one fresh-key encryption retry before transmission.
 Unknown sessions, explicit blocks and own-device discovery remain enforced.
 Native/server, interoperability and migration regressions pass; physical-device
 sending timings remain a user acceptance check.
+
+OMEMO2 idle follow-up: neither client schedules key discovery on successful sends.
+Android applies active-device snapshots from PEP notifications directly and keeps
+established sessions on prekey-bundle replenishment. Both clients retain usable
+ratchets despite failed background metadata refresh; new-session bootstrap and
+one pre-transmission encryption recovery remain. Android additionally polls
+unacknowledged upload confirmation without exponential idle backoff. Exact APK
+and desktop package delivery are pending for this follow-up.

@@ -141,7 +141,7 @@ impl Handle {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("PQ crypto runtime");
             runtime.block_on(async move {
                 let worker = Worker { owner, generation, network, events, root: lifecycle::root(), local: None,
-                    online: false, ready: false, publication_pending: false, bundles: BTreeMap::new(), refresh_required: BTreeSet::new(), lists: BTreeMap::new() };
+                    online: false, ready: false, publication_pending: false, bundles: BTreeMap::new(), lists: BTreeMap::new() };
                 tokio::select! { _ = stopped => {}, _ = worker.run(requests,frames,preview,review_results) => {} }
             });
         }).expect("PQ crypto worker");
@@ -244,7 +244,6 @@ struct Worker {
     publication_pending: bool,
     bundles: BTreeMap<(String, u32), (Instant, Option<Bundle>)>,
     lists: BTreeMap<String, (Instant, BTreeSet<u32>)>,
-    refresh_required: BTreeSet<String>,
 }
 fn archive(frame: &Frame) -> Option<(&str, &str)> {
     frame
@@ -362,7 +361,6 @@ impl Worker {
                     let mut pending_reviews = BTreeMap::<String, Request>::new();
                     let mut review_revisions = BTreeMap::<String,u64>::new();
                     let mut review_revision = 0u64;
-                    let mut background_refresh = BTreeMap::<String,Instant>::new();
                     loop { tokio::select! { biased;
                         _ = recovery.tick(), if worker.online && worker.local.is_none() => { if crate::crypto::vault::unlocked().await { worker.process(Request::Online(true)).await; } },
                         request = requests.recv() => {
@@ -380,18 +378,7 @@ impl Worker {
                                 if review_revisions.get(&fetched.conversation)!=Some(&fetched.revision) {continue;}
                                 review_revisions.remove(&fetched.conversation);
                             }
-                            let refresh=worker.refresh_after_send(&request);
                             worker.process(request).await;
-                            if let Some(refresh)=refresh {
-                                let peer=review_peer(&refresh).unwrap().to_owned();
-                                if !review_revisions.contains_key(&peer) && background_refresh.get(&peer).is_none_or(|last|last.elapsed()>=Duration::from_secs(60)) {
-                                    if background_refresh.len()>=256 {background_refresh.clear();}
-                                    background_refresh.insert(peer.clone(),Instant::now());
-                                    review_revision=review_revision.wrapping_add(1);
-                                    review_revisions.insert(peer.clone(),review_revision);
-                                    pending_reviews.insert(peer,refresh);
-                                }
-                            }
                         },
                         _ = reviews.join_next(), if !reviews.is_empty() => {},
                         _ = std::future::ready(()), if !pending_reviews.is_empty() && reviews.len()<4 => {
@@ -416,22 +403,6 @@ impl Worker {
                     }}
     }
 
-    fn refresh_after_send(&self, request: &Request) -> Option<Request> {
-        if !self.ready {return None;}
-        match request {
-            Request::Send{peer,..}|Request::Probe{peer,..} => {
-                if [peer.as_str(),self.owner.as_str()].iter().any(|peer|self.lists.get(*peer).is_none_or(|(time,_)|time.elapsed()>=Duration::from_secs(60))) {
-                    Some(Request::Review(peer.clone()))
-                } else {None}
-            }
-            Request::SendRoom{recipients,..}|Request::ProbeRoom{recipients,..} => {
-                if recipients.members.keys().any(|peer|self.lists.get(peer).is_none_or(|(time,_)|time.elapsed()>=Duration::from_secs(60))) {
-                    Some(Request::ReviewRoom{peer:recipients.room.clone(),members:recipients.members.keys().cloned().collect()})
-                } else {None}
-            }
-            _=>None,
-        }
-    }
     fn emit(&self, event: BackendEvent) {
         let _ = self
             .events
@@ -513,7 +484,6 @@ impl Worker {
             Ok(peers)=>peers,
             Err(error)=>{
                 for peer in fetched.before.keys() {
-                    self.refresh_required.insert(peer.clone());
                     self.bundles.retain(|(address,_),_|address!=peer);
                     self.lists.remove(peer);
                 }
@@ -533,7 +503,6 @@ impl Worker {
                 if self.bundles.len()>=1024 {self.bundles.clear();}
                 self.bundles.insert((found.peer.clone(),id),(fetched.started,bundle));
             }
-            self.refresh_required.remove(&found.peer);
             devices.extend(self.reviews(&found.peer)?);
         }
         self.emit(BackendEvent::PqDevices{peer:fetched.conversation.clone(),devices});
@@ -657,7 +626,6 @@ impl Worker {
         Ok(Some(bundle))
     }
     fn session_targets(&mut self, peer: &str, optional: bool) -> Result<Option<Vec<Target>>> {
-        if self.refresh_required.contains(peer) {return Ok(None);}
         let known=self.reviews(peer)?;
         let cached=match self.lists.get(peer) {Some((_,ids))=>Some(ids.clone()),None=>self.remembered_devices(peer)?};
         if optional && cached.is_none() {return Ok(None);}
@@ -684,10 +652,8 @@ impl Worker {
         if !force {
             if let Some(targets)=self.session_targets(peer,optional)? {return Ok(Some(targets));}
         }
-        self.refresh_required.insert(peer.to_owned());
         let ids = self.devices(peer, force).await?;
         if ids.is_empty() {
-            self.refresh_required.remove(peer);
             return if optional { Ok(Some(vec![])) } else { Ok(None) };
         }
         let local_id = self.local.as_ref().ok_or(Error::Incomplete)?.id;
@@ -755,7 +721,6 @@ impl Worker {
                 Error::TrustRequired
             });
         }
-        self.refresh_required.remove(peer);
         Ok(Some(result))
     }
     async fn discover(&mut self, peer: &str, conversation: Option<&str>) -> Result<Vec<Review>> {
@@ -766,7 +731,6 @@ impl Worker {
                 self.observe(peer, id, true, conversation).await?;
             }
         }
-        self.refresh_required.remove(peer);
         self.reviews(peer)
     }
     fn reviews(&mut self, peer: &str) -> Result<Vec<Review>> {
@@ -1450,7 +1414,7 @@ mod actor_tests {
                     let _=reply.send(Ok(Some(Element::builder("pubsub",PUBSUB).append(items.build()).build())));
                 }
             });
-            let mut worker=Worker{owner:OWNER.into(),generation:1,network,events,root:root.clone(),local:Some(local),online:true,ready:true,publication_pending:false,bundles:BTreeMap::new(),refresh_required:BTreeSet::new(),lists:BTreeMap::new()};
+            let mut worker=Worker{owner:OWNER.into(),generation:1,network,events,root:root.clone(),local:Some(local),online:true,ready:true,publication_pending:false,bundles:BTreeMap::new(),lists:BTreeMap::new()};
             let targets=worker.recipients(PEER).await.unwrap().unwrap();
             assert_eq!(targets.iter().map(|target|(target.peer.as_str(),target.device)).collect::<Vec<_>>(),vec![(PEER,83),(OWNER,82)]);
             let rows=worker.reviews(OWNER).unwrap();assert!(rows.iter().any(|row|row.device==82 && row.trust=="trusted"));assert!(rows.iter().any(|row|row.device==85 && row.trust=="rejected"));
@@ -1573,7 +1537,7 @@ mod actor_tests {
                     ready: false,
                     publication_pending: false,
                     bundles: BTreeMap::new(),
-                    refresh_required: BTreeSet::new(), lists: BTreeMap::new(),
+                    lists: BTreeMap::new(),
                 };
                 assert!(matches!(
                     worker.incoming(frame.clone(), None).await,
@@ -1993,7 +1957,7 @@ mod actor_tests {
                 ready: true,
                 publication_pending: false,
                 bundles: BTreeMap::new(),
-                refresh_required: BTreeSet::new(), lists: BTreeMap::new(),
+                lists: BTreeMap::new(),
             };
             (worker, server, root)
         }
@@ -2026,14 +1990,21 @@ mod actor_tests {
                 let plain:Element=format!("<message xmlns='jabber:client' from='{OWNER}' to='{BOB}'><body>initial fixture</body></message>").parse().unwrap();
                 wire::encrypt(worker.local.as_mut().unwrap(),&plain,&targets,false).await.unwrap();
                 server.abort();
-                if cold_cache {worker.lists.clear();worker.bundles.clear();}
+                if cold_cache {
+                    let (_,_,before)=worker.discovery_plan(&Request::Review(BOB.into())).unwrap();
+                    assert!(worker.apply_discovery(DiscoveryReady{conversation:BOB.into(),revision:1,before,started:Instant::now(),result:Err(Error::Unavailable(FETCH_FAILED))}).await.is_err());
+                    worker.lists.clear();worker.bundles.clear();
+                }
                 let (network,mut remote)=channel::unbounded_channel();worker.network=network;
                 let (seen,seen_rx)=oneshot::channel();let (wire,wire_rx)=oneshot::channel();
+                let key_queries=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed_queries=key_queries.clone();
                 let remote=tokio::spawn(async move {
                     let mut seen=Some(seen);let mut wire=Some(wire);let mut held=Vec::new();
                     while let Some(command)=remote.recv().await {
                         match command {
                             Command::Iq{reply,..} => {
+                                observed_queries.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                                 held.push(reply);
                                 if let Some(seen)=seen.take(){let _=seen.send(());}
                             }
@@ -2058,6 +2029,8 @@ mod actor_tests {
                 tx.send(Request::Send{peer:BOB.into(),message,quote:String::new()}).unwrap();
                 tokio::time::timeout(Duration::from_millis(400),wire_rx).await.expect("discovery blocked the send actor").unwrap();
                 eprintln!("PQ send while background discovery is stalled: {:?}",started.elapsed());
+                tokio::task::yield_now().await;
+                if cold_cache {assert_eq!(key_queries.load(std::sync::atomic::Ordering::Relaxed),0,"sending triggered server key checks");}
                 actor.abort();remote.abort();clean(root);
             }));
         }
