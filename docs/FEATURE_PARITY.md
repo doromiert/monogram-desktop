@@ -423,3 +423,10 @@ Classic/Legacy incoming decryption uses loaded local-key availability rather
 than outgoing publication readiness. Private Secret Service stop/restart test
 proves automatic recovery with unchanged pinned identity. Android's separate
 Keystore lifecycle is unchanged; this correction is desktop-specific.
+
+OMEMO2 latency: both clients now keep background fingerprint key fetching outside
+foreground ratchet work. Peer/cache lifecycle fences, explicit refresh, orphan
+bundle recovery, block/trust checks and encrypted-only fallback remain. Android
+also indexes scoped reply IDs and paged media metadata to remove the database
+contention observed beside encryption. Deployment and final packaged-runtime
+verification of these changes are still pending.

@@ -97,3 +97,20 @@ changes; complete background pagination/retry remains open. Provider/federation
 coverage, a mobile app UI exchange and an independent security audit are not
 established by these local tests. Unsupported encrypted rich content remains
 unavailable/pending rather than being presented as plaintext.
+
+### Foreground sending and background key discovery
+
+PQ fingerprint reviews fetch and validate PEP data in up to four cancellable
+background tasks, leaving the ratchet actor available for sends. Review requests
+coalesce by conversation. Responses from older reviews or connections are
+ignored, and an identity learned while a fetch was pending fences its result.
+Only the actor applies observations, using the current trust policy; explicit
+blocks and fingerprint-bound decisions remain authoritative. Missing, malformed
+and refused bundles still invalidate older cached data. Confirmed absence shares
+the existing one-minute cache, while forced refreshes bypass it.
+
+Per-send recipient availability probes and the bounded encrypted fallback remain.
+The `stale_own_bundle_does_not_block_conversation_blind_trust` regression still
+requires a fresh probe to recover republished keys; negative caching removes its
+duplicate missing-bundle query. Native tests also cover sends during stalled
+background discovery and rejection of a delayed observation after identity change.

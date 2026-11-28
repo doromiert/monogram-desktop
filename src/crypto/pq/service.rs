@@ -82,6 +82,38 @@ pub enum Request {
         reply: oneshot::Sender<bool>,
     },
     Accepted(Token),
+    DiscoveryReady(DiscoveryReady),
+}
+#[derive(Debug)]
+struct DiscoveryPeer {
+    peer: String,
+    ids: BTreeSet<u32>,
+    bundles: Vec<(u32, Option<Bundle>)>,
+}
+#[derive(Debug)]
+pub struct DiscoveryReady {
+    conversation: String,
+    revision: u64,
+    before: BTreeMap<String, Vec<(u32, String)>>,
+    result: Result<Vec<DiscoveryPeer>>,
+    started: Instant,
+}
+async fn fetch_review(pep: Pep, owner: String, local_id: u32, conversation: &str,
+    peers: Vec<String>) -> Result<Vec<DiscoveryPeer>> {
+    if conversation == owner { pep.announce().await.map_err(pep_error)?; }
+    let mut found = Vec::new();
+    for peer in peers {
+        let ids = pep::ids(pep.devices(&peer).await.map_err(pep_error)?.as_ref())?;
+        let mut bundles = Vec::new();
+        for id in &ids {
+            if peer == owner && *id == local_id { continue; }
+            let xml = pep.item(&peer, pep::BUNDLES, Some(&id.to_string())).await.map_err(pep_error)?;
+            bundles.push((*id, xml.map(|xml| Bundle::parse(&xml)).transpose()?));
+            tokio::task::yield_now().await;
+        }
+        found.push(DiscoveryPeer { peer, ids, bundles });
+    }
+    Ok(found)
 }
 pub struct Handle {
     tx: channel::UnboundedSender<Request>,
@@ -99,25 +131,18 @@ impl Handle {
         network: channel::UnboundedSender<Command>,
         events: mpsc::Sender<Envelope>,
     ) -> Self {
-        let (tx, mut requests) = channel::unbounded_channel();
-        let (incoming, mut frames) = channel::channel(32);
-        let (previews, mut preview) = channel::channel(150);
+        let (tx, requests) = channel::unbounded_channel();
+        let (incoming, frames) = channel::channel(32);
+        let (previews, preview) = channel::channel(150);
         let (stop, stopped) = oneshot::channel();
         let (account, notifications) = (owner.clone(), events.clone());
+        let review_results = tx.clone();
         thread::Builder::new().name("monogram-pq-omemo".into()).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("PQ crypto runtime");
             runtime.block_on(async move {
-                let mut worker = Worker { owner, generation, network, events, root: lifecycle::root(), local: None,
+                let worker = Worker { owner, generation, network, events, root: lifecycle::root(), local: None,
                     online: false, ready: false, publication_pending: false, bundles: BTreeMap::new(), lists: BTreeMap::new() };
-                tokio::select! { _ = stopped => {}, _ = async move {
-                    let mut recovery = crate::crypto::keyring_recovery_timer();
-                    loop { tokio::select! { biased;
-                        _ = recovery.tick(), if worker.online && worker.local.is_none() => { if crate::crypto::vault::unlocked().await { worker.process(Request::Online(true)).await; } },
-                        request = requests.recv() => { let Some(request) = request else { break }; worker.process(request).await; },
-                        frame = frames.recv() => { let Some(frame) = frame else { break }; worker.process(frame).await; },
-                        request = preview.recv() => { let Some(request) = request else { break }; worker.process(request).await; },
-                    }}
-                } => {} }
+                tokio::select! { _ = stopped => {}, _ = worker.run(requests,frames,preview,review_results) => {} }
             });
         }).expect("PQ crypto worker");
         Self {
@@ -201,6 +226,12 @@ impl Drop for Handle {
         }
     }
 }
+fn review_peer(request: &Request) -> Option<&str> {
+    match request {
+        Request::Review(peer)|Request::RefreshTrust(peer)|Request::ReviewRoom{peer,..} => Some(peer),
+        _=>None,
+    }
+}
 struct Worker {
     owner: String,
     generation: u64,
@@ -211,7 +242,7 @@ struct Worker {
     online: bool,
     ready: bool,
     publication_pending: bool,
-    bundles: BTreeMap<(String, u32), (Instant, Bundle)>,
+    bundles: BTreeMap<(String, u32), (Instant, Option<Bundle>)>,
     lists: BTreeMap<String, (Instant, BTreeSet<u32>)>,
 }
 fn archive(frame: &Frame) -> Option<(&str, &str)> {
@@ -321,6 +352,56 @@ pub(crate) fn skippable_reason(reason: &str) -> bool {
     matches!(reason, NOT_READABLE | FETCH_FAILED | NO_DEVICES)
 }
 impl Worker {
+    async fn run(self, mut requests: channel::UnboundedReceiver<Request>,
+        mut frames: channel::Receiver<Request>, mut preview: channel::Receiver<Request>,
+        review_results: channel::UnboundedSender<Request>) {
+        let mut worker=self;
+                    let mut recovery = crate::crypto::keyring_recovery_timer();
+                    let mut reviews = tokio::task::JoinSet::new();
+                    let mut pending_reviews = BTreeMap::<String, Request>::new();
+                    let mut review_revisions = BTreeMap::<String,u64>::new();
+                    let mut review_revision = 0u64;
+                    loop { tokio::select! { biased;
+                        _ = recovery.tick(), if worker.online && worker.local.is_none() => { if crate::crypto::vault::unlocked().await { worker.process(Request::Online(true)).await; } },
+                        request = requests.recv() => {
+                            let Some(request) = request else { break };
+                            if worker.ready {
+                                if let Some(peer) = review_peer(&request) {
+                                    review_revision=review_revision.wrapping_add(1);
+                                    review_revisions.insert(peer.to_owned(),review_revision);
+                                    pending_reviews.insert(peer.to_owned(),request);
+                                    continue;
+                                }
+                            }
+                            if matches!(request, Request::Online(_)) { reviews.abort_all();pending_reviews.clear();review_revisions.clear(); }
+                            if let Request::DiscoveryReady(ref fetched)=request {
+                                if review_revisions.get(&fetched.conversation)!=Some(&fetched.revision) {continue;}
+                            }
+                            worker.process(request).await;
+                        },
+                        _ = reviews.join_next(), if !reviews.is_empty() => {},
+                        _ = std::future::ready(()), if !pending_reviews.is_empty() && reviews.len()<4 => {
+                            let (_,request)=pending_reviews.pop_first().unwrap();
+                            match worker.discovery_plan(&request) {
+                                Ok((conversation,peers,before)) => {
+                                    let revision=review_revisions[&conversation];
+                                    let pep=worker.pep().unwrap();
+                                    let owner=worker.owner.clone();let id=worker.local.as_ref().unwrap().id;
+                                    let results=review_results.clone();
+                                    reviews.spawn(async move {
+                                        let started=Instant::now();
+                                        let result=fetch_review(pep,owner,id,&conversation,peers).await;
+                                        let _=results.send(Request::DiscoveryReady(DiscoveryReady{conversation,revision,before,result,started}));
+                                    });
+                                }
+                                Err(error) => worker.status(Some(describe(&error))),
+                            }
+                        },
+                        frame = frames.recv() => { let Some(frame) = frame else { break }; worker.process(frame).await; },
+                        request = preview.recv() => { let Some(request) = request else { break }; worker.process(request).await; },
+                    }}
+    }
+
     fn emit(&self, event: BackendEvent) {
         let _ = self
             .events
@@ -374,6 +455,57 @@ impl Worker {
             .map(|history| history.blind_trust_for(&self.owner, peer, conversation))
             .transpose()?
             .unwrap_or(false))
+    }
+    fn review_pins(&mut self, peer: &str) -> Result<Vec<(u32, String)>> {
+        Ok(self.reviews(peer)?.into_iter().map(|r| (r.device,r.fingerprint)).collect())
+    }
+    fn discovery_plan(&mut self, request: &Request) -> Result<(String,Vec<String>,BTreeMap<String,Vec<(u32,String)>>)> {
+        let (conversation,peers)=match request {
+            Request::Review(peer)|Request::RefreshTrust(peer) => {
+                let mut peers=vec![peer.clone()];
+                if peer!=&self.owner {peers.push(self.owner.clone());}
+                (peer.clone(),peers)
+            }
+            Request::ReviewRoom{peer,members} => (peer.clone(),members.iter().cloned().collect()),
+            _=>return Err(Error::Incomplete),
+        };
+        let mut before=BTreeMap::new();
+        for peer in &peers {before.insert(peer.clone(),self.review_pins(peer)?);}
+        Ok((conversation,peers,before))
+    }
+    async fn apply_discovery(&mut self, fetched: DiscoveryReady) -> Result<()> {
+        if !self.ready || !self.online {return Ok(());}
+        // Never let an older result (including a failure) invalidate a newer identity/cache.
+        for (peer,before) in &fetched.before {
+            if &self.review_pins(peer)?!=before {return Ok(());}
+        }
+        let peers=match fetched.result {
+            Ok(peers)=>peers,
+            Err(error)=>{
+                for peer in fetched.before.keys() {
+                    self.bundles.retain(|(address,_),_|address!=peer);
+                    self.lists.remove(peer);
+                }
+                return Err(error);
+            }
+        };
+        let mut devices=Vec::new();
+        for found in peers {
+            if self.lists.len()>=256 && !self.lists.contains_key(&found.peer) {self.lists.clear();}
+            self.lists.insert(found.peer.clone(),(fetched.started,found.ids));
+            let blind=self.blind(&found.peer,Some(&fetched.conversation))?;
+            for (id,bundle) in found.bundles {
+                if let Some(bundle)=&bundle {
+                    self.local.as_mut().ok_or(Error::Incomplete)?.observe(&found.peer,id,bundle,blind)?;
+                }
+                if self.bundles.len()>=1024 {self.bundles.clear();}
+                self.bundles.insert((found.peer.clone(),id),(fetched.started,bundle));
+            }
+            devices.extend(self.reviews(&found.peer)?);
+        }
+        self.emit(BackendEvent::PqDevices{peer:fetched.conversation.clone(),devices});
+        self.retry(&fetched.conversation).await;
+        Ok(())
     }
     async fn local(&mut self, create: bool) -> Result<()> {
         if self.local.is_none() {
@@ -436,7 +568,7 @@ impl Worker {
                 .get(&(peer.into(), id))
                 .filter(|(time, _)| time.elapsed() < Duration::from_secs(60))
             {
-                let bundle = bundle.clone();
+                let Some(bundle) = bundle.clone() else {return Ok(None);};
                 let blind = self.blind(peer, conversation)?;
                 self.local
                     .as_mut()
@@ -452,6 +584,8 @@ impl Worker {
             .await
             .map_err(pep_error)?;
         let Some(xml) = xml else {
+            if self.bundles.len() >= 1024 {self.bundles.clear();}
+            self.bundles.insert((peer.into(),id),(Instant::now(),None));
             return Ok(None);
         };
         let bundle = Bundle::parse(&xml).map_err(|error| match error {
@@ -469,7 +603,7 @@ impl Worker {
             self.bundles.clear();
         }
         self.bundles
-            .insert((peer.into(), id), (Instant::now(), bundle.clone()));
+            .insert((peer.into(), id), (Instant::now(), Some(bundle.clone())));
         Ok(Some(bundle))
     }
     async fn targets(
@@ -923,6 +1057,12 @@ impl Worker {
     }
     async fn process(&mut self, request: Request) {
         match request {
+            Request::DiscoveryReady(fetched) => {
+                let peer=fetched.conversation.clone();
+                if let Err(error)=self.apply_discovery(fetched).await {
+                    self.emit(BackendEvent::CryptoError{peer,text:describe(&error)});
+                }
+            }
             Request::Online(online) => {
                 self.online = online;
                 self.bundles.clear();
@@ -1242,7 +1382,7 @@ mod actor_tests {
             let before=missing_queries.load(std::sync::atomic::Ordering::Relaxed);
             let (reply,result)=oneshot::channel();worker.process(Request::Probe{peer:PEER.into(),reply}).await;
             assert!(!result.await.unwrap().unwrap(),"Automatic can try another encrypted mode when these published keys cannot be used");
-            assert_eq!(missing_queries.load(std::sync::atomic::Ordering::Relaxed)-before,2,"one bounded refresh, without a retry loop");
+            assert_eq!(missing_queries.load(std::sync::atomic::Ordering::Relaxed)-before,1,"cached absence avoids the duplicate query; one authoritative refresh remains");
             missing_contact.store(0,std::sync::atomic::Ordering::Release);
             let (reply,result)=oneshot::channel();worker.process(Request::Probe{peer:PEER.into(),reply}).await;
             assert!(result.await.unwrap().unwrap(),"freshly republished valid keys recover without manual review");
@@ -1782,6 +1922,69 @@ mod actor_tests {
         }
         fn clean(root: std::path::PathBuf) {
             let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn stalled_background_discovery_does_not_delay_a_warm_send() {
+            runtime().block_on(tokio::task::LocalSet::new().run_until(async {
+                let (mut worker,server,root)=new_worker(true,false).await;
+                let targets=worker.recipients(BOB).await.unwrap().unwrap();
+                let plain:Element=format!("<message xmlns='jabber:client' from='{OWNER}' to='{BOB}'><body>initial fixture</body></message>").parse().unwrap();
+                wire::encrypt(worker.local.as_mut().unwrap(),&plain,&targets,false).await.unwrap();
+                server.abort();
+                let (network,mut remote)=channel::unbounded_channel();worker.network=network;
+                let (seen,seen_rx)=oneshot::channel();let (wire,wire_rx)=oneshot::channel();
+                let remote=tokio::spawn(async move {
+                    let mut seen=Some(seen);let mut wire=Some(wire);let mut held=Vec::new();
+                    while let Some(command)=remote.recv().await {
+                        match command {
+                            Command::Iq{reply,..} => {
+                                held.push(reply);
+                                if let Some(seen)=seen.take(){let _=seen.send(());}
+                            }
+                            Command::Wire{xml,reply} => {
+                                assert!(xml.get_child("encrypted",super::super::NS).is_some());
+                                let _=reply.send(true);
+                                if let Some(wire)=wire.take(){let _=wire.send(());}
+                            }
+                            _=>panic!("unexpected fixture command"),
+                        }
+                    }
+                });
+                let (tx,requests)=channel::unbounded_channel();let (_incoming,frames)=channel::channel(1);
+                let (_previews,previews)=channel::channel(1);
+                let actor=tokio::task::spawn_local(worker.run(requests,frames,previews,tx.clone()));
+                tx.send(Request::Review(BOB.into())).unwrap();
+                tokio::time::timeout(Duration::from_secs(2),seen_rx).await.unwrap().unwrap();
+                let message=Message{wire_id:"fast-send".into(),text:"fixture".into(),..Default::default()};
+                let started=Instant::now();
+                tx.send(Request::Send{peer:BOB.into(),message,quote:String::new()}).unwrap();
+                tokio::time::timeout(Duration::from_millis(400),wire_rx).await.expect("discovery blocked the send actor").unwrap();
+                eprintln!("PQ send while background discovery is stalled: {:?}",started.elapsed());
+                actor.abort();remote.abort();clean(root);
+            }));
+        }
+
+        #[test]
+        fn delayed_discovery_cannot_replace_an_identity_observed_while_fetching() {
+            runtime().block_on(async {
+                let (mut worker,server,root)=new_worker(true,false).await;
+                worker.recipients(BOB).await.unwrap().unwrap();
+                let (_,_,before)=worker.discovery_plan(&Request::Review(BOB.into())).unwrap();
+                let old=worker.bundles[&(BOB.to_owned(),83)].1.clone().unwrap();
+                let mut replacement=Device::memory(BOB,83).unwrap();
+                let changed=Bundle::from_parts(replacement.prepare().unwrap()).unwrap();
+                worker.local.as_mut().unwrap().observe(BOB,83,&changed,true).unwrap();
+                let expected=worker.review_pins(BOB).unwrap();
+                worker.apply_discovery(DiscoveryReady{conversation:BOB.into(),revision:1,before:before.clone(),started:Instant::now(),
+                    result:Ok(vec![DiscoveryPeer{peer:BOB.into(),ids:BTreeSet::from([83]),bundles:vec![(83,Some(old))]}])}).await.unwrap();
+                assert_eq!(worker.review_pins(BOB).unwrap(),expected,"stale discovery rolled identity trust backwards");
+                worker.bundles.insert((BOB.to_owned(),83),(Instant::now(),Some(changed)));
+                worker.apply_discovery(DiscoveryReady{conversation:BOB.into(),revision:1,before,started:Instant::now(),
+                    result:Err(Error::Invalid("delayed discovery failure"))}).await.unwrap();
+                assert!(worker.bundles.contains_key(&(BOB.to_owned(),83)),"stale failure discarded a newer identity cache");
+                server.abort();clean(root);
+            });
         }
 
         #[test]
