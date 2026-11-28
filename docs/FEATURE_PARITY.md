@@ -429,8 +429,9 @@ foreground ratchet work. Peer/cache lifecycle fences, explicit refresh, orphan
 bundle recovery, block/trust checks and encrypted-only fallback remain. Android
 also indexes scoped reply IDs and paged media metadata to remove the database
 contention observed beside encryption. Both send paths first try validated,
-unblocked stored ratchets, retain verified device lists across restarts, refresh
-in the background and permit one fresh-key encryption retry before transmission.
+unblocked stored ratchets, retain verified device lists across restarts and permit
+one fresh-key encryption retry before transmission. Explicit reviews run in the
+background; successful sends do not trigger them.
 Unknown sessions, explicit blocks and own-device discovery remain enforced.
 Native/server, interoperability and migration regressions pass; physical-device
 sending timings remain a user acceptance check.
@@ -440,5 +441,13 @@ Android applies active-device snapshots from PEP notifications directly and keep
 established sessions on prekey-bundle replenishment. Both clients retain usable
 ratchets despite failed background metadata refresh; new-session bootstrap and
 one pre-transmission encryption recovery remain. Android additionally polls
-unacknowledged upload confirmation without exponential idle backoff. Exact APK
-and desktop package delivery are pending for this follow-up.
+unacknowledged upload confirmation without exponential idle backoff. Android
+0.2.243 is installed and published with the same beta ID/signer after its62.12s
+exact-APK emulator gate and typed parser/JNI tests. Desktop runtimeaea10bc is
+delivered through ZenPkgsf63d419e and normal ZenOS rebuild; packaged smoke passes
+with246ms feedback and362ms maximum heartbeat gap. Native/server tests pass;
+phone initially felt slow, then the user reported fast sends. The follow-up
+phone trace recorded197ms cumulative encryption with no blocking send-side key
+lookup; repeated long-idle acceptance remains unverified. Genuine upload commit/ACK
+latency is separate from key discovery; desktop uses its existing HTTP deadlines,
+while Android has readback confirmation polling.

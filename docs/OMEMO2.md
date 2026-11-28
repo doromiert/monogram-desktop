@@ -109,7 +109,7 @@ blocks and fingerprint-bound decisions remain authoritative. Missing, malformed
 and refused bundles still invalidate older cached data. Confirmed absence shares
 the existing one-minute cache, while forced refreshes bypass it.
 
-Per-send recipient availability probes and the bounded encrypted fallback remain.
+Bootstrap/recovery recipient availability probes and the bounded encrypted fallback remain.
 The `stale_own_bundle_does_not_block_conversation_blind_trust` regression still
 requires a fresh probe to recover republished keys; negative caching removes its
 duplicate missing-bundle query. Native tests also cover sends during stalled
@@ -120,9 +120,8 @@ stored fingerprint-bound, unblocked ratchets, using the cached authoritative lis
 or the persisted verified list when its memory cache is empty. Previously observed
 contact sessions can bootstrap a cache, while own copies always require a verified
 device list. A missing/changed/untrusted
-session still needs discovery. Send/probe completion schedules coalesced background
-refreshes, bounded to one per minute per conversation. Failed explicit refreshes
-fence this fast path until fresh discovery succeeds. A cryptographic failure may
+session still needs discovery. Send/probe completion does not schedule background
+metadata checks; a failed review does not gate an existing usable ratchet. A cryptographic failure may
 refresh keys and retry encryption once before network transmission; wire-send
 uncertainty is never retried or downgraded. The original bounded availability
 fallback remains for conversations without usable sessions.
