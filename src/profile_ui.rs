@@ -6,6 +6,12 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+fn can_remove_room_participant(people:&[crate::rooms::members::Participant],target:&crate::rooms::members::Participant)->bool {
+    let Some(local)=people.iter().find(|person|person.own) else{return false};
+    !target.own && people.iter().any(|person|person==target)
+        && (matches!(local.affiliation.as_str(),"owner"|"admin")||local.role=="moderator")
+}
+
 pub(crate) struct ProfileControls {
     owner: String,
     peer: String,
@@ -34,7 +40,7 @@ impl Ui {
     }
     pub(crate) fn participant_profile_card(self: &Rc<Self>, anchor:&impl IsA<gtk::Widget>, room:&str, person:&crate::rooms::members::Participant) {
         let peer=self.participant_chat(room,person).jid;
-        self.profile_card_context(anchor,&peer,&person.nick,Some((room.into(),person.nick.clone())));
+        self.profile_card_context(anchor,&peer,&person.nick,Some((room.into(),person.nick.clone())),Some(person.clone()));
     }
     pub(crate) fn refresh_profile_card(&self) {
         let controls=self.profile_controls.borrow();
@@ -93,9 +99,9 @@ impl Ui {
         peer: &str,
         name: &str,
     ) {
-        self.profile_card_context(anchor,peer,name,None);
+        self.profile_card_context(anchor,peer,name,None,None);
     }
-    fn profile_card_context(self:&Rc<Self>,anchor:&impl IsA<gtk::Widget>,peer:&str,name:&str,room:Option<(String,String)>) {
+    fn profile_card_context(self:&Rc<Self>,anchor:&impl IsA<gtk::Widget>,peer:&str,name:&str,room:Option<(String,String)>,participant:Option<crate::rooms::members::Participant>) {
         if peer.is_empty() {
             return;
         }
@@ -187,6 +193,21 @@ impl Ui {
             });
             content.append(&edit);
         }
+        if let (Some((room_id,_)),Some(participant))=(room.as_ref(),participant.as_ref()) {
+            let allowed=self.room_rosters.borrow().get(room_id)
+                .is_some_and(|people|can_remove_room_participant(people,participant));
+            if allowed {
+                let remove=gtk::Button::with_label("Remove from Room");
+                remove.add_css_class("destructive-action");
+                if preferred_focus.is_none(){preferred_focus=Some(remove.clone());}
+                let ui=Rc::downgrade(self);let room_id=room_id.clone();let participant=participant.clone();let pop=popup.downgrade();
+                remove.connect_clicked(move |_|if let Some(ui)=ui.upgrade(){
+                    if let Some(pop)=pop.upgrade(){pop.popdown();}
+                    ui.confirm_remove_room_participant(&room_id,&participant);
+                });
+                content.append(&remove);
+            }
+        }
         let scroll = gtk::ScrolledWindow::builder()
             .child(&content)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -272,6 +293,40 @@ impl Ui {
             }
         });
     }
+    fn confirm_remove_room_participant(self:&Rc<Self>,room:&str,participant:&crate::rooms::members::Participant) {
+        let name=crate::text_safety::visible(&participant.nick,128);
+        let room_label=crate::text_safety::visible(room,256);
+        let alert=adw::AlertDialog::builder()
+            .heading(format!("Remove {name} from This Room?"))
+            .body(format!("{name} will be removed from {room_label}. The room server decides whether this request is allowed."))
+            .build();
+        alert.add_responses(&[("cancel","Cancel"),("remove","Remove")]);
+        alert.set_default_response(Some("cancel"));alert.set_close_response("cancel");
+        alert.set_response_appearance("remove",adw::ResponseAppearance::Destructive);
+        let ui=Rc::downgrade(self);let room=room.to_owned();let participant=participant.clone();
+        let generation=self.generation.get();let owner=self.state.borrow().account.clone();
+        alert.connect_response(Some("remove"),move|_,_|{
+            let Some(ui)=ui.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
+            let name=crate::text_safety::visible(&participant.nick,128);
+            let (reply,receive)=tokio::sync::oneshot::channel();
+            if !ui.command(Command::KickRoom{peer:room.clone(),participant:participant.clone(),reply}) {
+                ui.notice("Reconnect before removing someone from this room.");return;
+            }
+            let pending=adw::Toast::new(&format!("Removing {name} from this room…"));pending.set_timeout(0);ui.show_toast(pending.clone());
+            let weak=Rc::downgrade(&ui);let owner=owner.clone();
+            glib::spawn_future_local(async move {
+                let result=receive.await;
+                pending.dismiss();
+                let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
+                match result {
+                    Ok(Ok(()))=>ui.notice("Removal requested. Waiting for the room's participant list to update."),
+                    Ok(Err(error))=>ui.notice(&format!("Could not remove {name}: {}",crate::text_safety::visible(&error.to_string(),256))),
+                    Err(_)=>ui.notice(&format!("Could not remove {name}: the request was interrupted.")),
+                }
+            });
+        });
+        alert.present(Some(&self.window));
+    }
 }
 fn render(body: &gtk::Box, card: &crate::profiles::Profile) {
     while let Some(child) = body.first_child() {
@@ -323,6 +378,46 @@ mod tests {
     use super::*;
     use crate::{model::{Account,State},rooms::members::Participant};
     use gtk::{gdk,gio};
+    fn room_person(nick:&str,affiliation:&str,role:&str,own:bool)->Participant {Participant{
+        nick:nick.into(),jid:Some(format!("{}@example.invalid",nick.to_lowercase())),affiliation:affiliation.into(),role:role.into(),show:String::new(),own,hats:vec![]
+    }}
+    #[test]
+    fn participant_removal_is_only_offered_to_room_moderators_for_someone_else() {
+        let target=room_person("Target","member","participant",false);
+        for (affiliation,role) in [("owner","participant"),("admin","participant"),("member","moderator")] {
+            let local=room_person("Local",affiliation,role,true);
+            assert!(can_remove_room_participant(&[local,target.clone()],&target));
+        }
+        let ordinary=room_person("Local","member","participant",true);
+        assert!(!can_remove_room_participant(&[ordinary,target.clone()],&target));
+        let local=room_person("Local","owner","moderator",true);
+        assert!(!can_remove_room_participant(&[local.clone(),target.clone()],&local));
+        assert!(!can_remove_room_participant(&[local],&target));
+    }
+
+    fn settle(milliseconds:u64) {let context=glib::MainContext::default();let until=Instant::now()+Duration::from_millis(milliseconds);while Instant::now()<until{while context.iteration(false){}std::thread::sleep(Duration::from_millis(2));}}
+    fn find_button(widget:&gtk::Widget,label:&str)->Option<gtk::Button>{
+        if let Some(button)=widget.downcast_ref::<gtk::Button>().filter(|button|button.label().as_deref()==Some(label)){return Some(button.clone());}
+        let mut child=widget.first_child();while let Some(current)=child{if let Some(found)=find_button(&current,label){return Some(found);}child=current.next_sibling();}None
+    }
+    fn shows_text(widget:&gtk::Widget,text:&str)->bool{
+        if widget.downcast_ref::<gtk::Label>().is_some_and(|label|label.text().contains(text)){return true;}
+        let mut child=widget.first_child();while let Some(current)=child{if shows_text(&current,text){return true;}child=current.next_sibling();}false
+    }
+    #[gtk::test]
+    #[ignore="requires a private GTK display and D-Bus"]
+    fn room_removal_confirms_reports_progress_and_waits_for_server_presence() {
+        adw::init().unwrap();let app=adw::Application::builder().application_id("com.negzero.RoomRemovalUiFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
+        let ui=Ui::new(&app,true);let owner="owner@example.invalid";let room="room@conference.example.invalid";
+        ui.store.save_account(&Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();ui.activate_state(State::live(owner,vec![]));
+        let local=room_person("Local","owner","moderator",true);let target=room_person("Target","member","participant",false);ui.room_roster_changed(room,vec![local,target.clone()]);
+        let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();ui.session.replace(Some(crate::protocol::Session::fixture_channel(tx)));ui.window.present();settle(200);
+        ui.confirm_remove_room_participant(room,&target);settle(100);let dialog=ui.window.visible_dialog().expect("confirmation appears");
+        assert!(find_button(dialog.upcast_ref(),"Cancel").is_some());assert!(find_button(dialog.upcast_ref(),"Remove").is_some());dialog.close();settle(100);assert!(commands.try_recv().is_err(),"cancel sends nothing");
+        ui.confirm_remove_room_participant(room,&target);settle(100);let dialog=ui.window.visible_dialog().expect("confirmation appears again");let started=Instant::now();find_button(dialog.upcast_ref(),"Remove").expect("destructive action").emit_clicked();settle(100);assert!(started.elapsed()<Duration::from_millis(400),"pending feedback misses the Doherty threshold");
+        assert!(shows_text(ui.toast.upcast_ref(),"Removing Target"));let reply=match commands.try_recv().expect("kick command") {Command::KickRoom{peer,participant,reply}=>{assert_eq!(peer,room);assert_eq!(participant,target);reply},command=>panic!("unexpected command: {command:?}")};
+        reply.send(Err(crate::rooms::Error::Forbidden)).unwrap();settle(200);assert!(shows_text(ui.toast.upcast_ref(),"Could not remove Target"));assert_eq!(ui.room_rosters.borrow().get(room).unwrap().len(),2,"a denial never removes the participant locally");ui.window.close();
+    }
     #[test]
     #[ignore="requires private GTK display and D-Bus"]
     fn own_room_profile_uses_public_avatar_and_saved_chat_keeps_bookmark() {

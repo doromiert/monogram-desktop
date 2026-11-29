@@ -46,6 +46,13 @@ pub struct Rooms {
     join_ids: BTreeMap<String, u64>,
     join_serial: u64,
 }
+
+impl Rooms {
+    pub fn kick_target(&self, room: &str, selected: &members::Participant) -> Result<members::Participant> {
+        if !self.is_joined(room) { return Err(Error::NotJoined); }
+        self.identities.kick_target(room, selected)
+    }
+}
 pub(super) fn occupant(room: &str, nick: &str) -> Result<Jid> {
     if nick.is_empty() || nick.len() > 1023 {
         return Err(Error::Invalid);

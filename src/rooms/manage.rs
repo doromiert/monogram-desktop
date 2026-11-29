@@ -52,6 +52,16 @@ pub struct JoinReceipt {
     pub created: bool,
     pub owner: bool,
 }
+/// A server-validated current occupant targeted for a XEP-0045 kick.
+///
+/// The room join ID is retained so the protocol loop can reject work from a
+/// previous join before it reaches the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KickTarget {
+    room: String,
+    nick: String,
+    id: u64,
+}
 struct Waiter {
     id: u64,
     started: Instant,
@@ -363,6 +373,65 @@ async fn checked_iq(
         .map_err(|_| iq::Error::Closed)?;
     answer.await.map_err(|_| iq::Error::Closed)?
 }
+
+/// Validate a selected roster entry while the room state is still current.
+///
+/// This does not change the roster: only the unavailable presence sent by the
+/// service after a successful request may remove an occupant locally.
+pub fn prepare_kick(
+    rooms: &Rooms,
+    peer: &str,
+    selected: &members::Participant,
+) -> Result<KickTarget> {
+    let room = bare(peer)?;
+    let receipt = rooms.join_receipt(&room).ok_or(Error::NotJoined)?;
+    let selected = rooms.kick_target(&room, selected)?;
+    if selected.own || selected.nick == receipt.nick {
+        return Err(Error::Forbidden);
+    }
+    let address = format!("{room}/{}", selected.nick)
+        .parse::<Jid>()
+        .map_err(|_| Error::Invalid)?;
+    if address.to_bare().as_str() != room
+        || address
+            .resource()
+            .is_none_or(|resource| resource.as_str() != selected.nick)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(KickTarget {
+        room,
+        nick: selected.nick,
+        id: receipt.id,
+    })
+}
+
+fn kick_request(nick: &str) -> Element {
+    Element::builder("query", ADMIN)
+        .append(attr(attr(el("item", ADMIN), "nick", nick), "role", "none"))
+        .build()
+}
+
+/// Ask the service to remove the currently validated occupant. The protocol
+/// loop fences this request by account epoch, room join ID, and ticket.
+pub async fn kick(
+    network: &mpsc::UnboundedSender<Command>,
+    epoch: u64,
+    target: KickTarget,
+    ticket: &Ticket,
+) -> Result<()> {
+    checked_iq(
+        network,
+        epoch,
+        &target.room,
+        target.id,
+        ticket,
+        iq::Kind::Set,
+        kick_request(&target.nick),
+    )
+    .await?;
+    Ok(())
+}
 async fn configure(
     iq: &iq::Client,
     network: &mpsc::UnboundedSender<Command>,
@@ -667,6 +736,121 @@ pub async fn invite(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const KICK_ROOM: &str = "group@conference.example.invalid";
+
+    fn joined_kick_room() -> (Rooms, members::Participant) {
+        let owner = "owner@example.invalid";
+        let mut rooms = Rooms::new(owner.into());
+        rooms.join_with(KICK_ROOM, Some("own"), None, 0).unwrap();
+        let own: Element = format!(
+            "<presence xmlns='jabber:client' from='{KICK_ROOM}/own'><x xmlns='{USER}'><item jid='{owner}' affiliation='owner' role='moderator'/><status code='110'/></x></presence>"
+        )
+        .parse()
+        .unwrap();
+        rooms.presence(&own);
+        let target: Element = format!(
+            "<presence xmlns='jabber:client' from='{KICK_ROOM}/target'><x xmlns='{USER}'><item jid='target@example.invalid' affiliation='member' role='participant'/></x></presence>"
+        )
+        .parse()
+        .unwrap();
+        rooms.presence(&target);
+        let participant = members::Participant {
+            nick: "target".into(),
+            jid: Some("target@example.invalid".into()),
+            affiliation: "member".into(),
+            role: "participant".into(),
+            show: String::new(),
+            own: false,
+            hats: vec![],
+        };
+        (rooms, participant)
+    }
+
+    #[test]
+    fn kick_request_targets_only_the_current_nickname_role() {
+        let request = kick_request("current nick");
+        assert!(request.is("query", ADMIN));
+        let item = request.get_child("item", ADMIN).unwrap();
+        assert_eq!(item.attr("nick"), Some("current nick"));
+        assert_eq!(item.attr("role"), Some("none"));
+        assert!(item.attr("affiliation").is_none());
+        assert_eq!(request.children().count(), 1);
+    }
+    #[test]
+    fn kick_preparation_requires_the_current_room_occupant_without_mutating_the_roster() {
+        let (mut rooms, participant) = joined_kick_room();
+        rooms.take_roster_changes();
+        let target = prepare_kick(&rooms, KICK_ROOM, &participant).unwrap();
+        assert_eq!(
+            (target.room.as_str(), target.nick.as_str()),
+            (KICK_ROOM, "target")
+        );
+        assert!(rooms.take_roster_changes().is_empty());
+
+        let mut stale = participant.clone();
+        stale.role = "visitor".into();
+        assert_eq!(prepare_kick(&rooms, KICK_ROOM, &stale), Err(Error::Invalid));
+        let mut foreign = participant;
+        foreign.nick = "elsewhere".into();
+        assert_eq!(
+            prepare_kick(&rooms, KICK_ROOM, &foreign),
+            Err(Error::Invalid)
+        );
+    }
+    #[tokio::test]
+    async fn kick_returns_the_server_ack_or_error_without_local_removal() {
+        let (network, mut commands) = mpsc::unbounded_channel();
+        let target = KickTarget {
+            room: KICK_ROOM.into(),
+            nick: "target".into(),
+            id: 7,
+        };
+        let ticket = Arc::new(AtomicBool::new(false));
+        let task_network = network.clone();
+        let task_ticket = ticket.clone();
+        let task = tokio::spawn(async move { kick(&task_network, 9, target, &task_ticket).await });
+        let Some(Command::ManagedIq {
+            epoch,
+            peer,
+            id,
+            ticket: sent_ticket,
+            kind,
+            payload,
+            reply,
+        }) = commands.recv().await
+        else {
+            panic!("kick must submit a managed IQ");
+        };
+        assert_eq!((epoch, peer.as_str(), id), (9, KICK_ROOM, 7));
+        assert!(Arc::ptr_eq(&ticket, &sent_ticket));
+        assert!(matches!(kind, iq::Kind::Set));
+        assert_eq!(payload.0, kick_request("target"));
+        reply.send(Ok(None)).unwrap();
+        assert!(task.await.unwrap().is_ok());
+
+        let target = KickTarget {
+            room: KICK_ROOM.into(),
+            nick: "target".into(),
+            id: 7,
+        };
+        let task_network = network.clone();
+        let task_ticket = ticket.clone();
+        let task = tokio::spawn(async move { kick(&task_network, 9, target, &task_ticket).await });
+        let Some(Command::ManagedIq { reply, .. }) = commands.recv().await else {
+            panic!("kick must submit a managed IQ");
+        };
+        reply
+            .send(Err(iq::Error::Rejected {
+                condition: "forbidden".into(),
+                pubsub: None,
+            }))
+            .unwrap();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(Error::Request(iq::Error::Rejected { .. }))
+        ));
+        assert!(!ticket.load(Ordering::Acquire));
+    }
     #[test]
     fn restored_join_failure_stays_in_its_room_and_stale_work_is_ignored() {
         let room = "group@conference.example.invalid";

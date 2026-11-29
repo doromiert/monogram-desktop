@@ -94,6 +94,16 @@ struct Identities {
     snapshot: Option<MemberSnapshot>,
 }
 impl Registry {
+    pub fn kick_target(&self, room: &str, selected: &Participant) -> Result<Participant> {
+        let state = self.rooms.get(room).filter(|state| !state.invalid).ok_or(Error::NotJoined)?;
+        let actor = state.roster.values().find(|person| person.own).ok_or(Error::Forbidden)?;
+        if actor.role != "moderator" && !matches!(actor.affiliation.as_str(), "owner" | "admin") {
+            return Err(Error::Forbidden);
+        }
+        let current = state.roster.get(&format!("{room}/{}", selected.nick)).ok_or(Error::Invalid)?;
+        if current.own || current != selected { return Err(Error::Invalid); }
+        Ok(current.clone())
+    }
     pub fn revision(&self, room: &str) -> Option<u64> {
         self.rooms
             .get(room)
