@@ -97,3 +97,40 @@ changes; complete background pagination/retry remains open. Provider/federation
 coverage, a mobile app UI exchange and an independent security audit are not
 established by these local tests. Unsupported encrypted rich content remains
 unavailable/pending rather than being presented as plaintext.
+
+### Foreground sending and background key discovery
+
+PQ fingerprint reviews fetch and validate PEP data in up to four cancellable
+background tasks, leaving the ratchet actor available for sends. Review requests
+coalesce by conversation. Responses from older reviews or connections are
+ignored, and an identity learned while a fetch was pending fences its result.
+Only the actor applies observations, using the current trust policy; explicit
+blocks and fingerprint-bound decisions remain authoritative. Missing, malformed
+and refused bundles still invalidate older cached data. Confirmed absence shares
+the existing one-minute cache, while forced refreshes bypass it.
+
+Bootstrap/recovery recipient availability probes and the bounded encrypted fallback remain.
+The `stale_own_bundle_does_not_block_conversation_blind_trust` regression still
+requires a fresh probe to recover republished keys; negative caching removes its
+duplicate missing-bundle query. Native tests also cover sends during stalled
+background discovery and rejection of a delayed observation after identity change.
+
+Established sessions also precede per-send discovery: the actor first checks
+stored fingerprint-bound, unblocked ratchets, using the cached authoritative list
+or the persisted verified list when its memory cache is empty. Previously observed
+contact sessions can bootstrap a cache, while own copies always require a verified
+device list. A missing/changed/untrusted
+session still needs discovery. Send/probe completion does not schedule background
+metadata checks; a failed review does not gate an existing usable ratchet. A cryptographic failure may
+refresh keys and retry encryption once before network transmission; wire-send
+uncertainty is never retried or downgraded. The original bounded availability
+fallback remains for conversations without usable sessions.
+
+### Idle-send follow-up
+
+Successful sends no longer schedule key discovery. Authenticated incoming ratchet
+messages carry the protocol's normal key exchange. Existing pinned sessions remain
+usable when an unrelated background metadata refresh fails; metadata failures do
+not revoke the local identity or ratchet. Explicit review and bootstrap/recovery
+can still discover keys. Tests cover a failed background refresh followed by a
+send with zero key IQs, in addition to stalled discovery and empty memory caches.

@@ -773,6 +773,16 @@ pub enum Command {
         members: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<Vec<String>, crate::rooms::Error>>,
     },
+    KickRoom {
+        peer: String,
+        participant: crate::rooms::members::Participant,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::rooms::Error>>,
+    },
+    RemoveRoomMember {
+        peer: String,
+        address: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::rooms::Error>>,
+    },
     ManagedJoin {
         epoch: u64,
         peer: String,
@@ -1199,6 +1209,34 @@ impl Session {
                             let (network,epoch)=(network.clone(),room_epoch);
                             tokio::spawn(async move {
                                 room_operation(&network,&peer,epoch,&ticket,reply,false,crate::rooms::manage::invite(&network,&peer,members,epoch,id,&ticket)).await;
+                            });
+                        },
+                        Some(Command::KickRoom{peer,participant,reply})=>{
+                            if !online {let _=reply.send(Err(crate::rooms::Error::NotJoined));continue}
+                            let target=match crate::rooms::manage::prepare_kick(&rooms,&peer,&participant) {
+                                Ok(target)=>target,Err(error)=>{let _=reply.send(Err(error));continue}
+                            };
+                            let ticket=match room_jobs.begin(&peer){Ok(ticket)=>ticket,Err(error)=>{let _=reply.send(Err(error));continue}};
+                            let (network,epoch)=(network.clone(),room_epoch);
+                            tokio::spawn(async move {
+                                room_operation(&network,&peer,epoch,&ticket,reply,false,crate::rooms::manage::kick(&network,epoch,target,&ticket)).await;
+                            });
+                        },
+                        Some(Command::RemoveRoomMember{peer,address,reply})=>{
+                            if !online {let _=reply.send(Err(crate::rooms::Error::NotJoined));continue}
+                            let address=match bare(&address){Ok(address)=>address,Err(_)=>{let _=reply.send(Err(crate::rooms::Error::Invalid));continue}};
+                            let people=match rooms.member_removal_targets(&peer,&address){Ok(people)=>people,Err(error)=>{let _=reply.send(Err(error));continue}};
+                            let Some(id)=rooms.join_id(&peer) else{let _=reply.send(Err(crate::rooms::Error::NotJoined));continue};
+                            let targets=people.iter().map(|person|crate::rooms::manage::prepare_kick(&rooms,&peer,person)).collect::<Result<Vec<_>,_>>();
+                            let targets=match targets{Ok(targets)=>targets,Err(error)=>{let _=reply.send(Err(error));continue}};
+                            let ticket=match room_jobs.begin(&peer){Ok(ticket)=>ticket,Err(error)=>{let _=reply.send(Err(error));continue}};
+                            let (network,epoch)=(network.clone(),room_epoch);
+                            tokio::spawn(async move {
+                                let removal=async {
+                                    for target in targets {crate::rooms::manage::kick(&network,epoch,target,&ticket).await?;}
+                                    crate::rooms::manage::remove_member(&network,epoch,&peer,&address,id,&ticket).await
+                                };
+                                room_operation(&network,&peer,epoch,&ticket,reply,false,removal).await;
                             });
                         },
                         Some(Command::LeaveRoom{peer,reply})=>{

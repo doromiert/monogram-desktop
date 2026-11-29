@@ -423,3 +423,94 @@ Classic/Legacy incoming decryption uses loaded local-key availability rather
 than outgoing publication readiness. Private Secret Service stop/restart test
 proves automatic recovery with unchanged pinned identity. Android's separate
 Keystore lifecycle is unchanged; this correction is desktop-specific.
+
+OMEMO2 latency: both clients now keep background fingerprint key fetching outside
+foreground ratchet work. Peer/cache lifecycle fences, explicit refresh, orphan
+bundle recovery, block/trust checks and encrypted-only fallback remain. Android
+also indexes scoped reply IDs and paged media metadata to remove the database
+contention observed beside encryption. Both send paths first try validated,
+unblocked stored ratchets, retain verified device lists across restarts and permit
+one fresh-key encryption retry before transmission. Explicit reviews run in the
+background; successful sends do not trigger them.
+Unknown sessions, explicit blocks and own-device discovery remain enforced.
+Native/server, interoperability and migration regressions pass; physical-device
+sending timings remain a user acceptance check.
+
+OMEMO2 idle follow-up: neither client schedules key discovery on successful sends.
+Android applies active-device snapshots from PEP notifications directly and keeps
+established sessions on prekey-bundle replenishment. Both clients retain usable
+ratchets despite failed background metadata refresh; new-session bootstrap and
+one pre-transmission encryption recovery remain. Android additionally polls
+unacknowledged upload confirmation without exponential idle backoff. Android
+0.2.243 is installed and published with the same beta ID/signer after its62.12s
+exact-APK emulator gate and typed parser/JNI tests. Desktop runtimeaea10bc is
+delivered through ZenPkgsf63d419e and normal ZenOS rebuild; packaged smoke passes
+with246ms feedback and362ms maximum heartbeat gap. Native/server tests pass;
+phone initially felt slow, then the user reported fast sends. The follow-up
+phone trace recorded197ms cumulative encryption with no blocking send-side key
+lookup; repeated long-idle acceptance remains unverified. Genuine upload commit/ACK
+latency is separate from key discovery; desktop uses its existing HTTP deadlines,
+while Android has readback confirmation polling.
+
+### Media refresh and sticker cache (2026-11-29)
+
+Both clients deduplicate verified sticker bytes by SHA-256 within the account's
+private media cache, independently of changing server URLs. Upload reuse is
+bounded to256 references and scoped to the same account/conversation and mode;
+a bounded HTTPS HEAD confirms size/existence, while receivers retain complete
+cipher/hash verification. Hash metadata remains in the normal protected sharing
+payload; server-side pack publication is not enabled. Failed/unsupported probes
+use the normal upload path. Desktop's provider discovery still precedes reuse.
+
+Android-specific adapter corrections prevent a delayed duplicate acknowledgement
+from resurrecting a folded caption, preserve downloaded attachment state in an
+open chat, show circular round-video download placeholders, and restore cached
+scroll positions without synchronous MAM requests. Explicit calendar queries
+retain MAM. Mutable user records are serialized once for the native database.
+Android API35+ requests2x mixed-UI HDR headroom and restores the previous value;
+physical OEM brightness behavior remains a user acceptance check. Desktop keeps
+its existing color-managed media surfaces, without a global forced HDR flag.
+
+Verification so far:20 focused Android cases,38 core transfer/sharing cases,
+and14 desktop upload/sharing cases pass. Exact0.2.244APK survives62.85s stablePID
+emulator gate and typed packagedSmack/JNI checks, same beta ID and signer.
+Phone0.2.244 retest confirms complete history; a remaining1–2-second warm reopen wait led to0.2.245. Android now retains bounded native message snapshots (four chats,50 latest plus100 anchor rows per chat), delivers warm pages on the next UI turn without joining disk/backfill work, and maintains deletion/update/account boundaries. Seven focused cache/navigation regressions pass, including a blocked history executor; exact0.2.245APK passed62.84s stable-process and packagedSmack/JNI checks and is installed with the same beta identity. The user confirmed that the same warm-reopen flow now opens immediately on Android37; no instrumented paint-time claim is made.
+
+Desktop package4aef525 builds and passes its isolated startup smoke and focused catalog check. ZenPkgsb14fc6eb is published and installed by a normal main-input ZenOS rebuild; exact packagedm0f535mb is running through the installed wrapper with DBus responding. The Android cache is an adapter-specific repair; desktop keeps its existing retained chat views. Caption/sticker/round-video/HDR physical acceptance is not inferred from startup tests.
+
+
+### Room member removal (2026-11-29)
+
+Both clients await authoritative XEP-0045 removal acknowledgements and surface
+server errors. Admin/owner removal of a known bare-JID member revokes affiliation;
+current sessions are kicked first. Moderator-only or anonymous participant removal
+remains a live nickname kick. Desktop adds native confirmation to participant
+profiles and an admin/owner Remove Member… input beside Invite for offline members.
+Neither client optimistically claims removal; desktop occupant rows follow server
+presence. Account, join generation, role and self guards remain enforced.
+
+Verification: four Android native-ID/cache/executor tests and local Prosody member
+denial, offline revocation/rejoin denial and online removal scenarios pass. Six
+desktop room-operation tests pass; three UI eligibility/error/address tests and
+the native GTK confirmation/cancel/pending-under400ms/denial fixture pass. Final
+package and physical-phone acceptance remain separate delivery checks. Automated
+tests use synthetic rooms only.
+
+### Blade/Bob report follow-up (2026-11-29)
+
+Both clients suppress title-only metadata cards, including unusable cached cards,
+and put durable frequent reactions after favorites/pins and before defaults.
+Desktop reaction usage is stored separately from composed-emoji history. New live
+reactions to our own messages use existing system notifications with mute/preview
+controls; duplicate/removal/history/self events stay silent. Desktop search keeps
+rows while continuing through older server history one page at a time, stops on
+query/account changes, and reports unavailable archives inline. The existing
+100-result view bound remains; Android retains native result paging.
+
+Mobile0.2.248 also fixes attachment notification labels with rich captions and
+preview privacy, refreshes existing notices after downloads, uses a monochrome
+Monogram notification glyph, adds an account-local Contacts-page toggle, and
+checks socket health on quick foreground resumes. Existing typing/presence
+projection passes current-source checks; live acceptance on the reporter’s device
+is still separate. See mobile/docs/BLADE_REPORTS.md for verification and limits.
+No watch companion is included; the user assigned that exploration separately.
