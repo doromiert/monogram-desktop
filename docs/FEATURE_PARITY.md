@@ -520,3 +520,10 @@ state restoration. A muted video preview's app-name state cannot mute voice outp
 explicit user audio mute remains respected. The private PipeWire/WirePlumber null-sink
 regression covers both cases. Android continues to use its existing native media
 audio routing; this correction does not change the voice wire format or encryption.
+
+Legacy room retractions now follow the existing mobile encrypted-body/outer-reference
+path rather than rendering their fallback as text. Verified room author context is
+preserved during archive repair; both stanza-ID and old origin-ID references are
+tested with actual encrypted receive, media scrubbing, duplicate replay and cached
+fallback removal. Foreign authors/rooms, missing context and Classic/PQ originals
+remain protected from Legacy deletion.
