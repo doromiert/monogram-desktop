@@ -143,7 +143,7 @@ impl Uploads {
             let iq = task.iq.clone();
             std::thread::spawn(move || {
                 let result=match tokio::runtime::Builder::new_current_thread().enable_all().build(){
-                    Ok(rt)=>rt.block_on(async{tokio::select!{biased; _=stopped=>Err("Upload cancelled"), result=uploads::run(&iq,&work.owner,&work.id,&work.draft,work.mode,job)=>result}}),
+                    Ok(rt)=>rt.block_on(async{tokio::select!{biased; _=stopped=>Err("Upload cancelled"), result=uploads::run(&iq,&work.owner,&work.peer,&work.id,&work.draft,work.mode,job)=>result}}),
                     Err(_)=>Err("Upload runtime unavailable"),
                 };
                 let _ = tx.send(result);

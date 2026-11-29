@@ -331,6 +331,11 @@ impl Attachment {
         Link::parse(&self.wire_url)
     }
     pub fn key(&self) -> String {
+        if let (true, Some(size), Some(hash)) = (self.sticker, self.size, self.hashes.get("sha-256").filter(|hash| hash.len() == 32)) {
+            let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            return openssl::sha::sha256(format!("sticker-sha256\n{size}\n{hash}").as_bytes())
+                .iter().map(|b| format!("{b:02x}")).collect();
+        }
         let mut value = format!("{}\n{:?}", self.wire_url, self.size);
         for (algorithm, hash) in &self.hashes {
             value.push_str(&format!("\n{algorithm}:{}", STANDARD.encode(hash)));

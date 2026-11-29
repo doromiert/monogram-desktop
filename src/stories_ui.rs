@@ -446,7 +446,7 @@ impl Ui {
                     let mut pending=pending;
                     if pending.entry.is_none(){
                         let tx=ui.session.borrow().as_ref().map(|s|s.tx.clone()).ok_or("Reconnect before posting")?;let iq=crate::iq::Client::new(tx);let account=owner.clone();let id=pending.id.clone();let draft=pending.draft.clone();let task=job.clone();
-                        let uploaded=gio::spawn_blocking(move||tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"Could not start story upload")?.block_on(crate::uploads::run(&iq,&account,&id,&draft,crate::encryption_policy::Mode::Plain,task))).await.map_err(|_|"Story upload was interrupted")??;
+                        let uploaded=gio::spawn_blocking(move||tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"Could not start story upload")?.block_on(crate::uploads::run(&iq,&account,"",&id,&draft,crate::encryption_policy::Mode::Plain,task))).await.map_err(|_|"Story upload was interrupted")??;
                         let entry=crate::stories::Entry{id:pending.id.clone(),owner:owner.clone(),url:uploaded.attachment.wire_url,mime:uploaded.attachment.mime,caption:pending.caption.clone(),published:chrono::Utc::now().timestamp_millis()};entry.validate(entry.published).map_err(|_|"Choose a JPEG, PNG, WebP, GIF, MP4 or WebM file")?;pending.entry=Some(entry);
                     }
                     if job.cancel.load(Ordering::Acquire)||ui.generation.get()!=generation||ui.state.borrow().account!=owner{return Err("Story posting cancelled");}

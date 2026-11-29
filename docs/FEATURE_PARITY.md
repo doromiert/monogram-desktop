@@ -451,3 +451,27 @@ phone trace recorded197ms cumulative encryption with no blocking send-side key
 lookup; repeated long-idle acceptance remains unverified. Genuine upload commit/ACK
 latency is separate from key discovery; desktop uses its existing HTTP deadlines,
 while Android has readback confirmation polling.
+
+### Media refresh and sticker cache (2026-11-29)
+
+Both clients deduplicate verified sticker bytes by SHA-256 within the account's
+private media cache, independently of changing server URLs. Upload reuse is
+bounded to256 references and scoped to the same account/conversation and mode;
+a bounded HTTPS HEAD confirms size/existence, while receivers retain complete
+cipher/hash verification. Hash metadata remains in the normal protected sharing
+payload; server-side pack publication is not enabled. Failed/unsupported probes
+use the normal upload path. Desktop's provider discovery still precedes reuse.
+
+Android-specific adapter corrections prevent a delayed duplicate acknowledgement
+from resurrecting a folded caption, preserve downloaded attachment state in an
+open chat, show circular round-video download placeholders, and restore cached
+scroll positions without synchronous MAM requests. Explicit calendar queries
+retain MAM. Mutable user records are serialized once for the native database.
+Android API35+ requests2x mixed-UI HDR headroom and restores the previous value;
+physical OEM brightness behavior remains a user acceptance check. Desktop keeps
+its existing color-managed media surfaces, without a global forced HDR flag.
+
+Verification so far:20 focused Android cases,38 core transfer/sharing cases,
+and14 desktop upload/sharing cases pass. Exact0.2.244APK survives62.85s stablePID
+emulator gate and typed packagedSmack/JNI checks, same beta ID and signer.
+Phone retest and desktop package delivery are pending.

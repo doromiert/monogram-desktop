@@ -700,6 +700,45 @@ where
     Err("HTTPS upload failed")
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedSticker { scope: String, file: Attachment }
+static STICKER_CACHE: Mutex<()> = Mutex::new(());
+fn sticker_cache_path(owner: &str) -> Result<PathBuf> {
+    Ok(crate::downloads::account_root(owner)?.join("sticker-uploads.json"))
+}
+fn read_sticker_uploads(path: &Path) -> Vec<CachedSticker> {
+    let Ok(metadata) = fs::symlink_metadata(path) else { return Vec::new() };
+    if !metadata.file_type().is_file() || metadata.len() > 512 * 1024 { return Vec::new() }
+    fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Vec<CachedSticker>>(&bytes).ok())
+        .filter(|entries| entries.len() <= 256).unwrap_or_default()
+}
+fn sticker_upload(path: &Path, scope: &str, hash: &[u8], size: u64, encrypted: bool) -> Option<Attachment> {
+    let _guard = STICKER_CACHE.lock().ok()?;
+    read_sticker_uploads(path).into_iter().find(|entry| entry.scope == scope && entry.file.sticker
+        && entry.file.size == Some(size) && entry.file.hashes.get("sha-256").is_some_and(|value| value == hash)
+        && entry.file.valid_outgoing(encrypted)).map(|entry| entry.file)
+}
+fn remember_sticker_upload(path: &Path, scope: String, file: Attachment) -> std::io::Result<()> {
+    let Ok(_guard) = STICKER_CACHE.lock() else { return Ok(()) };
+    let mut entries = read_sticker_uploads(path);
+    entries.retain(|entry| entry.scope != scope || entry.file.hashes != file.hashes);
+    entries.insert(0, CachedSticker { scope, file }); entries.truncate(256);
+    let encoded = serde_json::to_vec(&entries)?;
+    if encoded.len() > 512 * 1024 { return Ok(()) }
+    let temporary = Partial(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
+    let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary.0)?;
+    output.write_all(&encoded)?; output.sync_all()?; drop(output);
+    fs::rename(&temporary.0, path)
+}
+async fn sticker_upload_present(client: &reqwest::Client, file: &Attachment, encrypted: bool) -> bool {
+    let Some(size) = file.size else { return false };
+    let Some(link) = crate::file_share::Link::parse(&file.wire_url) else { return false };
+    let Ok(response) = client.head(link.url.clone()).timeout(Duration::from_secs(2)).header("Accept-Encoding", "identity").send().await else { return false };
+    response.status() == reqwest::StatusCode::OK && response.headers().get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok())
+        == size.checked_add(if encrypted {16} else {0})
+}
+
 pub struct Uploaded {
     pub attachment: Attachment,
     pub snapshot: PathBuf,
@@ -707,6 +746,7 @@ pub struct Uploaded {
 pub async fn run(
     iq: &Client,
     owner: &str,
+    peer: &str,
     id: &str,
     draft: &Draft,
     mode: crate::encryption_policy::Mode,
@@ -725,6 +765,19 @@ pub async fn run(
         .saturating_sub(if encrypted { 16 } else { 0 })
         .min(MAX);
     let prepared = prepare(snapshot_path(owner, id)?, draft, limit, &job)?;
+    let client = crate::downloads::https_client_builder()
+        .build()
+        .map_err(|_| "HTTPS unavailable")?;
+    let cache_scope: String = openssl::sha::sha256(format!("{peer}\n{encrypted}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let cache_path = draft.sticker.then(|| sticker_cache_path(owner).ok()).flatten();
+    if let Some(path) = &cache_path {
+        if let Some(mut attachment) = sticker_upload(path, &cache_scope, &prepared.hash, prepared.size, encrypted) {
+            if sticker_upload_present(&client, &attachment, encrypted).await {
+                job.check()?; attachment.name = prepared.name; attachment.mime = prepared.mime;
+                return Ok(Uploaded { attachment, snapshot: prepared.path });
+            }
+        }
+    }
     let filename = if opaque {
         format!("{}.bin", uuid::Uuid::new_v4())
     } else {
@@ -755,9 +808,6 @@ pub async fn run(
     if wire.size != wire_size {
         return Err("Upload size mismatch");
     }
-    let client = crate::downloads::https_client_builder()
-        .build()
-        .map_err(|_| "HTTPS unavailable")?;
     let slot = put_with_slots(
         &client,
         mime,
@@ -809,6 +859,7 @@ pub async fn run(
     if !attachment.valid_outgoing(encrypted) {
         return Err("Invalid uploaded attachment");
     }
+    if let Some(path) = cache_path { let _ = remember_sticker_upload(&path, cache_scope, attachment.clone()); }
     Ok(Uploaded {
         attachment,
         snapshot: prepared.path,
@@ -919,9 +970,13 @@ mod tests {
                     workers.push(std::thread::spawn(move||{
                         let Ok(mut socket)=tls.accept(socket) else{return;};let mut header=Vec::new();let mut byte=[0];
                         while header.len()<16384 && !header.ends_with(b"\r\n\r\n"){if socket.read(&mut byte).ok()!=Some(1){return;}header.push(byte[0]);}
-                        let header=String::from_utf8(header).unwrap();let length=header.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length:").map(|v|v.trim().parse::<usize>().unwrap())).unwrap();if header.starts_with("PUT /slow-body "){std::thread::sleep(Duration::from_millis(250));}let mut body=vec![0;length];if socket.read_exact(&mut body).is_err(){return;}
+                        let header=String::from_utf8(header).unwrap();let length=header.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length:").map(|v|v.trim().parse::<usize>().unwrap())).unwrap_or(0);if header.starts_with("PUT /slow-body "){std::thread::sleep(Duration::from_millis(250));}let mut body=vec![0;length];if socket.read_exact(&mut body).is_err(){return;}
                         let attempt={let mut requests=seen.lock().unwrap();requests.push((header.clone(),body));requests.len()};
-                        if header.starts_with("PUT /reject "){let _=write!(socket,"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
+                        if header.starts_with("HEAD ") {
+                            let (status,length)=if header.starts_with("HEAD /present "){("200 OK",19)}else if header.starts_with("HEAD /wrong "){("200 OK",3)}else{("404 Not Found",0)};
+                            let _=write!(socket,"HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+                        }
+                        else if header.starts_with("PUT /reject "){let _=write!(socket,"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
                         else if header.starts_with("PUT /conflict-0 "){let _=write!(socket,"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
                         else if header.starts_with("PUT /slow-body ") || header.starts_with("PUT /conflict-1 ") || header.starts_with("PUT /recover-") && attempt==2 {let _=write!(socket,"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
                         else {while !stopped.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(2));}}
@@ -1356,5 +1411,38 @@ mod tests {
         let mut stopped = input(&path, b"short", None);
         stopped.job.stop();
         assert_eq!(stopped.next().unwrap_err(), "Upload cancelled");
+    }
+    #[test]
+    fn sticker_upload_cache_is_private_scoped_and_hash_bound() {
+        let root = std::env::temp_dir().join(format!("monogram-sticker-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap(); let _cleanup = Directory(root.clone());
+        let path = root.join("cache.json");
+        let mut file = Attachment::bare(&format!("aesgcm://files.example.org/a#{}", "a".repeat(88))).unwrap();
+        file.name = "sticker.webp".into(); file.mime = "image/webp".into(); file.size = Some(3); file.sticker = true;
+        file.hashes.insert("sha-256".into(), vec![1;32]);
+        remember_sticker_upload(&path, "bob-encrypted".into(), file.clone()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(sticker_upload(&path,"bob-encrypted",&[1;32],3,true).unwrap().wire_url,file.wire_url);
+        assert!(sticker_upload(&path,"carol-encrypted",&[1;32],3,true).is_none());
+        assert!(sticker_upload(&path,"bob-encrypted",&[2;32],3,true).is_none());
+        assert!(sticker_upload(&path,"bob-encrypted",&[1;32],3,false).is_none());
+        assert!(sticker_upload(&path,"bob-encrypted",&[1;32],4,true).is_none());
+        let mut second = file.clone(); second.wire_url = format!("aesgcm://other.example.org/b#{}", "b".repeat(88));
+        assert_eq!(file.key(),second.key());second.hashes.insert("sha-256".into(),vec![2;32]);assert_ne!(file.key(),second.key());
+        fs::write(&path,b"invalid-cache").unwrap();assert!(sticker_upload(&path,"bob-encrypted",&[1;32],3,true).is_none());
+    }
+    #[test]
+    fn sticker_reuse_probe_checks_encrypted_length_without_get_or_put() {
+        let https=Https::new();let client=https.client();
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            for (path,expected) in [("present",true),("missing",false),("wrong",false)] {
+                let mut file=Attachment::bare(&format!("aesgcm{}/{path}#{}", &https.url[5..],"a".repeat(88))).unwrap();
+                file.size=Some(3);
+                assert_eq!(sticker_upload_present(&client,&file,true).await,expected);
+            }
+        });
+        let requests=https.requests.lock().unwrap();assert_eq!(requests.len(),3);
+        assert!(requests.iter().all(|(header,body)|header.starts_with("HEAD ") && !header.contains('#') && body.is_empty()));
     }
 }
