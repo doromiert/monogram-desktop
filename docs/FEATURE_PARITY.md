@@ -479,18 +479,19 @@ Phone0.2.244 retest confirms complete history; a remaining1–2-second warm reop
 Desktop package4aef525 builds and passes its isolated startup smoke and focused catalog check. ZenPkgsb14fc6eb is published and installed by a normal main-input ZenOS rebuild; exact packagedm0f535mb is running through the installed wrapper with DBus responding. The Android cache is an adapter-specific repair; desktop keeps its existing retained chat views. Caption/sticker/round-video/HDR physical acceptance is not inferred from startup tests.
 
 
-### Room participant removal (2026-11-29)
+### Room member removal (2026-11-29)
 
-Mobile's native profile/member-list removal now reaches the XEP-0045 kick
-backend instead of optimistically removing a row before an unsupported request
-fails. Both clients await server approval, preserve membership affiliations,
-validate the current room/occupant and account context, and display rejection
-errors. Desktop adds the action to a moderator/administrator/owner's room
-participant profile, with native destructive confirmation and immediate pending
-feedback; only server presence removes an occupant from the desktop roster.
+Both clients await authoritative XEP-0045 removal acknowledgements and surface
+server errors. Admin/owner removal of a known bare-JID member revokes affiliation;
+current sessions are kicked first. Moderator-only or anonymous participant removal
+remains a live nickname kick. Desktop adds native confirmation to participant
+profiles and an admin/owner Remove Member… input beside Invite for offline members.
+Neither client optimistically claims removal; desktop occupant rows follow server
+presence. Account, join generation, role and self guards remain enforced.
 
-Verification: three Android native-ID mapping/stale-target tests and a real
-local Prosody owner-kick/member-denial scenario pass. Five desktop room-operation
-tests cover request shape, target validation and ACK/error forwarding, and the
-UI eligibility test passes. Final native UI fixture, package and phone acceptance
-remain in progress; no real human-room membership is used by automated tests.
+Verification: four Android native-ID/cache/executor tests and local Prosody member
+denial, offline revocation/rejoin denial and online removal scenarios pass. Six
+desktop room-operation tests pass; three UI eligibility/error/address tests and
+the native GTK confirmation/cancel/pending-under400ms/denial fixture pass. Final
+package and physical-phone acceptance remain separate delivery checks. Automated
+tests use synthetic rooms only.

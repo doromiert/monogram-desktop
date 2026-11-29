@@ -412,6 +412,16 @@ fn kick_request(nick: &str) -> Element {
         .build()
 }
 
+fn remove_member_request(address: &str) -> Element {
+    Element::builder("query", ADMIN)
+        .append(attr(
+            attr(el("item", ADMIN), "jid", address),
+            "affiliation",
+            "none",
+        ))
+        .build()
+}
+
 /// Ask the service to remove the currently validated occupant. The protocol
 /// loop fences this request by account epoch, room join ID, and ticket.
 pub async fn kick(
@@ -428,6 +438,41 @@ pub async fn kick(
         ticket,
         iq::Kind::Set,
         kick_request(&target.nick),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Revoke a member affiliation, including for an offline room member.
+///
+/// This is intentionally distinct from [`kick`]: XEP-0045 role changes apply
+/// to a current nickname, whereas affiliation changes apply to a bare account
+/// JID and persist after the occupant leaves.
+pub async fn remove_member(
+    network: &mpsc::UnboundedSender<Command>,
+    epoch: u64,
+    room: &str,
+    address: &str,
+    join_id: u64,
+    ticket: &Ticket,
+) -> Result<()> {
+    let room = bare(room)?;
+    let address = bare(address)?;
+    if address
+        .parse::<Jid>()
+        .ok()
+        .is_none_or(|jid| jid.node().is_none())
+    {
+        return Err(Error::Invalid);
+    }
+    checked_iq(
+        network,
+        epoch,
+        &room,
+        join_id,
+        ticket,
+        iq::Kind::Set,
+        remove_member_request(&address),
     )
     .await?;
     Ok(())
@@ -839,6 +884,65 @@ mod tests {
         let Some(Command::ManagedIq { reply, .. }) = commands.recv().await else {
             panic!("kick must submit a managed IQ");
         };
+        reply
+            .send(Err(iq::Error::Rejected {
+                condition: "forbidden".into(),
+                pubsub: None,
+            }))
+            .unwrap();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(Error::Request(iq::Error::Rejected { .. }))
+        ));
+        assert!(!ticket.load(Ordering::Acquire));
+    }
+    #[tokio::test]
+    async fn remove_member_uses_bare_jid_affiliation_none_and_returns_server_result() {
+        let (network, mut commands) = mpsc::unbounded_channel();
+        let ticket = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            remove_member(
+                &network,
+                9,
+                KICK_ROOM,
+                "conference.example.invalid",
+                7,
+                &ticket
+            )
+            .await,
+            Err(Error::Invalid)
+        );
+        assert!(commands.try_recv().is_err());
+
+        let task_network = network.clone();
+        let task_ticket = ticket.clone();
+        let task = tokio::spawn(async move {
+            remove_member(
+                &task_network,
+                9,
+                KICK_ROOM,
+                "target@example.invalid",
+                7,
+                &task_ticket,
+            )
+            .await
+        });
+        let Some(Command::ManagedIq {
+            epoch,
+            peer,
+            id,
+            ticket: sent_ticket,
+            kind,
+            payload,
+            reply,
+        }) = commands.recv().await
+        else {
+            panic!("member removal must submit a managed IQ");
+        };
+        assert_eq!((epoch, peer.as_str(), id), (9, KICK_ROOM, 7));
+        assert!(Arc::ptr_eq(&ticket, &sent_ticket));
+        assert!(matches!(kind, iq::Kind::Set));
+        assert_eq!(payload.0, remove_member_request("target@example.invalid"));
         reply
             .send(Err(iq::Error::Rejected {
                 condition: "forbidden".into(),

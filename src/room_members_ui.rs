@@ -1,6 +1,6 @@
 //! Participants panel for rooms: a right-hand utility pane with an invite button, a search field
 //! and the occupants grouped into Owners, Administrators and Participants.
-use crate::{rooms::members::Participant, ui::Ui, widgets::*};
+use crate::{protocol::Command, rooms::members::Participant, ui::Ui, widgets::*};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::{
@@ -97,6 +97,23 @@ fn presence_label(show: &str) -> &'static str {
         _ => "Online",
     }
 }
+fn can_remove_room_members(people:&[Participant])->bool {
+    people.iter().find(|person|person.own)
+        .is_some_and(|person|matches!(person.affiliation.as_str(),"owner"|"admin"))
+}
+fn remove_member_address(value:&str,owner:&str)->Result<String,&'static str> {
+    let address=crate::protocol::bare(value.trim()).map_err(|_|"Enter a full XMPP address without a resource.")?;
+    if crate::protocol::bare(owner).ok().as_deref()==Some(address.as_str()) {return Err("You cannot remove yourself from the room.")}
+    Ok(address)
+}
+pub(crate) fn room_removal_error(error:&crate::rooms::Error)->String {
+    let message:String=match error {
+        crate::rooms::Error::Forbidden=>"You do not have permission to remove this room member.".into(),
+        crate::rooms::Error::NotJoined=>"Join this room before removing a member.".into(),
+        _=>error.to_string(),
+    };
+    crate::text_safety::visible(&message,256)
+}
 
 pub struct ParticipantsView {
     pub room: String,
@@ -106,6 +123,7 @@ pub struct ParticipantsView {
     search: gtk::SearchEntry,
     stack: gtk::Stack,
     empty: adw::StatusPage,
+    remove_member: gtk::Button,
     all: RefCell<Vec<Participant>>,
     pending: Cell<bool>,
 }
@@ -133,6 +151,7 @@ impl ParticipantsView {
                 .map(|record|record.nickname.as_str()).filter(|name|!name.is_empty());
             crate::text_safety::display_nick(local.unwrap_or(&person.nick),person.own)
         });
+        self.remove_member.set_visible(can_remove_room_members(&self.all.borrow()));
         let items: Vec<glib::BoxedAnyObject> =
             rows.iter().cloned().map(glib::BoxedAnyObject::new).collect();
         self.model.splice(0, self.model.n_items(), &items);
@@ -385,10 +404,16 @@ impl Ui {
             .build();
         invite.set_child(Some(&content));
         invite.set_halign(gtk::Align::Center);
-        invite.set_margin_top(12);
         invite.set_sensitive(chat.room_joined && self.online.get());
         let peer = chat.jid.clone();
         self.weak_button(&invite, move |ui| ui.invite_to_room(&peer));
+        let remove_member=gtk::Button::new();
+        remove_member.set_child(Some(&adw::ButtonContent::builder().icon_name("user-trash-symbolic").label("Remove Member…").build()));
+        remove_member.add_css_class("destructive-action");
+        remove_member.set_sensitive(chat.room_joined&&self.online.get());
+        remove_member.set_visible(self.room_rosters.borrow().get(&chat.jid).is_some_and(|people|can_remove_room_members(people)));
+        let peer=chat.jid.clone();self.weak_button(&remove_member,move|ui|ui.remove_room_member_dialog(&peer));
+        let actions=bx(false,6);actions.set_halign(gtk::Align::Center);actions.set_margin_top(12);actions.append(&invite);actions.append(&remove_member);
         let empty = adw::StatusPage::new();
         empty.add_css_class("compact");
         let stack = gtk::Stack::new();
@@ -396,7 +421,7 @@ impl Ui {
         stack.add_named(&empty, Some("empty"));
         stack.set_vexpand(true);
         let body = bx(true, 12);
-        body.append(&invite);
+        body.append(&actions);
         body.append(&search);
         body.append(&stack);
 
@@ -421,6 +446,7 @@ impl Ui {
             search: search.clone(),
             stack,
             empty,
+            remove_member,
             all: RefCell::new(
                 self.room_rosters
                     .borrow()
@@ -462,6 +488,52 @@ impl Ui {
         if let Some(view) = view.filter(|view| view.room == room) {
             view.update(people);
         }
+    }
+
+    fn remove_room_member_dialog(self:&Rc<Self>,room:&str) {
+        let owner=self.state.borrow().account.clone();let generation=self.generation.get();
+        let entry=adw::EntryRow::builder().title("Member address").build();
+        let group=gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();group.append(&entry);
+        let feedback=wrap("","caption dim-label");feedback.set_xalign(0.);feedback.set_visible(false);
+        let content=bx(true,6);content.append(&group);content.append(&feedback);
+        let alert=adw::AlertDialog::builder().heading("Remove Room Member").body("Enter the full XMPP address of a member, including someone who is currently offline.").extra_child(&content).build();
+        alert.add_responses(&[("cancel","Cancel"),("continue","Continue")]);alert.set_default_response(Some("continue"));alert.set_close_response("cancel");alert.set_response_enabled("continue",false);alert.set_response_appearance("continue",adw::ResponseAppearance::Suggested);
+        let alert_weak=alert.downgrade();let owner_for_entry=owner.clone();
+        entry.connect_changed(move|entry|if let Some(alert)=alert_weak.upgrade(){
+            match remove_member_address(&entry.text(),&owner_for_entry) {
+                Ok(_)=>{feedback.set_visible(false);alert.set_response_enabled("continue",true);}
+                Err(error)=>{feedback.set_label(error);feedback.set_visible(!entry.text().trim().is_empty());alert.set_response_enabled("continue",false);}
+            }
+        });
+        let weak=Rc::downgrade(self);let room=room.to_owned();let response_entry=entry.clone();
+        alert.connect_response(Some("continue"),move|_,_|{
+            let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
+            if let Ok(address)=remove_member_address(&response_entry.text(),&owner){ui.confirm_remove_room_member(&room,&address);}
+        });
+        alert.present(Some(&self.window));entry.grab_focus();
+    }
+    fn confirm_remove_room_member(self:&Rc<Self>,room:&str,address:&str) {
+        let shown=crate::text_safety::visible(address,256);let room_label=crate::text_safety::visible(room,256);
+        let alert=adw::AlertDialog::builder().heading(format!("Remove {shown} from This Room?")).body(format!("{shown} will lose membership in {room_label}, including while offline.")).build();
+        alert.add_responses(&[("cancel","Cancel"),("remove","Remove")]);alert.set_default_response(Some("cancel"));alert.set_close_response("cancel");alert.set_response_appearance("remove",adw::ResponseAppearance::Destructive);
+        let weak=Rc::downgrade(self);let room=room.to_owned();let address=address.to_owned();let generation=self.generation.get();let owner=self.state.borrow().account.clone();
+        alert.connect_response(Some("remove"),move|_,_|{
+            let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
+            let (reply,receive)=tokio::sync::oneshot::channel();
+            if !ui.command(Command::RemoveRoomMember{peer:room.clone(),address:address.clone(),reply}) {ui.notice("Reconnect before removing a room member.");return;}
+            let shown=crate::text_safety::visible(&address,256);let pending=adw::Toast::new(&format!("Removing {shown} from this room…"));pending.set_timeout(0);ui.show_toast(pending.clone());
+            let weak=Rc::downgrade(&ui);let owner=owner.clone();
+            glib::spawn_future_local(async move {
+                let result=receive.await;pending.dismiss();
+                let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
+                match result {
+                    Ok(Ok(()))=>ui.notice("Room membership removed."),
+                    Ok(Err(error))=>ui.notice(&format!("Could not remove {shown}: {}",room_removal_error(&error))),
+                    Err(_)=>ui.notice(&format!("Could not remove {shown}: the request was interrupted.")),
+                }
+            });
+        });
+        alert.present(Some(&self.window));
     }
 
     fn invite_to_room(self: &Rc<Self>, peer: &str) {
@@ -516,6 +588,25 @@ mod tests {
             own,
             hats: Vec::new(),
         }
+    }
+
+    #[test]
+    fn offline_member_removal_requires_admin_or_owner_and_a_bare_nonself_address() {
+        assert!(can_remove_room_members(&[person("self","owner",true)]));
+        assert!(can_remove_room_members(&[person("self","admin",true)]));
+        let mut moderator=person("self","member",true);moderator.role="moderator".into();
+        assert!(!can_remove_room_members(&[moderator]),"a moderator can kick occupants but cannot revoke offline membership");
+        assert!(!can_remove_room_members(&[person("self","member",true)]));
+        assert_eq!(remove_member_address(" member@example.org ","owner@example.org"),Ok("member@example.org".into()));
+        assert!(remove_member_address("member@example.org/phone","owner@example.org").is_err());
+        assert!(remove_member_address("not-an-address","owner@example.org").is_err());
+        assert_eq!(remove_member_address("owner@example.org","owner@example.org"),Err("You cannot remove yourself from the room."));
+    }
+
+    #[test]
+    fn removal_failures_describe_moderation_not_message_sending() {
+        assert_eq!(room_removal_error(&crate::rooms::Error::Forbidden),"You do not have permission to remove this room member.");
+        assert_eq!(room_removal_error(&crate::rooms::Error::NotJoined),"Join this room before removing a member.");
     }
 
     #[test]

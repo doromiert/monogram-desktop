@@ -48,6 +48,12 @@ pub struct Rooms {
 }
 
 impl Rooms {
+    pub fn member_removal_targets(&self, room: &str, address: &str) -> Result<Vec<members::Participant>> {
+        if !self.is_joined(room) {return Err(Error::NotJoined);}
+        let address=bare(address)?;
+        if address==self.owner {return Err(Error::Forbidden);}
+        self.identities.member_removal_targets(room,&address)
+    }
     pub fn kick_target(&self, room: &str, selected: &members::Participant) -> Result<members::Participant> {
         if !self.is_joined(room) { return Err(Error::NotJoined); }
         self.identities.kick_target(room, selected)

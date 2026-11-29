@@ -6,10 +6,16 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-fn can_remove_room_participant(people:&[crate::rooms::members::Participant],target:&crate::rooms::members::Participant)->bool {
-    let Some(local)=people.iter().find(|person|person.own) else{return false};
-    !target.own && people.iter().any(|person|person==target)
-        && (matches!(local.affiliation.as_str(),"owner"|"admin")||local.role=="moderator")
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum RoomRemovalTarget { Member(String), Occupant(crate::rooms::members::Participant) }
+fn room_removal_target(people:&[crate::rooms::members::Participant],target:&crate::rooms::members::Participant)->Option<RoomRemovalTarget> {
+    let local=people.iter().find(|person|person.own)?;
+    if target.own||!people.iter().any(|person|person==target){return None}
+    if matches!(local.affiliation.as_str(),"owner"|"admin")
+        && let Some(address)=target.jid.as_ref().filter(|address|crate::protocol::bare(address).ok().as_deref()==Some(address.as_str()))
+    {return Some(RoomRemovalTarget::Member(address.clone()))}
+    (local.role=="moderator"||matches!(local.affiliation.as_str(),"owner"|"admin"))
+        .then(||RoomRemovalTarget::Occupant(target.clone()))
 }
 
 pub(crate) struct ProfileControls {
@@ -194,16 +200,16 @@ impl Ui {
             content.append(&edit);
         }
         if let (Some((room_id,_)),Some(participant))=(room.as_ref(),participant.as_ref()) {
-            let allowed=self.room_rosters.borrow().get(room_id)
-                .is_some_and(|people|can_remove_room_participant(people,participant));
-            if allowed {
+            let removal=self.room_rosters.borrow().get(room_id)
+                .and_then(|people|room_removal_target(people,participant));
+            if let Some(removal)=removal {
                 let remove=gtk::Button::with_label("Remove from Room");
                 remove.add_css_class("destructive-action");
                 if preferred_focus.is_none(){preferred_focus=Some(remove.clone());}
                 let ui=Rc::downgrade(self);let room_id=room_id.clone();let participant=participant.clone();let pop=popup.downgrade();
                 remove.connect_clicked(move |_|if let Some(ui)=ui.upgrade(){
                     if let Some(pop)=pop.upgrade(){pop.popdown();}
-                    ui.confirm_remove_room_participant(&room_id,&participant);
+                    ui.confirm_remove_room_participant(&room_id,&participant,removal.clone());
                 });
                 content.append(&remove);
             }
@@ -293,7 +299,7 @@ impl Ui {
             }
         });
     }
-    fn confirm_remove_room_participant(self:&Rc<Self>,room:&str,participant:&crate::rooms::members::Participant) {
+    fn confirm_remove_room_participant(self:&Rc<Self>,room:&str,participant:&crate::rooms::members::Participant,removal:RoomRemovalTarget) {
         let name=crate::text_safety::visible(&participant.nick,128);
         let room_label=crate::text_safety::visible(room,256);
         let alert=adw::AlertDialog::builder()
@@ -309,7 +315,12 @@ impl Ui {
             let Some(ui)=ui.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
             let name=crate::text_safety::visible(&participant.nick,128);
             let (reply,receive)=tokio::sync::oneshot::channel();
-            if !ui.command(Command::KickRoom{peer:room.clone(),participant:participant.clone(),reply}) {
+            let membership=matches!(&removal,RoomRemovalTarget::Member(_));
+            let sent=match &removal {
+                RoomRemovalTarget::Member(address)=>ui.command(Command::RemoveRoomMember{peer:room.clone(),address:address.clone(),reply}),
+                RoomRemovalTarget::Occupant(participant)=>ui.command(Command::KickRoom{peer:room.clone(),participant:participant.clone(),reply}),
+            };
+            if !sent {
                 ui.notice("Reconnect before removing someone from this room.");return;
             }
             let pending=adw::Toast::new(&format!("Removing {name} from this room…"));pending.set_timeout(0);ui.show_toast(pending.clone());
@@ -319,8 +330,8 @@ impl Ui {
                 pending.dismiss();
                 let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==owner)else{return};
                 match result {
-                    Ok(Ok(()))=>ui.notice("Removal requested. Waiting for the room's participant list to update."),
-                    Ok(Err(error))=>ui.notice(&format!("Could not remove {name}: {}",crate::text_safety::visible(&error.to_string(),256))),
+                    Ok(Ok(()))=>ui.notice(if membership {"Membership removed. Waiting for the room's participant list to update."} else {"Removal requested. Waiting for the room's participant list to update."}),
+                    Ok(Err(error))=>ui.notice(&format!("Could not remove {name}: {}",crate::room_members_ui::room_removal_error(&error))),
                     Err(_)=>ui.notice(&format!("Could not remove {name}: the request was interrupted.")),
                 }
             });
@@ -382,17 +393,21 @@ mod tests {
         nick:nick.into(),jid:Some(format!("{}@example.invalid",nick.to_lowercase())),affiliation:affiliation.into(),role:role.into(),show:String::new(),own,hats:vec![]
     }}
     #[test]
-    fn participant_removal_is_only_offered_to_room_moderators_for_someone_else() {
+    fn participant_removal_uses_membership_for_admins_and_kicks_for_moderators_or_anonymous_rooms() {
         let target=room_person("Target","member","participant",false);
-        for (affiliation,role) in [("owner","participant"),("admin","participant"),("member","moderator")] {
+        for (affiliation,role) in [("owner","participant"),("admin","participant")] {
             let local=room_person("Local",affiliation,role,true);
-            assert!(can_remove_room_participant(&[local,target.clone()],&target));
+            assert_eq!(room_removal_target(&[local,target.clone()],&target),Some(RoomRemovalTarget::Member("target@example.invalid".into())));
         }
+        let moderator=room_person("Local","member","moderator",true);
+        assert_eq!(room_removal_target(&[moderator,target.clone()],&target),Some(RoomRemovalTarget::Occupant(target.clone())));
+        let mut anonymous=target.clone();anonymous.jid=None;let owner=room_person("Local","owner","moderator",true);
+        assert_eq!(room_removal_target(&[owner,anonymous.clone()],&anonymous),Some(RoomRemovalTarget::Occupant(anonymous)));
         let ordinary=room_person("Local","member","participant",true);
-        assert!(!can_remove_room_participant(&[ordinary,target.clone()],&target));
+        assert_eq!(room_removal_target(&[ordinary,target.clone()],&target),None);
         let local=room_person("Local","owner","moderator",true);
-        assert!(!can_remove_room_participant(&[local.clone(),target.clone()],&local));
-        assert!(!can_remove_room_participant(&[local],&target));
+        assert_eq!(room_removal_target(&[local.clone(),target.clone()],&local),None);
+        assert_eq!(room_removal_target(&[local],&target),None);
     }
 
     fn settle(milliseconds:u64) {let context=glib::MainContext::default();let until=Instant::now()+Duration::from_millis(milliseconds);while Instant::now()<until{while context.iteration(false){}std::thread::sleep(Duration::from_millis(2));}}
@@ -412,10 +427,11 @@ mod tests {
         ui.store.save_account(&Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();ui.activate_state(State::live(owner,vec![]));
         let local=room_person("Local","owner","moderator",true);let target=room_person("Target","member","participant",false);ui.room_roster_changed(room,vec![local,target.clone()]);
         let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();ui.session.replace(Some(crate::protocol::Session::fixture_channel(tx)));ui.window.present();settle(200);
-        ui.confirm_remove_room_participant(room,&target);settle(100);let dialog=ui.window.visible_dialog().expect("confirmation appears");
+        let removal=room_removal_target(ui.room_rosters.borrow().get(room).unwrap(),&target).unwrap();
+        ui.confirm_remove_room_participant(room,&target,removal.clone());settle(100);let dialog=ui.window.visible_dialog().expect("confirmation appears");
         assert!(find_button(dialog.upcast_ref(),"Cancel").is_some());assert!(find_button(dialog.upcast_ref(),"Remove").is_some());dialog.close();settle(100);assert!(commands.try_recv().is_err(),"cancel sends nothing");
-        ui.confirm_remove_room_participant(room,&target);settle(100);let dialog=ui.window.visible_dialog().expect("confirmation appears again");let started=Instant::now();find_button(dialog.upcast_ref(),"Remove").expect("destructive action").emit_clicked();settle(100);assert!(started.elapsed()<Duration::from_millis(400),"pending feedback misses the Doherty threshold");
-        assert!(shows_text(ui.toast.upcast_ref(),"Removing Target"));let reply=match commands.try_recv().expect("kick command") {Command::KickRoom{peer,participant,reply}=>{assert_eq!(peer,room);assert_eq!(participant,target);reply},command=>panic!("unexpected command: {command:?}")};
+        ui.confirm_remove_room_participant(room,&target,removal);settle(100);let dialog=ui.window.visible_dialog().expect("confirmation appears again");let started=Instant::now();find_button(dialog.upcast_ref(),"Remove").expect("destructive action").emit_clicked();settle(100);assert!(started.elapsed()<Duration::from_millis(400),"pending feedback misses the Doherty threshold");
+        assert!(shows_text(ui.toast.upcast_ref(),"Removing Target"));let reply=match commands.try_recv().expect("member removal command") {Command::RemoveRoomMember{peer,address,reply}=>{assert_eq!(peer,room);assert_eq!(address,"target@example.invalid");reply},command=>panic!("unexpected command: {command:?}")};
         reply.send(Err(crate::rooms::Error::Forbidden)).unwrap();settle(200);assert!(shows_text(ui.toast.upcast_ref(),"Could not remove Target"));assert_eq!(ui.room_rosters.borrow().get(room).unwrap().len(),2,"a denial never removes the participant locally");ui.window.close();
     }
     #[test]
