@@ -474,4 +474,6 @@ its existing color-managed media surfaces, without a global forced HDR flag.
 Verification so far:20 focused Android cases,38 core transfer/sharing cases,
 and14 desktop upload/sharing cases pass. Exact0.2.244APK survives62.85s stablePID
 emulator gate and typed packagedSmack/JNI checks, same beta ID and signer.
-Phone retest and desktop package delivery are pending.
+Phone0.2.244 retest confirms complete history; a remaining1–2-second warm reopen wait led to0.2.245. Android now retains bounded native message snapshots (four chats,50 latest plus100 anchor rows per chat), delivers warm pages on the next UI turn without joining disk/backfill work, and maintains deletion/update/account boundaries. Seven focused cache/navigation regressions pass, including a blocked history executor; exact0.2.245APK passed62.84s stable-process and packagedSmack/JNI checks and is installed with the same beta identity. Warm-reopen phone acceptance is pending.
+
+Desktop package4aef525 builds and passes its isolated startup smoke and focused catalog check. ZenPkgsb14fc6eb is published and installed by a normal main-input ZenOS rebuild; exact packagedm0f535mb is running through the installed wrapper with DBus responding. The Android cache is an adapter-specific repair; desktop keeps its existing retained chat views. Caption/sticker/round-video/HDR physical acceptance is not inferred from startup tests.
