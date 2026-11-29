@@ -1026,6 +1026,13 @@ fn clean(value: &str, limit: usize) -> String {
     }
     text
 }
+fn useful_metadata(fields: &HashMap<String, String>) -> bool {
+    let value = |key: &str| fields.get(key).map(String::as_str).unwrap_or("").trim();
+    let title = fields.get("og:title").or_else(|| fields.get("title")).map(String::as_str).unwrap_or("").trim();
+    let description = fields.get("og:description").or_else(|| fields.get("description")).map(String::as_str).unwrap_or("").trim();
+    !title.is_empty() && ((!description.is_empty() && !description.eq_ignore_ascii_case(title))
+        || !value("og:image").is_empty() || ["og:video", "og:video:url", "og:video:secure_url"].iter().any(|key| !value(key).is_empty()))
+}
 pub fn metadata(html: &str) -> HashMap<String, String> {
     let lower = html.to_ascii_lowercase();
     let mut fields = HashMap::new();
@@ -1305,6 +1312,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         fields = Some(youtube_metadata(&response.bytes)?);
     }
     let fields = fields.ok_or("No preview metadata")?;
+    if !useful_metadata(&fields) { return Err("No useful preview metadata"); }
     let og_type = fields
         .get("og:type")
         .map(|s| s.to_ascii_lowercase())
@@ -1584,6 +1592,8 @@ impl Store {
                 preview.media = None;
             }
         }
+        if preview.thumbnail.is_none() && preview.media.is_none()
+            && (preview.description.trim().is_empty() || preview.description.eq_ignore_ascii_case(&preview.title)) { return None; }
         Some(preview)
     }
     pub fn link_preview_expiry(&self, owner: &str, address: &str) -> Option<i64> {
@@ -1654,6 +1664,13 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn title_only_metadata_does_not_create_empty_cards() {
+        assert!(!useful_metadata(&metadata("<title>Blade0</title>")));
+        assert!(!useful_metadata(&metadata("<meta property='og:title' content='Blade0'><meta property='og:description' content='Blade0'>")));
+        assert!(useful_metadata(&metadata("<title>Article</title><meta name='description' content='A useful summary'>")));
+        assert!(useful_metadata(&metadata("<meta property='og:title' content='Photo'><meta property='og:image' content='/photo.jpg'>")));
+    }
     #[test]
     fn clickable_spans_preserve_unicode_urls_and_exclude_code_and_spoilers() {
         let body = "😀 (https://example.org/a(b)). http://localhost:3000/#part example.org?q=a&b=2 `https://hidden.org/` me@example.org javascript:alert(1)";

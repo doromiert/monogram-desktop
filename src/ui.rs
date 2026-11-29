@@ -150,6 +150,8 @@ pub struct Ui {
     pub typing_input: RefCell<Option<(String, Instant, bool)>>,
     pub history_pages: RefCell<HashMap<String, (String, bool)>>,
     pub history_pending: RefCell<HashSet<String>>,
+    search_result_keys: RefCell<HashSet<String>>,
+    search_history_failed: RefCell<HashSet<String>>,
     /// Latest occupant list per joined room, and the open participants panel, if any.
     pub room_rosters: RefCell<HashMap<String, Vec<crate::rooms::members::Participant>>>,
     pub participants: RefCell<Option<Rc<crate::room_members_ui::ParticipantsView>>>,
@@ -482,6 +484,8 @@ impl Ui {
             typing_input: RefCell::new(None),
             history_pages: RefCell::new(HashMap::new()),
             history_pending: RefCell::new(HashSet::new()),
+            search_result_keys: RefCell::new(HashSet::new()),
+            search_history_failed: RefCell::new(HashSet::new()),
             room_rosters: RefCell::new(HashMap::new()),
             participants: RefCell::new(None),
             participants_auto: Cell::new(false),
@@ -1870,6 +1874,8 @@ impl Ui {
     }
     pub fn search_results(self: &Rc<Self>) {
         clear(&self.search_page);
+        self.search_result_keys.borrow_mut().clear();
+        self.search_history_failed.borrow_mut().clear();
         margins(&self.search_page, 24);
         let revision = self.search_revision.get().wrapping_add(1);
         self.search_revision.set(revision);
@@ -1915,11 +1921,24 @@ impl Ui {
             self.empty_search_status();
             return;
         }
+        self.load_search_matches();
+    }
+    fn load_search_matches(self: &Rc<Self>) {
+        let revision=self.search_revision.get();
+        let query=self.search.text().to_lowercase();let owner=self.state.borrow().account.clone();
+        if query.trim().is_empty() || owner.is_empty() || self.pages.visible_child_name().as_deref()!=Some("search") { return; }
+        let mut child=self.search_page.first_child();
+        while let Some(widget)=child {
+            child=widget.next_sibling();
+            if matches!(widget.widget_name().as_str(),"archive-search-progress"|"archive-search-errors") { self.search_page.remove(&widget); }
+        }
+        let progress=gtk::Box::new(gtk::Orientation::Horizontal,12);progress.set_widget_name("archive-search-progress");
         let spinner = gtk::Spinner::builder()
             .spinning(true)
             .halign(gtk::Align::Center)
             .build();
-        self.search_page.append(&spinner);
+        progress.append(&spinner);progress.append(&gtk::Label::new(Some("Searching message history…")));
+        self.search_page.append(&progress);
         let weak = Rc::downgrade(self);
         let generation = self.generation.get();
         glib::MainContext::default().spawn_local(async move {
@@ -1936,17 +1955,33 @@ impl Ui {
             {
                 return;
             }
-            ui.search_page.remove(&spinner);
             match matches {
                 Ok(matches) => {
+                    let count=matches.len();
                     for (peer, message) in matches {
-                        if let Some(chat) = state.chats.iter().find(|c| c.jid == peer) {
+                        if let Some(chat) = state.chats.iter().find(|c| c.jid == peer)
+                            && ui.search_result_keys.borrow_mut().insert(format!("{peer}\n{}",message.id)) {
                             ui.append_search_match(chat, &message);
                         }
                     }
+                    let next=state.chats.iter().filter(|chat| chat.jid!=owner && !chat.jid.is_empty() && (!chat.group || chat.room_joined))
+                        .find(|chat| !ui.search_history_failed.borrow().contains(&chat.jid) && !ui.history_pages.borrow().get(&chat.jid).is_some_and(|(_,complete)|*complete))
+                        .map(|chat|chat.jid.clone());
+                    drop(state);
+                    if count<100 && ui.online.get() {
+                        if ui.history_pending.borrow().is_empty() {
+                            if let Some(peer)=next {ui.request_server_history(&peer);}
+                        }
+                        if !ui.history_pending.borrow().is_empty() {return;}
+                    }
+                    if progress.parent().is_some() {ui.search_page.remove(&progress);}
+                    if !ui.search_history_failed.borrow().is_empty() {
+                        let warning=gtk::Label::new(Some("Some server history is unavailable. Showing the messages that could be searched."));
+                        warning.set_wrap(true);warning.set_widget_name("archive-search-errors");ui.search_page.append(&warning);
+                    }
                     ui.empty_search_status();
                 }
-                Err(_) => ui.notice("History search could not be loaded"),
+                Err(_) => {if progress.parent().is_some(){ui.search_page.remove(&progress);}ui.notice("History search could not be loaded");},
             }
         });
     }
@@ -3035,15 +3070,18 @@ impl Ui {
                 complete,
                 error,
             } => {
+                let search_active=self.pages.visible_child_name().as_deref()==Some("search") && !self.search.text().trim().is_empty();
                 self.history_pending.borrow_mut().remove(&peer);
                 self.update_history_spinner();
                 if error {
-                    self.notice("Server history unavailable or unsupported")
+                    if search_active {self.search_history_failed.borrow_mut().insert(peer.clone());}
+                    else {self.notice("Server history unavailable or unsupported");}
                 } else {
                     self.history_pages
                         .borrow_mut()
                         .insert(peer, (before, complete));
                 }
+                if search_active {self.load_search_matches();}
             }
             BackendEvent::Request(peer) => {
                 self.receive_contact_request(peer);
@@ -3070,10 +3108,15 @@ impl Ui {
         receipt_to: Option<String>,
     ) -> bool {
         if message.action.is_some() {
+            let previous_reaction_target=match &message.action {
+                Some(crate::message_actions::Action::React{target,..})=>self.store.action_target(owner,&peer,target,"react").ok(),
+                _=>None,
+            };
             message.author = if message.own {
                 "You".into()
             } else {
-                self.state.borrow_mut().chat_for(&peer).name.clone()
+                let mut state=self.state.borrow_mut();let chat=state.chat_for(&peer);
+                if chat.group {message.sender.rsplit('/').next().unwrap_or(&message.sender).to_string()}else{chat.name.clone()}
             };
             let visible = self.state.borrow().current().jid == peer && self.reading_current_chat();
             message.unread = matches!(
@@ -3088,6 +3131,18 @@ impl Ui {
                 .and_then(|_| self.store.reconcile_actions(owner, &peer).map(|_| ()))
                 .is_ok();
             if saved {
+                if !historical && !message.own && !visible && self.preference("notifications",true)
+                    && let (Some(before),Some(crate::message_actions::Action::React{target,emojis}))=(&previous_reaction_target,&message.action)
+                    && let Ok(after)=self.store.action_target(owner,&peer,target,"react") {
+                    let added=Self::new_reaction_emojis(before,&after,emojis);
+                    let state=self.state.borrow();let chat=state.chats.iter().find(|chat|chat.jid==peer);
+                    if before.own && !added.is_empty() && chat.is_some_and(|chat|chat.notifications=="all")
+                        && let Some(app)=self.window.application() {
+                        let notification=gio::Notification::new(chat.unwrap().display_name());
+                        let text=if self.preference("message_previews",false) {format!("{} reacted {} to your message",message.author,added.join(" "))}else{"New reaction".into()};
+                        notification.set_body(Some(&text));app.send_notification(None,&notification);
+                    }
+                }
                 self.sync_actions(owner, &peer);
                 if self.state.borrow().current().jid == peer {
                     self.render_messages(false);
@@ -3478,11 +3533,58 @@ impl Ui {
             self.update_history_spinner();
         }
     }
+    fn new_reaction_emojis(before:&Message,after:&Message,selected:&std::collections::BTreeSet<String>)->Vec<String> {
+        let count=|message:&Message,emoji:&str|message.reactions.iter().filter_map(|value|value.rsplit_once(' ')).find(|(value,_)|*value==emoji).and_then(|(_,count)|count.parse::<u32>().ok()).unwrap_or(0);
+        selected.iter().filter(|emoji|count(after,emoji)>count(before,emoji)).cloned().collect()
+    }
     pub fn preference(&self, key: &str, default: bool) -> bool {
         self.store.pref(
             &format!("{key}:{}", self.state.borrow().account),
             if default { "true" } else { "false" },
         ) == "true"
+    }
+}
+
+#[cfg(test)]
+mod blade_todo_tests {
+    use super::*;
+    #[test]
+    fn reaction_notifications_ignore_duplicates_and_removals() {
+        let before=Message{reactions:vec!["🔥 1".into()],..Default::default()};
+        let after=Message{reactions:vec!["🔥 2".into(),"🦊 1".into()],..Default::default()};
+        let selected=["🔥".into(),"🦊".into()].into();
+        assert_eq!(Ui::new_reaction_emojis(&before,&after,&selected),vec!["🔥","🦊"]);
+        assert!(Ui::new_reaction_emojis(&after,&after,&selected).is_empty());
+        assert!(Ui::new_reaction_emojis(&after,&before,&selected).is_empty());
+    }
+    #[test]
+    #[ignore="requires a private GTK display and D-Bus"]
+    fn archive_search_keeps_results_and_stops_after_query_cancellation() {
+        adw::init().unwrap();
+        let app=adw::Application::builder().application_id("com.negzero.MonogramDesktop.ArchiveSearchFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
+        let ui=Ui::new(&app,true);ui.window.present();
+        let context=glib::MainContext::default();let settle=|ms|{let until=Instant::now()+Duration::from_millis(ms);while Instant::now()<until {context.iteration(false);std::thread::sleep(Duration::from_millis(1));}};
+        let owner="alice@example.org";let peer="bob@example.org";
+        ui.store.save_account(&Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();
+        let chat=Chat{id:"bob".into(),jid:peer.into(),name:"Bob".into(),..Default::default()};
+        {let mut state=ui.state.borrow_mut();state.account=owner.into();state.chats=vec![chat.clone()];state.active="bob".into();}
+        for i in 0..50 {ui.store.save_chat_message(owner,&chat,Some(&Message{id:format!("recent-{i}"),text:"recent message".into(),timestamp:crate::model::now(),..Default::default()})).unwrap();}
+        ui.pages.set_visible_child_name("search");ui.search.set_text("needle");settle(220);
+        let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();*ui.session.borrow_mut()=Some(Session::fixture_channel(tx));ui.online.set(true);
+        ui.history_pages.borrow_mut().clear();ui.history_pending.borrow_mut().clear();
+        let started=Instant::now();ui.search_results();assert!(started.elapsed()<Duration::from_millis(400));settle(200);
+        assert!(matches!(commands.try_recv(),Ok(Command::History{peer:target,before}) if target==peer && before.is_empty()));
+        assert!(ui.search_result_keys.borrow().is_empty());
+        ui.store.save_chat_message(owner,&chat,Some(&Message{id:"older".into(),text:"older needle".into(),timestamp:"2026-01-01T00:00:00Z".into(),..Default::default()})).unwrap();
+        ui.backend_event(ui.generation.get(),owner,BackendEvent::History{peer:peer.into(),before:"oldest".into(),complete:true,error:false});settle(220);
+        assert!(ui.search_result_keys.borrow().contains(&format!("{peer}\nolder")));
+        ui.history_pages.borrow_mut().insert(peer.into(),("oldest".into(),false));
+        ui.search.set_text("not-yet-found");ui.search_results();settle(200);
+        let mut requested=false;while let Ok(command)=commands.try_recv(){if matches!(command,Command::History{..}){requested=true;}}
+        assert!(requested);
+        ui.search.set_text("");ui.search_results();
+        ui.backend_event(ui.generation.get(),owner,BackendEvent::History{peer:peer.into(),before:"other".into(),complete:true,error:false});settle(200);
+        while let Ok(command)=commands.try_recv(){assert!(!matches!(command,Command::History{..}),"cancelled search requested another archive page");}ui.window.close();
     }
 }
 

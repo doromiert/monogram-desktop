@@ -495,3 +495,22 @@ desktop room-operation tests pass; three UI eligibility/error/address tests and
 the native GTK confirmation/cancel/pending-under400ms/denial fixture pass. Final
 package and physical-phone acceptance remain separate delivery checks. Automated
 tests use synthetic rooms only.
+
+### Blade/Bob report follow-up (2026-11-29)
+
+Both clients suppress title-only metadata cards, including unusable cached cards,
+and put durable frequent reactions after favorites/pins and before defaults.
+Desktop reaction usage is stored separately from composed-emoji history. New live
+reactions to our own messages use existing system notifications with mute/preview
+controls; duplicate/removal/history/self events stay silent. Desktop search keeps
+rows while continuing through older server history one page at a time, stops on
+query/account changes, and reports unavailable archives inline. The existing
+100-result view bound remains; Android retains native result paging.
+
+Mobile0.2.248 also fixes attachment notification labels with rich captions and
+preview privacy, refreshes existing notices after downloads, uses a monochrome
+Monogram notification glyph, adds an account-local Contacts-page toggle, and
+checks socket health on quick foreground resumes. Existing typing/presence
+projection passes current-source checks; live acceptance on the reporter’s device
+is still separate. See mobile/docs/BLADE_REPORTS.md for verification and limits.
+No watch companion is included; the user assigned that exploration separately.

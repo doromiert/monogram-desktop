@@ -15,6 +15,7 @@ pub(crate) fn touch_picker(db:&Connection)->rusqlite::Result<()> {
 const FAVORITES: &str = "emoji:favorites";
 const PINNED: &str = "emoji:pinned";
 const USAGE: &str = "emoji:usage";
+const REACTION_USAGE: &str = "emoji:reaction-usage";
 const RECENT_LIMIT: usize = 48;
 pub const DEFAULT_REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "👎"];
 
@@ -23,6 +24,7 @@ pub struct EmojiPreferences {
     pub favorites: Vec<String>,
     pub pinned: Vec<String>,
     pub recent: Vec<String>,
+    pub frequent_reactions: Vec<String>,
 }
 fn canonical_list(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -45,11 +47,11 @@ fn read(db: &Connection, key: &str) -> rusqlite::Result<Vec<String>> {
         serde_json::from_str(&value).map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(canonical_list(values))
 }
-fn usage(db: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
+fn usage(db: &Connection, key: &str) -> rusqlite::Result<Vec<(String, u64)>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT value FROM preferences WHERE key=?",
-            [USAGE],
+            [key],
             |row| row.get(0),
         )
         .optional()?;
@@ -58,7 +60,7 @@ fn usage(db: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
             return Err(rusqlite::Error::InvalidQuery);
         }
         serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?
-    } else {
+    } else if key == USAGE {
         let defaults: Vec<String> = serde_json::from_str(include_str!(
             "../assets/icons/mobile-emoji/default-recent.json"
         ))
@@ -69,6 +71,8 @@ fn usage(db: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
             .enumerate()
             .map(|(i, emoji)| (emoji, (count - i) as u64))
             .collect()
+    } else {
+        Vec::new()
     };
     let mut seen = HashSet::new();
     let mut result: Vec<_> = values
@@ -86,6 +90,7 @@ impl EmojiPreferences {
             self.pinned
                 .iter()
                 .chain(&self.favorites)
+                .chain(&self.frequent_reactions)
                 .cloned()
                 .chain(DEFAULT_REACTIONS.iter().map(|value| (*value).to_owned()))
                 .chain(
@@ -102,7 +107,8 @@ impl Store {
         Ok(EmojiPreferences {
             favorites: read(&self.db, FAVORITES)?,
             pinned: read(&self.db, PINNED)?,
-            recent: usage(&self.db)?
+            frequent_reactions: usage(&self.db, REACTION_USAGE)?.into_iter().map(|(emoji, _)| emoji).collect(),
+            recent: usage(&self.db, USAGE)?
                 .into_iter()
                 .map(|(emoji, _)| emoji)
                 .collect(),
@@ -127,9 +133,16 @@ impl Store {
         let tx=self.db.unchecked_transaction()?;tx.execute("INSERT INTO preferences(key,value) VALUES('picker:recent:emoji',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&keys).map_err(|_|rusqlite::Error::InvalidQuery)?])?;touch_picker(&tx)?;tx.commit()
     }
     pub fn record_emoji_recent(&self, emoji: &str) -> rusqlite::Result<()> {
+        self.record_emoji_usage(emoji, USAGE)?;
+        self.record_picker_recent(&format!("emoji:{emoji}"))
+    }
+    pub fn record_reaction_recent(&self, emoji: &str) -> rusqlite::Result<()> {
+        self.record_emoji_usage(emoji, REACTION_USAGE)
+    }
+    fn record_emoji_usage(&self, emoji: &str, key: &str) -> rusqlite::Result<()> {
         let emoji = canonical_emoji(emoji).ok_or(rusqlite::Error::InvalidQuery)?;
         let tx = self.db.unchecked_transaction()?;
-        let mut entries = usage(&tx)?;
+        let mut entries = usage(&tx, key)?;
         let count = entries
             .iter()
             .find(|(value, _)| *value == emoji)
@@ -143,9 +156,8 @@ impl Store {
         entries.insert(0, (emoji.clone(), count));
         entries.sort_by(|a, b| b.1.cmp(&a.1));
         let json = serde_json::to_string(&entries).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        tx.execute("INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![USAGE,json])?;
-        tx.commit()?;
-        self.record_picker_recent(&format!("emoji:{emoji}"))
+        tx.execute("INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,json])?;
+        tx.commit()
     }
     pub fn set_emoji_favorite(&self, emoji: &str, favorite: bool) -> rusqlite::Result<()> {
         self.set_emoji_preference(FAVORITES, emoji, favorite)
@@ -173,6 +185,16 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_reactions_rank_use_separately_from_composed_emoji() {
+        let store=Store::open(true).unwrap();
+        store.set_emoji_pinned("🐢",true).unwrap();
+        let composer=store.emoji_preferences().unwrap().recent;
+        store.record_reaction_recent("🔥").unwrap();store.record_reaction_recent("🔥").unwrap();store.record_reaction_recent("🦊").unwrap();
+        let prefs=store.emoji_preferences().unwrap();
+        assert_eq!(prefs.recent,composer);
+        assert_eq!(&prefs.quick_reactions(&[])[..3],["🐢","🔥","🦊"]);
+    }
     #[test]
     fn only_user_changes_advance_picker_revision_above_observed_imports(){
         let store=Store::open(true).unwrap();let seen=chrono::Utc::now().timestamp_millis()+1000;

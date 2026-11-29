@@ -1602,7 +1602,13 @@ impl Ui {
                     self.notice("Use at most 32 reactions");
                     return;
                 }
-                emojis.insert(emoji);
+                emojis.insert(emoji.clone());
+                let weak=Rc::downgrade(self);
+                gtk::glib::spawn_future_local(async move {
+                    if let Some(ui)=weak.upgrade() {
+                        let _=ui.store.write_snapshot(move |store| store.record_reaction_recent(&emoji)).await;
+                    }
+                });
             }
             self.send_action(
                 id,
