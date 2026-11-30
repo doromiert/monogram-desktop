@@ -60,8 +60,10 @@ impl SectionScroll {
     }
     pub(crate) fn jump(self: &Rc<Self>, position: u32) {
         self.target.set(Some((position, 0)));
-        self.list
-            .scroll_to(position, gtk::ListScrollFlags::NONE, None);
+        if self.list.model().is_some_and(|model| position < model.n_items()) {
+            self.list
+                .scroll_to(position, gtk::ListScrollFlags::NONE, None);
+        }
         self.schedule();
     }
     fn bounds(&self, widget: &gtk::Widget) -> Option<gtk::graphene::Rect> {
@@ -80,6 +82,9 @@ impl SectionScroll {
                 return glib::ControlFlow::Break;
             };
             if let Some((position, frames)) = tracker.target.get() {
+                if tracker.list.model().is_some_and(|model| position < model.n_items()) {
+                    tracker.list.scroll_to(position, gtk::ListScrollFlags::NONE, None);
+                }
                 let bounds = tracker
                     .rows
                     .borrow()
@@ -207,6 +212,8 @@ struct EmojiSurface {
     /// created on every message right-click, and rebuilding every category there made the
     /// context menu appear late.
     lazy: Cell<bool>,
+    batched: bool,
+    refresh_revision: Cell<u64>,
     ui: Weak<Ui>,
     root: gtk::Box,
     categories: gtk::Box,
@@ -327,6 +334,8 @@ impl EmojiSurface {
             root.append(&favorite_preview);
             Self {
                 lazy: Cell::new(lazy),
+                batched: height.is_none(),
+                refresh_revision: Cell::new(0),
                 ui: Rc::downgrade(ui),
                 root,
                 categories,
@@ -493,6 +502,8 @@ impl EmojiSurface {
     }
 
     fn refresh(self: &Rc<Self>) {
+        let revision = self.refresh_revision.get().wrapping_add(1);
+        self.refresh_revision.set(revision);
         if let Some(page) = self.custom_page.borrow().as_ref().cloned() {
             self.emoji_label.set_visible(false);
             self.emoji_scroll.set_visible(false);
@@ -600,9 +611,39 @@ impl EmojiSurface {
             }
         }
         self.anchors.replace(anchors);
-        self.model.splice(0, self.model.n_items(), &rows);
-        self.emoji_label.set_visible(false);
+        if !self.batched {
+            self.model.splice(0, self.model.n_items(), &rows);
+            self.emoji_label.set_visible(false);
+            self.emoji_scroll.set_visible(true);
+            return;
+        }
+        self.model.remove_all();
+        self.emoji_label.set_label(if searching { "Searching emojis…" } else { "Loading emojis…" });
+        self.emoji_label.set_visible(true);
         self.emoji_scroll.set_visible(true);
+        let pending = Rc::new(RefCell::new(std::collections::VecDeque::from(rows)));
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local(move || {
+            let Some(surface) = weak.upgrade().filter(|surface| surface.refresh_revision.get() == revision) else {
+                return glib::ControlFlow::Break;
+            };
+            let started = std::time::Instant::now();
+            let mut batch = Vec::with_capacity(16);
+            while batch.len() < 16 && started.elapsed() < std::time::Duration::from_millis(4) {
+                let Some(row) = pending.borrow_mut().pop_front() else { break };
+                batch.push(row);
+            }
+            if !batch.is_empty() {
+                surface.model.splice(surface.model.n_items(), 0, &batch);
+                surface.emoji_label.set_visible(false);
+                surface.section_scroll.schedule();
+            }
+            if pending.borrow().is_empty() {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
     }
 
     fn jump_category(&self, category: i32) {
@@ -1418,9 +1459,35 @@ impl Ui {
     }
 
     pub(crate) fn emoji_sidebar(self: &Rc<Self>, search: &gtk::SearchEntry) -> gtk::Widget {
-        let surface = EmojiSurface::new(self, 8, None, |ui, emoji| {
+        let surface = EmojiSurface::new_lazy(self, 8, None, |ui, emoji| {
             ui.composer.buffer().insert_at_cursor(emoji);
             ui.composer.grab_focus();
+        });
+        surface.emoji_label.set_label("Loading emojis…");
+        let scheduled = Rc::new(Cell::new(false));
+        let weak = Rc::downgrade(&surface);
+        surface.root.connect_map(move |root| {
+            if scheduled.replace(true) {
+                return;
+            }
+            let Some(clock) = root.frame_clock() else {
+                if let Some(surface) = weak.upgrade() {
+                    glib::idle_add_local_once(move || surface.ensure_built());
+                }
+                return;
+            };
+            let handler = Rc::new(RefCell::new(None));
+            let disconnect = handler.clone();
+            let weak = weak.clone();
+            let id = clock.connect_after_paint(move |clock| {
+                if let Some(id) = disconnect.borrow_mut().take() {
+                    clock.disconnect(id);
+                }
+                if let Some(surface) = weak.upgrade() {
+                    glib::idle_add_local_once(move || surface.ensure_built());
+                }
+            });
+            handler.replace(Some(id));
         });
         surface.root.add_css_class("emoji-sidebar");
         surface.bind_search(search, true);
@@ -1637,6 +1704,60 @@ mod native_regressions {
             result.push(widget);
         }
         result
+    }
+
+    #[gtk::test]
+    #[ignore = "requires an isolated native display and keyring"]
+    fn sidebar_population_cancels_stale_search_and_survives_reopen() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.EmojiBatchFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let surface = EmojiSurface::new_lazy(&ui, 8, None, |_, _| {});
+        ui.window.set_content(Some(&surface.root));
+        ui.window.present();
+        let last = Rc::new(Cell::new(Instant::now()));
+        let maximum_gap = Rc::new(Cell::new(Duration::ZERO));
+        let (tick_last, tick_gap) = (last.clone(), maximum_gap.clone());
+        let heartbeat = glib::timeout_add_local(Duration::from_millis(8), move || {
+            tick_gap.set(tick_gap.get().max(tick_last.replace(Instant::now()).elapsed()));
+            glib::ControlFlow::Continue
+        });
+        surface.ensure_built();
+        surface.category_buttons.borrow()[&7].emit_clicked();
+        surface.set_query("fox");
+        let started = Instant::now();
+        let mut count = surface.model.n_items();
+        let mut stable = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) && (surface.emoji_label.is_visible() || stable.elapsed() < Duration::from_millis(100)) {
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            if surface.model.n_items() != count {
+                count = surface.model.n_items();
+                stable = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let headings = (0..surface.model.n_items()).filter_map(|index| {
+            let row = surface.model.item(index)?.downcast::<glib::BoxedAnyObject>().ok()?;
+            let row = row.borrow::<EmojiRow>();
+            match &*row { EmojiRow::Heading(title) => Some(title.clone()), _ => None }
+        }).collect::<Vec<_>>();
+        assert_eq!(headings, ["Search Results"], "the cancelled full-catalog job must not append stale sections");
+        let count = surface.model.n_items();
+        ui.window.set_content(gtk::Widget::NONE);
+        ui.window.set_content(Some(&surface.root));
+        surface.ensure_built();
+        while glib::MainContext::default().pending() {
+            glib::MainContext::default().iteration(false);
+        }
+        heartbeat.remove();
+        assert_eq!(surface.model.n_items(), count, "reopening does not duplicate the populated model");
+        assert!(maximum_gap.get() < Duration::from_millis(400), "batched catalog refresh blocked GTK for {:?}", maximum_gap.get());
+        ui.window.close();
     }
 
     #[test]

@@ -1,5 +1,14 @@
 # Feature parity ledger
 
+The [2026-11-30 performance investigation](../PERF.md) preserves existing
+protocol, crypto, media quality and history semantics. Desktop startup uses an
+indexed reference lookup and deferred, incrementally populated media panel;
+upload-provider discovery is connection-scoped. Mobile history paging exposes
+the existing timeline index's timestamp range. Desktop rejects invalid or
+already-closed portal camera connections before the native plugin can block.
+Native/emulator fixtures verify
+these paths; live workload and physical battery acceptance remain separate.
+
 Both clients retain per-message failure details across retries, including safe
 transport/encryption causes and server status/conditions. Desktop exposes a
 bounded history with Copy in Message Details; mobile exposes its native full

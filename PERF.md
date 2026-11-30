@@ -1,4 +1,89 @@
-# History responsiveness — 2026-11-14
+# Performance investigations
+
+## Startup and uploads — 2026-11-30
+
+Measured in private HOME/XDG, Xvfb/DBus/Secret Service fixtures with Rust 1.98.1,
+GTK 4.22.4, libadwaita 1.9.3 and SQLite 3.53.3. Each startup sample receives a
+fresh clone of the same fictional 5,000-message, 10,000-reference database;
+the new index is absent from every starting clone. Existing history is retained.
+
+| Experiment | Before → after | Decision |
+| --- | --- | --- |
+| Cover `action_refs(account, peer, message)` for startup orphan lookup | 5,000-message SQL: 1,462 → 2 ms on SQLite 3.51.2; actual-profile-shaped 2,942-message fixture: 524 → 1.7 ms | Kept; query-plan/VM-work regression checks linear work |
+| Join pre-ranked legacy unread rows instead of a correlated lookup per updated row | Persisted 5,000-message fixture median 28,472 → 49.25 ms; mixed incoming/outgoing fixture 31,240 → 41.26 ms | Kept; full resulting message bodies match |
+| Construct media panel only when requested, then populate the emoji catalog in bounded idle batches | UI-only populated startup median 409 → 193 ms, maximum initial gap 267 → 68 ms | Kept; native shell appears first, full catalog remains available |
+| Combine indexed lookup and deferred panel | Same populated fixture startup median 2,001 → 285 ms; initial gap 1,722 → 87 ms (three runs each) | Kept; final on-demand source, same fixture and absent starting index |
+| Reuse upload-service discovery within the account/connection for 60 seconds | Four sequential lookups at controlled 100 ms RTT: 12 IQs / 808 ms → 3 IQs / 202 ms, including the cold lookup; subsequent warm lookup 0 ms | Kept; concurrent discovery coalesces, failures/expiry/session changes refresh |
+| Defer the entire emoji panel without splitting its initial catalog work | Complete-smoke maximum gap 575 ms | Rejected; replaced with shell-first catalog batches |
+| Refactor existing chat-row reuse | Cold switch median 291 ms, warm 29 ms, first feedback about 10 ms | Not justified by the measured fixture |
+| Replace idle backend/avatar polling | No repeatable idle stall attributed to callbacks | Unchanged |
+| Validate a portal camera descriptor before starting `pipewiresrc` | Non-socket and already-closed socket cases exceeded a 12-second native timeout → immediate error; three focused checks complete in under 10 ms | Kept; open sockets and queued protocol bytes are preserved |
+
+The covering index costs approximately 635 KiB per 10,000 references; measured
+insert overhead was about 0.48 µs/reference. Upload reuse caches provider
+metadata only: every upload still obtains its own slot and performs unchanged
+size, encryption and integrity checks. No keys, ciphertext or permissions are
+cached by this change. A two-thread/two-runtime cancellation regression guards
+against retaining a Tokio timer from a cancelled upload's destroyed runtime.
+
+The separate legacy unread migration only touches rows lacking the JSON field.
+With the existing image-metadata invalidation trigger present, SQLite 3.53.3
+repeatedly scanned the ranked CTE in the correlated update. `UPDATE ... FROM`
+with a materialized ranked relation restores an automatic covering lookup while
+retaining that trigger. Existing true/false/null values, account/chat boundaries,
+incoming-only ranks and timestamp/ID ties are preserved; subsequent opens skip
+ranking when no legacy rows exist. A 10,000-row mixed fixture completed in
+81.5–83.7 ms; the original was interrupted at 45 seconds, so that original value
+is a lower bound. Adding `AS MATERIALIZED` alone still took about 6.3 seconds
+and was rejected. Native VM-step guards fail on the old query and bound the new
+migration's work without relying on a wall-clock threshold.
+
+The first full Nix check also exposed an existing native camera failure path.
+With GStreamer 1.28.7/PipeWire 1.6.9, invalid descriptors blocked inside the
+transition to Playing, before the fixture could enforce its collection timeout.
+The parallel suite terminated with SIGSEGV; a serial run excluding only camera
+passed 628 tests. Validate socket metadata and zero-time poll error/hangup flags
+before entering GStreamer. The probe never reads protocol bytes, and interrupted
+polls alone do not classify a live socket as disconnected. The unchanged real
+streaming path remains available. All 639 non-ignored tests then passed together
+in 6.73 seconds with no exclusions; 349 tests still require their documented
+native/isolated fixtures. Invalid-descriptor timings do not establish a startup
+deadline for every possible live PipeWire server.
+
+The retained optimized binary isolated a separate Nix fixture problem: its
+ordinary GTK test ran before Xvfb was started in `postCheck`. A genuinely empty
+runtime directory reproduced GTK initialization failure and SIGSEGV in CSS
+initialization; the same exact binary/test passed under private Xvfb. Earlier
+display-unset probes could still auto-discover the host's Wayland socket through
+its runtime directory. The Nix fixture now starts and waits for its private
+display in `preCheck`, with an isolated runtime directory. Every ordinary and
+native test remains enabled; no GUI test was waived to pass packaging.
+The strict build also exposed fixture dependencies masked by the development
+host: image tests need both Glycin configs and the shared MIME database in
+`XDG_DATA_DIRS`, the DST test needs its explicit pinned zone file, and the
+descriptor test must allocate non-CLOEXEC descriptors above stdio from a file
+present in the sandbox. Those corrections affect test setup only; image
+sandboxing, production date handling and descriptor confinement stay intact.
+
+All panel entry paths initialize explicitly: shortcuts, emoji button, GIF
+preferences, pack-file activation and `--show-media`. Account switches cannot
+populate an unbuilt stack or duplicate named pages. Revision-fenced catalog jobs
+stop when a query/category changes; reopening retains the existing widgets.
+Native checks cover these paths, alternate panes, high contrast and 200% scale.
+
+Exact final populated startup samples were 383/278/285 ms, with loading feedback
+268/194/197 ms and initial gaps 114/83/87 ms. Final complete native UI smoke,
+three runs: ready 270/260/249 ms, initial gaps
+68/55/54 ms, maximum interaction gaps 112/86/89 ms. Earlier pure-deferral and
+delayed-warmup experiments are not the final implementation. Controlled upload
+RTT results do not claim a public server's transfer speed. Live-account startup,
+GPU performance and physical-device energy use require separate field evidence.
+
+See the mobile repository's `docs/PERFORMANCE.md` for the matching Android
+history-query and emulator investigation. Full feature parity remains
+tracked in [the ledger](docs/FEATURE_PARITY.md).
+
+## History responsiveness — 2026-11-14
 
 Runtime: Rust 1.98.1, gtk-rs 0.11.5 / GTK 4.22.4, libadwaita 1.9.3.
 A private Xvfb/DBus/keyring fixture uses Cairo, 900×520, 720 archived messages,

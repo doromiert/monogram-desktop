@@ -1,5 +1,17 @@
 # Testing
 
+Measured before/after results and rejected experiments are recorded in
+[PERF.md](../PERF.md). The full Nix gate is `nix build .#checks.x86_64-linux.prototype`;
+the ordinary package build does not enable `doCheck`. This gate runs unit tests,
+the isolated keyring/history checks, native UI smoke and the local XMPP fixture.
+Its private Xvfb display, HOME and runtime directory start in `preCheck`, before
+Cargo runs its ordinary GTK test. Removing DISPLAY alone is not a headless test:
+GTK can discover the user's Wayland socket through `XDG_RUNTIME_DIR`.
+The check fixture also supplies Glycin loader configs, the shared MIME database
+and a pinned timezone database. The DST subprocess uses the explicit timezone
+file when `TZDIR` is supplied; descriptor tests use `/dev/null` rather than
+assuming `/etc/hostname` exists in the build sandbox.
+
 ```
 cargo test --bin monogram-desktop            # unit tests; no display needed
 cargo build --bins                           # the sandboxed helpers are separate binaries

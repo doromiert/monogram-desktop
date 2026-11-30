@@ -23,6 +23,9 @@ impl Ui {
         });
     }
     pub fn make_media(self: &Rc<Self>) {
+        if self.media_initialized.replace(true) {
+            return;
+        }
         let chrome = crate::components::UtilityPane::adopt(&self.media_pane);
         let header = chrome.header.clone();
         let utility = self.utility.downgrade();
@@ -105,7 +108,9 @@ impl Ui {
         body.append(&self.media_stack);
         self.media_pane.set_content(Some(&body));
         self.track_sidebar(&self.media_pane);
-        self.utility.set_sidebar(Some(&self.media_pane));
+        if self.media_mode.borrow().as_str() == "media" {
+            self.utility.set_sidebar(Some(&self.media_pane));
+        }
         self.utility.connect_show_sidebar_notify(|u| {
             if let Some(sidebar) = u.sidebar() {
                 if u.shows_sidebar() || !sidebar.is_mapped() {
@@ -115,6 +120,10 @@ impl Ui {
         });
     }
     pub(crate) fn refresh_monero_sidebar(self: &Rc<Self>) {
+        if !self.media_initialized.get() {
+            self.make_media();
+            return;
+        }
         let owner=self.state.borrow().account.clone();
         let settings:crate::monero_settings::Settings=serde_json::from_str(&self.store.pref(&format!("monero-settings:{owner}"),"{}")).unwrap_or_default();
         let visible=!owner.is_empty()&&settings.enabled;
@@ -131,7 +140,8 @@ impl Ui {
         }
         self.update_mode();
     }
-    pub fn toggle_media_tab(&self, name: &str) {
+    pub fn toggle_media_tab(self: &Rc<Self>, name: &str) {
+        self.make_media();
         let selected = self.media_mode.borrow().as_str() == "media"
             && self.utility.shows_sidebar()
             && self.media_stack.visible_child_name().as_deref() == Some(name);
@@ -144,7 +154,8 @@ impl Ui {
             }
         }
     }
-    pub fn toggle_media(&self) {
+    pub fn toggle_media(self: &Rc<Self>) {
+        self.make_media();
         if self.media_mode.borrow().as_str() != "media" {
             self.utility.set_sidebar(gtk::Widget::NONE);
             self.utility.set_sidebar(Some(&self.media_pane));
@@ -2545,9 +2556,53 @@ mod panel_shortcut_tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let ui = Ui::new(&app, true);
+        assert!(!ui.media_initialized.get(), "the offscreen pane stays lazy at startup");
+        for jid in ["first@fixture.invalid", "second@fixture.invalid"] {
+            ui.store.save_account(&Account { jid: jid.into(), host: "fixture.invalid".into(), port: 5222, direct_tls: false }).unwrap();
+        }
+        let mut first_account = State::live("first@fixture.invalid", vec![]);
+        first_account.chat_for("friend@fixture.invalid");
+        ui.activate_state(first_account);
+        assert!(!ui.media_initialized.get(), "account activation does not build the pane");
+        assert_eq!(ui.media_stack.pages().n_items(), 0, "account activation does not pre-populate the unbuilt stack");
         ui.window.set_title(Some("Monogram media keys fixture"));
         ui.window.present();ui.composer.grab_focus();
         let pump = || { let until=Instant::now()+Duration::from_millis(220);while Instant::now()<until {for _ in 0..100 {if !glib::MainContext::default().pending(){break;}glib::MainContext::default().iteration(false);}std::thread::sleep(Duration::from_millis(2));}};
+        pump();
+        let last = Rc::new(Cell::new(Instant::now()));
+        let maximum_gap = Rc::new(Cell::new(Duration::ZERO));
+        let (tick_last, tick_gap) = (last.clone(), maximum_gap.clone());
+        let heartbeat = glib::timeout_add_local(Duration::from_millis(8), move || {
+            tick_gap.set(tick_gap.get().max(tick_last.replace(Instant::now()).elapsed()));
+            glib::ControlFlow::Continue
+        });
+        let first_open = Instant::now();
+        ui.toggle_media_tab("gifs");
+        assert!(first_open.elapsed() < Duration::from_millis(400), "first media-pane feedback took {:?}", first_open.elapsed());
+        pump();
+        heartbeat.remove();
+        assert!(maximum_gap.get() < Duration::from_millis(400), "cold GIF first paint blocked GTK for {:?}", maximum_gap.get());
+        assert!(ui.media_initialized.get());
+        assert_eq!(ui.media_stack.visible_child_name().as_deref(), Some("gifs"), "a cold Ctrl+G target is not redirected to emoji");
+        assert!(ui.utility.shows_sidebar());
+        let content = ui.media_pane.content().expect("constructed media pane");
+        ui.make_media();
+        assert_eq!(ui.media_pane.content().as_ref(), Some(&content), "reopening retains the constructed widgets");
+        ui.media_stack.set_visible_child_name("stickers");
+        let second_account = State::live("second@fixture.invalid", vec![]);
+        ui.activate_state(second_account);
+        let pages = ui.media_stack.pages();
+        let names = (0..pages.n_items()).filter_map(|index| pages.item(index))
+            .filter_map(|page| page.downcast::<gtk::StackPage>().ok())
+            .filter_map(|page| page.name()).collect::<Vec<_>>();
+        for name in ["emoji", "stickers", "gifs"] {
+            assert_eq!(names.iter().filter(|candidate| candidate.as_str() == name).count(), 1, "{name} page stays unique after account activation");
+        }
+        assert_eq!(ui.media_stack.visible_child_name().as_deref(), Some("stickers"), "account activation retains the selected media tab");
+        ui.toggle_media_tab("emoji");
+        assert!(ui.utility.shows_sidebar());
+        ui.toggle_media_tab("emoji");
+        assert!(!ui.utility.shows_sidebar());
         pump();
         let result=std::process::Command::new("xdotool").args(["search","--name","^Monogram media keys fixture$"]).output().unwrap();
         let id=String::from_utf8(result.stdout).unwrap().lines().last().unwrap().to_owned();
@@ -2559,6 +2614,27 @@ mod panel_shortcut_tests {
             assert_eq!(ui.media_stack.visible_child_name().as_deref(),Some(tab),"{key}");
             assert_eq!(ui.utility.shows_sidebar(),shown,"{key}");
         }
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and keyring"]
+    fn deferred_media_build_preserves_an_open_utility_pane() {
+        let app = adw::Application::builder().application_id("com.negzero.MediaPaneFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let alternate = adw::ToolbarView::new();
+        ui.media_mode.replace("participants".into());
+        ui.utility.set_sidebar(Some(&alternate));
+        ui.utility.set_show_sidebar(true);
+        ui.make_media();
+        assert_eq!(ui.utility.sidebar().as_ref(), Some(alternate.upcast_ref()), "background media hydration must not replace the visible pane");
+        assert!(ui.utility.shows_sidebar());
+        ui.toggle_media_tab("emoji");
+        assert_eq!(ui.utility.sidebar().as_ref(), Some(ui.media_pane.upcast_ref()));
+        assert_eq!(ui.media_stack.visible_child_name().as_deref(), Some("emoji"));
+        assert!(ui.utility.shows_sidebar());
         ui.window.close();
     }
 }

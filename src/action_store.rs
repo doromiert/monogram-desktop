@@ -5,13 +5,35 @@ use crate::{
     storage::Store,
 };
 use rusqlite::{OptionalExtension, params};
+const UNREFERENCED_BASES: &str = "SELECT account,peer,body FROM message_bases WHERE NOT EXISTS(SELECT 1 FROM action_refs r WHERE r.account=message_bases.account AND r.peer=message_bases.peer AND r.message=message_bases.id)";
+// Freeze ranks and join them once: the cached metadata UPDATE trigger makes the
+// equivalent correlated scalar lookup scan/rerank history for every legacy row.
+const UPGRADE_UNREAD: &str = "
+WITH ranked AS MATERIALIZED (
+    SELECT account,peer,id,row_number() OVER (
+        PARTITION BY account,peer ORDER BY timestamp DESC,id DESC
+    ) AS position
+    FROM messages WHERE json_valid(body) AND json_extract(body,'$.own')=0
+)
+UPDATE messages AS m
+SET body=json_set(m.body,'$.unread',json(CASE
+    WHEN COALESCE(r.position,2147483647)<=COALESCE(json_extract(c.body,'$.unread'),0)
+    THEN 'true' ELSE 'false' END))
+FROM messages AS legacy
+LEFT JOIN ranked AS r ON r.account=legacy.account AND r.peer=legacy.peer AND r.id=legacy.id
+LEFT JOIN chats AS c ON c.account=legacy.account AND c.peer=legacy.peer
+WHERE m.rowid=legacy.rowid AND json_valid(legacy.body) AND json_type(legacy.body,'$.unread') IS NULL;
+";
 impl Store {
     pub fn init_actions(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS message_bases(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,peer,id));CREATE TABLE IF NOT EXISTS action_refs(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,own INTEGER NOT NULL,kind TEXT NOT NULL,value TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(account,peer,own,kind,value,message));CREATE INDEX IF NOT EXISTS action_reference ON action_refs(account,peer,value);CREATE TABLE IF NOT EXISTS action_events(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,own INTEGER NOT NULL,identity TEXT NOT NULL,target TEXT NOT NULL,local TEXT NOT NULL,wire TEXT NOT NULL,status TEXT NOT NULL,resolved TEXT,body TEXT NOT NULL,PRIMARY KEY(account,peer,own,identity));CREATE INDEX IF NOT EXISTS action_target ON action_events(account,peer,target);CREATE INDEX IF NOT EXISTS action_local ON action_events(account,peer,local);")?;
+        // Backfill and deletion look up local messages, independently of wire ID or direction.
+        self.db.execute_batch("CREATE INDEX IF NOT EXISTS action_message ON action_refs(account,peer,message);")?;
         // Upgrade cached unread counts once, before serde adds defaults to old rows.
-        self.db.execute_batch("WITH ranked AS(SELECT account,peer,id,row_number() OVER(PARTITION BY account,peer ORDER BY timestamp DESC,id DESC) AS position FROM messages WHERE json_valid(body) AND json_extract(body,'$.own')=0) UPDATE messages SET body=json_set(body,'$.unread',json(CASE WHEN COALESCE((SELECT position FROM ranked r WHERE r.account=messages.account AND r.peer=messages.peer AND r.id=messages.id),2147483647)<=COALESCE((SELECT json_extract(c.body,'$.unread') FROM chats c WHERE c.account=messages.account AND c.peer=messages.peer),0) THEN 'true' ELSE 'false' END)) WHERE json_valid(body) AND json_type(body,'$.unread') IS NULL;INSERT OR IGNORE INTO message_bases SELECT account,peer,id,body FROM messages WHERE json_valid(body) AND COALESCE(json_type(body,'$.action'),'null')='null' AND COALESCE(json_type(body,'$.upload'),'null')='null';")?;
+        self.db.execute_batch(UPGRADE_UNREAD)?;
+        self.db.execute_batch("INSERT OR IGNORE INTO message_bases SELECT account,peer,id,body FROM messages WHERE json_valid(body) AND COALESCE(json_type(body,'$.action'),'null')='null' AND COALESCE(json_type(body,'$.upload'),'null')='null';")?;
         let rows = {
-            let mut query=self.db.prepare("SELECT account,peer,body FROM message_bases WHERE NOT EXISTS(SELECT 1 FROM action_refs r WHERE r.account=message_bases.account AND r.peer=message_bases.peer AND r.message=message_bases.id)")?;
+            let mut query=self.db.prepare(UNREFERENCED_BASES)?;
             query
                 .query_map([], |r| {
                     Ok((
@@ -444,6 +466,80 @@ mod tests {
     use super::*;
     const OWNER: &str = "a@example.org";
     const PEER: &str = "b@example.org";
+    #[test]
+    fn legacy_unread_backfill_is_linear_and_preserves_existing_values() {
+        let (db, _) = setup();
+        let other = "other@example.org";
+        db.save_account(&Account { jid: other.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        // Both already exist when a cached database is opened after an upgrade.
+        for (kind, name) in [("index", "queued_outbox"), ("trigger", "image_metadata_invalidated")] {
+            assert_eq!(db.db.query_row("SELECT count(*) FROM sqlite_schema WHERE type=? AND name=?", params![kind,name], |row| row.get::<_,u32>(0)).unwrap(), 1);
+        }
+        let count = 300;
+        let mut expected = Vec::new();
+        let tx = db.db.unchecked_transaction().unwrap();
+        for (owner, peer, unread) in [(OWNER, PEER, 13), (OWNER, "second@example.org", 5), (other, PEER, 0)] {
+            tx.execute("INSERT INTO chats VALUES(?,?,?)", params![owner,peer,serde_json::json!({"unread":unread}).to_string()]).unwrap();
+            let mut position = 0;
+            // Equal timestamps exercise the ID tie-break; IDs collide across scopes.
+            for i in (0..count).rev() {
+                let id = format!("legacy-{i:05}");
+                let own = i % 3 == 0;
+                if !own { position += 1; }
+                let mut body = serde_json::to_value(base(&id, &id, own)).unwrap();
+                body.as_object_mut().unwrap().remove("unread");
+                if i % 11 == 0 {
+                    body["unread"] = serde_json::json!(true);
+                } else if i % 13 == 0 {
+                    body["unread"] = serde_json::json!(false);
+                } else if i % 17 == 0 {
+                    body["unread"] = serde_json::Value::Null;
+                }
+                tx.execute("INSERT INTO messages VALUES(?,?,?,?,?)", params![owner,peer,id,body["timestamp"].as_str().unwrap(),body.to_string()]).unwrap();
+                if body.get("unread").is_none() {
+                    body["unread"] = serde_json::json!(!own && position <= unread);
+                }
+                expected.push((owner,peer,id,body));
+            }
+        }
+        tx.commit().unwrap();
+        let mut query = db.db.prepare(UPGRADE_UNREAD).unwrap();
+        assert!(query.execute([]).unwrap() > 0);
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < count * 3 * 300,
+            "legacy unread migration must not rerank or scan all incoming rows for each message");
+        for (owner, peer, id, expected) in expected {
+            let body: String = db.db.query_row("SELECT body FROM messages WHERE account=? AND peer=? AND id=?", params![owner,peer,id], |row| row.get(0)).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected, "{owner}/{peer}/{id}");
+        }
+        query.reset_status(rusqlite::StatementStatus::VmStep);
+        assert_eq!(query.execute([]).unwrap(), 0, "existing unread values make subsequent opens a no-op");
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < count * 3 * 20,
+            "modern cached history must skip ranking when unread values already exist");
+    }
+    #[test]
+    fn action_reference_backfill_is_linear_and_keeps_author_scope() {
+        let (db, _) = setup();
+        let other = "other@example.org";
+        db.save_account(&Account { jid: other.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let body = serde_json::to_string(&base("history", "wire", false)).unwrap();
+        let count = 2000;
+        let tx = db.db.unchecked_transaction().unwrap();
+        for i in 0..count {
+            let id = format!("history-{i}");
+            tx.execute("INSERT INTO message_bases VALUES(?,?,?,?)", params![OWNER,PEER,id,body]).unwrap();
+            for kind in ["wire", "origin"] {
+                tx.execute("INSERT INTO action_refs VALUES(?,?,?,?,?,?)", params![OWNER,PEER,i%2,kind,format!("{kind}-{i}"),id]).unwrap();
+            }
+        }
+        // Another account's same message ID must not hide a missing reference.
+        tx.execute("INSERT INTO message_bases VALUES(?,?,?,?)", params![other,PEER,"history-0",body]).unwrap();
+        tx.commit().unwrap();
+        let mut query = db.db.prepare(UNREFERENCED_BASES).unwrap();
+        let missing = query.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(missing, vec![(other.into(),PEER.into())]);
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < count * 40,
+            "startup reference repair must not rescan every reference for every history row");
+    }
     fn setup() -> (Store, State) {
         let db = Store::open(true).unwrap();
         db.save_account(&Account {

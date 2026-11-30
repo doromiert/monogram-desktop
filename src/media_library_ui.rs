@@ -2393,6 +2393,10 @@ impl Ui {
     }
 
     pub(crate) fn rebuild_gif_library(self: &Rc<Self>) {
+        if !self.media_initialized.get() {
+            self.make_media();
+            return;
+        }
         if let Some(library) = self.gif_library.borrow_mut().take() {
             library.cancel();
         }
@@ -2462,6 +2466,10 @@ impl Ui {
     }
 
     pub(crate) fn rebuild_pack_library(self: &Rc<Self>) {
+        if !self.media_initialized.get() {
+            self.make_media();
+            return;
+        }
         if let Some(library) = self.pack_library.borrow_mut().take() {
             library.cancel();
         }

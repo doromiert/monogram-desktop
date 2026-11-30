@@ -11,6 +11,7 @@ pub(crate) fn is_pack(name: &str, mime: &str) -> bool {
 }
 impl Ui {
     pub(crate) fn open_pack_file(self: &Rc<Self>, file: gio::File) {
+        if !self.media_initialized.get() { self.make_media(); }
         if self.pending_pack_files.borrow().len() >= 16 {
             self.notice("Finish opening these packs before choosing more.");
             return;
@@ -83,11 +84,12 @@ impl Ui {
         let app=adw::Application::builder().application_id("com.negzero.MonogramPackFilesTest").flags(gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);ui.window.present();
-        ui.state.borrow_mut().account="pack-open@fixture.invalid".into();ui.rebuild_pack_library();
+        ui.state.borrow_mut().account="pack-open@fixture.invalid".into();
         let source=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/device-sync/mobile.xmsp");
         let path=std::env::temp_dir().join(format!("{}.pack",uuid::Uuid::new_v4()));std::fs::copy(source,&path).unwrap();
         let now=std::time::Instant::now();ui.open_pack_file(gio::File::for_path(&path));
         assert!(now.elapsed().as_millis()<400);assert!(!ui.pending_pack_files.borrow().is_empty() || ui.window.visible_dialog().is_some());
+        assert!(ui.media_initialized.get(),"file activation initializes its own library presentation path");
         wait(||ui.pack_library.borrow().is_some());
         let library=ui.pack_library.borrow().clone().unwrap();
         wait(||ui.window.visible_dialog().is_some_and(|d|find_button(d.upcast_ref(),"Add Pack").is_some()));

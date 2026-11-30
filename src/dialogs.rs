@@ -1679,6 +1679,9 @@ impl Ui {
                     if ui.generation.get() != generation || ui.state.borrow().account != account {
                         return;
                     }
+                    // Preferences is also a first-class entry point to the GIF library. Do not
+                    // depend on the media pane having been opened first.
+                    ui.make_media();
                     let page = ui.gif_page.borrow().clone();
                     if let Some(page) = page {
                         page.settings(&parent);
@@ -2826,6 +2829,17 @@ pub(crate) fn account_deletion_dialog(owner: &str) -> (adw::AlertDialog, gtk::En
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn action_row(widget: &gtk::Widget, title: &str) -> Option<adw::ActionRow> {
+        if let Some(row) = widget.downcast_ref::<adw::ActionRow>().filter(|row| row.title() == title) {
+            return Some(row.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            child = current.next_sibling();
+            if let Some(row) = action_row(&current, title) { return Some(row); }
+        }
+        None
+    }
     #[test]
     fn exact_amount_edits() {
         for v in ["", ".", "0,", "1", "0.000000000001"] {
@@ -2867,5 +2881,34 @@ mod tests {
         assert!(d.body().contains("bob@example.com"));
         assert!(d.body().contains("permanently"));
         assert_eq!(entry.placeholder_text().as_deref(), Some("bob@example.com"));
+    }
+
+    #[gtk::test]
+    #[ignore = "requires an isolated native display and keyring"]
+    fn gif_preferences_initializes_its_library_before_the_media_pane_is_opened() {
+        let app = adw::Application::builder().application_id("com.negzero.GifPreferencesFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.store.save_account(&crate::model::Account {
+            jid: "gif-settings@fixture.invalid".into(), host: "fixture.invalid".into(), port: 5222, direct_tls: false,
+        }).unwrap();
+        ui.activate_state(crate::model::State::live("gif-settings@fixture.invalid", vec![]));
+        assert!(!ui.media_initialized.get());
+        ui.window.present();
+        ui.preferences();
+        let preferences = ui.window.visible_dialog().expect("preferences dialog");
+        let row = action_row(preferences.upcast_ref(), "GIF search").expect("GIF search row");
+        adw::prelude::ActionRowExt::activate(&row);
+        assert!(ui.media_initialized.get(), "the settings entry point must not depend on opening the media pane");
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(3) && ui.gif_page.borrow().is_none() {
+            while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ui.gif_page.borrow().is_some(), "GIF library did not become configurable");
+        adw::prelude::ActionRowExt::activate(&row);
+        assert!(ui.window.visible_dialog().is_some(), "the warmed settings action remains available");
+        ui.window.close();
     }
 }

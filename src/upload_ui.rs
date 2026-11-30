@@ -70,6 +70,8 @@ impl Drop for Task {
 #[derive(Default)]
 pub struct Uploads {
     tasks: VecDeque<Task>,
+    providers: Arc<uploads::ProviderCache>,
+    provider_owner: Option<(String, u64)>,
 }
 impl Uploads {
     fn push(&mut self, work: Work, iq: crate::iq::Client) -> Result<(), &'static str> {
@@ -83,10 +85,15 @@ impl Uploads {
         if self.tasks.len() >= 64 {
             return Err("Wait for queued uploads to finish");
         }
+        let context = (work.owner.clone(), work.generation);
+        if self.provider_owner.as_ref() != Some(&context) {
+            self.providers = Arc::default();
+            self.provider_owner = Some(context);
+        }
         self.tasks.push_back(Task {
             work,
             iq,
-            job: Arc::new(Job::default()),
+            job: Arc::new(Job { providers: self.providers.clone(), ..Default::default() }),
             cancel: None,
             result: None,
         });
@@ -105,6 +112,8 @@ impl Uploads {
         self.tasks.retain(|t| t.work.id != id);
     }
     fn clear(&mut self) -> Vec<Work> {
+        self.providers = Arc::default();
+        self.provider_owner = None;
         self.tasks.drain(..).map(|t| t.work.clone()).collect()
     }
     fn poll(&mut self) -> Vec<(Work, Result<Uploaded, &'static str>, Option<String>)> {
@@ -972,6 +981,31 @@ impl Ui {
 mod tests {
     use super::*;
     include!("../tests/media_upload_native.rs");
+    #[test]
+    fn upload_provider_reuse_stays_inside_account_and_session() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let iq = crate::iq::Client::new(tx);
+        let work = |owner: &str, generation| Work {
+            owner: owner.into(), peer: "recipient@example.org".into(), id: new_id(),
+            generation, encryption_revision: 0, mode: Mode::Legacy, fingerprint: String::new(),
+            draft: Draft { uri: "file:///fictional/input".into(), name: "input".into(),
+                error: None, sticker: false, voice: false, local_sticker: None },
+        };
+        let mut uploads = Uploads::default();
+        uploads.push(work("alice@example.org", 1), iq.clone()).unwrap();
+        let first = uploads.tasks[0].job.providers.clone();
+        uploads.push(work("alice@example.org", 1), iq.clone()).unwrap();
+        assert!(Arc::ptr_eq(&first, &uploads.tasks[1].job.providers));
+        uploads.push(work("alice@example.org", 2), iq.clone()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &uploads.tasks[2].job.providers));
+        let second = uploads.tasks[2].job.providers.clone();
+        uploads.push(work("bob@example.org", 2), iq.clone()).unwrap();
+        assert!(!Arc::ptr_eq(&second, &uploads.tasks[3].job.providers));
+        let departing = uploads.tasks[3].job.providers.clone();
+        uploads.clear();
+        uploads.push(work("bob@example.org", 2), iq).unwrap();
+        assert!(!Arc::ptr_eq(&departing, &uploads.tasks[0].job.providers));
+    }
     #[test]
     fn approved_pq_upload_survives_uncacheable_selection_but_not_policy_changes() {
         let mut chat = Chat::default();
