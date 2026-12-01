@@ -536,3 +536,24 @@ preserved during archive repair; both stanza-ID and old origin-ID references are
 tested with actual encrypted receive, media scrubbing, duplicate replay and cached
 fallback removal. Foreign authors/rooms, missing context and Classic/PQ originals
 remain protected from Legacy deletion.
+
+### 2026-12-01: fast sends in every supported OMEMO profile
+
+Legacy, Classic OMEMO 2 and PQ OMEMO 2 on both clients send with an existing,
+identity-bound trusted session and a persisted authoritative recipient list.
+A successful warm send does not refresh keys because the list aged or because
+blind trust is disabled. Live PEP list updates replace cached recipients,
+including removals; unknown state still requires discovery. Setup remembers the
+already verified own-device list. Explicit blocks and own-device copies remain
+mandatory. Local encryption failure can perform one refresh before sending;
+uncertain network delivery is never resent automatically. Text, attachment
+metadata, captions and retractions share these paths. Existing room eligibility,
+complete membership and echo checks are unchanged. Android's PQ capability probe
+uses recipient preparation without creating or advancing a discarded ratchet.
+
+The desktop delivery also includes the previously built pending-caption layout
+and batched local retraction bookkeeping. New regression source covers warm
+Classic trust checks, expired Legacy caches and list removal. Verification for
+this delivery is compilation/package builds only: automated tests, live sends,
+deletions and UI interaction were not run at the user's request. No measured
+end-to-end latency claim is made.

@@ -489,3 +489,30 @@ fn live_legacy_service_and_independent_send_preference() {
  let wire=encrypt_for(&mut a,B,&encoded,"inline-wire",&[(device(B,202,&bb),Some(bb))]).unwrap();assert!(wire.get_child("html","http://jabber.org/protocol/xhtml-im").is_none());assert!(wire.get_child("data","urn:xmpp:bob").is_none());
  let env=Envelope::parse(&wire,B,202).unwrap();let received=receive_for(&mut b,&bj,&wire,&env,1,None).unwrap();let content=received.content.unwrap();assert_eq!(crate::packs::InlineEmoji::from_message(&content,body),Some(inline));
 }
+
+#[test]
+fn expired_discovery_cache_and_manual_trust_send_without_key_iq() {
+    let (mut store,journal,_)=fixture(A,101);
+    let (_,_,bundle)=fixture(B,202);
+    approve(&mut store,B,202,&bundle);
+    encrypt_for(&mut store,B,"warm","warm",&[(device(B,202,&bundle),Some(bundle))]).unwrap();
+    let (network,mut requests)=tokio::sync::mpsc::unbounded_channel();
+    let mut legacy=Legacy {store,journal,pep:Pep::new(crate::iq::Client::new(network),A,101).unwrap(),
+        history_path:PathBuf::new(),_lock:File::open("/dev/null").unwrap(),repairs:BTreeMap::new(),
+        pending_repairs:BTreeMap::new(),unreachable:BTreeMap::new()};
+    legacy.store.transaction(|tx|{
+        for (peer,ids) in [(A,BTreeSet::new()),(B,BTreeSet::from([202]))] {
+            let bytes=serde_json::to_vec(&CachedDevices{time:0,ids}).unwrap();
+            tx.save(crate::crypto::records::DEVICES,peer,0,Some(&bytes))?;
+        }
+        Ok(())
+    }).unwrap();
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        assert!(tokio::time::timeout(Duration::from_secs(1),legacy.encrypt(B,"still warm","next")).await.unwrap().is_ok());
+        assert!(requests.try_recv().is_err());
+        legacy.device_list_changed(B,BTreeSet::new()).unwrap();
+        assert!(legacy.encrypt(B,"removed","removed").await.is_err());
+        assert!(requests.try_recv().is_err());
+    });
+}

@@ -256,6 +256,12 @@ pub fn decide(
         Ok(())
     })
 }
+pub(crate) fn session_ready(tx: &Tx<'_>, peer: &str, id: u32) -> Result<bool> {
+    let Some(key) = tx.load(SESSION_IDENTITY, peer, id)? else {return Ok(false)};
+    let key: [u8;32] = key.as_slice().try_into().map_err(|_|Error::Incomplete)?;
+    Ok(tx.load(SEEN, peer, id)?.is_some_and(|seen|seen.as_slice()==key)
+        && trust(tx,peer,id,&key)?==Trust::Trusted && tx.load(SESSION,peer,id)?.is_some())
+}
 pub fn session(tx: &Tx<'_>, local: u32, peer: &str, device: u32, bundle: &Bundle) -> Result<()> {
     if trust(tx, peer, device, &bundle.identity)? != Trust::Trusted {
         return Err(Error::TrustRequired);

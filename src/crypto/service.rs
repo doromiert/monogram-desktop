@@ -50,6 +50,7 @@ pub struct Frame {
 #[derive(Debug)]
 pub enum Request {
     Online(bool),
+    DeviceList { peer: String, ids: std::collections::BTreeSet<u32> },
     Enable,
     Probe {
         peer: String,
@@ -316,10 +317,12 @@ impl Worker {
             &mut local.engine.store,
             chrono::Utc::now().timestamp_millis() as u64,
         )?;
-        if let Err(error) = self.pep()?.initialize(&bundle).await {
-            self.retry().await;
-            return Err(error.into());
-        }
+        let own=match self.pep()?.initialize(&bundle).await {
+            Ok(own)=>own,
+            Err(error)=>{self.retry().await; return Err(error.into());}
+        };
+        let owner=self.owner.clone();
+        records::remember_devices(&mut self.local.as_mut().unwrap().engine.store,&owner,&pep::ids(Some(&own))?)?;
         self.recover().await?;
         self.ready = true;
         self.status(None);
@@ -371,14 +374,23 @@ impl Worker {
         )?;
         Ok(bundle)
     }
+    async fn device_ids(&mut self, peer: &str, force: bool) -> Prepared<std::collections::BTreeSet<u32>> {
+        if !force {
+            if let Some(ids)=records::cached_devices(&mut self.local.as_mut().ok_or(Error::Incomplete)?.engine.store,peer)? {return Ok(ids)}
+        }
+        let ids=pep::ids(self.pep()?.devices(peer).await?.as_ref())?;
+        let local=self.local.as_ref().ok_or(Error::Incomplete)?.engine.store.device;
+        if peer==self.owner && !ids.contains(&local) {return Err(Error::Unavailable("Refresh OMEMO 2 setup to recover your own device list").into())}
+        records::remember_devices(&mut self.local.as_mut().unwrap().engine.store,peer,&ids)?;
+        Ok(ids)
+    }
     async fn targets(
         &mut self,
         peer: &str,
         optional: bool,
-        conversation: Option<&str>,
-    ) -> Prepared<BTreeMap<u32, Bundle>> {
-        let root = self.pep()?.devices(peer).await?;
-        let ids = super::pep::ids(root.as_ref())?;
+        conversation: Option<&str>, force: bool,
+    ) -> Prepared<BTreeMap<u32, Option<Bundle>>> {
+        let ids = self.device_ids(peer,force).await?;
         let local = self
             .local
             .as_ref()
@@ -391,12 +403,23 @@ impl Worker {
             if peer == self.owner && id == local {
                 continue;
             }
+            if !force {
+                let state=self.local.as_mut().unwrap().engine.store.transaction(|tx| {
+                    let blocked=tx.load(records::SEEN,peer,id)?.map(|key| {
+                        let key:[u8;32]=key.as_slice().try_into().map_err(|_|Error::Incomplete)?;
+                        device::trust(tx,peer,id,&key)
+                    }).transpose()?.is_some_and(|trust|trust==Trust::Rejected);
+                    Ok((blocked,device::session_ready(tx,peer,id)?))
+                })?;
+                if state.0 {continue;}
+                if state.1 {targets.insert(id,None);continue;}
+            }
             match self.observe(peer, id, conversation).await {
                 Ok(bundle) => {
                     let store = &mut self.local.as_mut().unwrap().engine.store;
                     match store.transaction(|tx| device::trust(tx, peer, id, &bundle.identity))? {
                         Trust::Trusted => {
-                            targets.insert(id, bundle);
+                            targets.insert(id, Some(bundle));
                         }
                         Trust::Rejected => {}
                         Trust::Undecided => {
@@ -491,12 +514,15 @@ impl Worker {
             errors,
         });
     }
-    async fn prepare_message(
-        &mut self,
-        peer: &str,
-        message: &Message,
-        quote: &str,
-    ) -> Prepared<Element> {
+    async fn prepare_message(&mut self, peer: &str, message: &Message, quote: &str) -> Prepared<Element> {
+        let result=self.prepare_message_once(peer,message,quote,false).await;
+        if matches!(&result,Err(PreparationError::Crypto(Error::Native(_)))) {
+            // The ratchet transaction rolled back; refresh once before any wire send.
+            return self.prepare_message_once(peer,message,quote,true).await;
+        }
+        result
+    }
+    async fn prepare_message_once(&mut self, peer: &str, message: &Message, quote: &str, force: bool) -> Prepared<Element> {
         if message.upload.is_some()
             || message.attachment.as_ref().is_some_and(|file| {
                 !file.valid_outgoing(true) || message.poll.is_some() || message.action.is_some()
@@ -526,14 +552,14 @@ impl Worker {
             .into());
         }
         address(peer, 1)?;
-        let targets = self.targets(peer, false, Some(peer)).await?;
+        let targets = self.targets(peer, false, Some(peer),force).await?;
         if targets.is_empty() {
             return Err(PreparationError::NoDevices);
         }
         let mut recipients = BTreeMap::from([(peer.to_string(), targets)]);
         if peer != self.owner {
             let owner = self.owner.clone();
-            recipients.insert(owner.clone(), self.targets(&owner, true, Some(peer)).await?);
+            recipients.insert(owner.clone(), self.targets(&owner, true, Some(peer),force).await?);
         }
         let root = protocol::outgoing(peer, message, quote);
         let mut plain = Element::builder("message", payload::CLIENT)
@@ -550,7 +576,7 @@ impl Worker {
             .as_mut()
             .unwrap()
             .engine
-            .encrypt(&plain, &recipients)?;
+            .encrypt_sessions(&plain, &recipients)?;
         for child in root.children().filter(|c| !payload::allowed(c)) {
             if !child.is("store", "urn:xmpp:hints") {
                 encrypted.append_child(child.clone());
@@ -914,6 +940,18 @@ impl Worker {
     }
     async fn process(&mut self, request: Request) {
         match request {
+            Request::DeviceList {peer,ids} => {
+                if self.online {
+                    if let Some(local)=self.local.as_mut() {
+                        let known=peer==self.owner || records::cached_devices(&mut local.engine.store,&peer).ok().flatten().is_some();
+                        if known {
+                            if peer==self.owner && !ids.contains(&local.engine.store.device) {
+                                self.ready=false;self.status(Some("Your OMEMO 2 device list changed; retry setup".into()));
+                            } else if let Err(error)=records::remember_devices(&mut local.engine.store,&peer,&ids) {self.status(Some(error.to_string()));}
+                        }
+                    }
+                }
+            }
             Request::Online(online) => {
                 self.online = online;
                 if !online {

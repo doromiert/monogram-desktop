@@ -39,6 +39,8 @@ pub struct Review {
 #[derive(Debug)]
 pub enum Request {
     Online(bool),
+    DeviceList { peer:String, ids:BTreeSet<u32> },
+    BundlesChanged(String),
     Enable,
     Review(String),
     RefreshTrust(String),
@@ -526,10 +528,12 @@ impl Worker {
         self.status(Some("Preparing OMEMO 2…".into()));
         self.local(true).await?;
         let bundle = Bundle::from_parts(self.local.as_mut().unwrap().prepare()?)?;
-        if let Err(error) = self.pep()?.initialize(&bundle).await {
-            self.retry("").await;
-            return Err(pep_error(error));
-        }
+        let own=match self.pep()?.initialize(&bundle).await {
+            Ok(own)=>own,
+            Err(error)=>{self.retry("").await; return Err(pep_error(error));}
+        };
+        let owner=self.owner.clone();
+        self.remember_devices(&owner,&pep::ids(Some(&own))?)?;
         self.publication_pending = false;
         self.ready = true;
         self.status(None);
@@ -626,10 +630,8 @@ impl Worker {
         Ok(Some(bundle))
     }
     fn session_targets(&mut self, peer: &str, optional: bool) -> Result<Option<Vec<Target>>> {
-        let known=self.reviews(peer)?;
         let cached=match self.lists.get(peer) {Some((_,ids))=>Some(ids.clone()),None=>self.remembered_devices(peer)?};
-        if optional && cached.is_none() {return Ok(None);}
-        let ids=cached.unwrap_or_else(||known.iter().map(|key|key.device).collect());
+        let Some(ids)=cached else{return Ok(None);};
         let local=self.local.as_mut().ok_or(Error::Incomplete)?;
         let local_id=local.id;
         let tx=local.begin()?;
@@ -1108,6 +1110,18 @@ impl Worker {
     }
     async fn process(&mut self, request: Request) {
         match request {
+            Request::DeviceList {peer,ids}=>{
+                if self.online && self.local.is_some() {
+                    let known=peer==self.owner || self.remembered_devices(&peer).ok().flatten().is_some();
+                    if known {
+                        if peer==self.owner && !ids.contains(&self.local.as_ref().unwrap().id) {
+                            self.ready=false; self.status(Some("Your PQ device list changed; retry setup".into()));
+                        }else if let Err(error)=self.remember_devices(&peer,&ids) {self.status(Some(error.to_string()));}
+                        else {self.lists.insert(peer,(Instant::now(),ids));}
+                    }
+                }
+            }
+            Request::BundlesChanged(peer)=>{self.bundles.retain(|(owner,_),_|owner!=&peer);}
             Request::DiscoveryReady(fetched) => {
                 let peer=fetched.conversation.clone();
                 if let Err(error)=self.apply_discovery(fetched).await {
