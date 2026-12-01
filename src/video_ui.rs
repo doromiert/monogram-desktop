@@ -655,6 +655,15 @@ impl Ui {
             ) else {
                 return glib::ControlFlow::Break;
             };
+            if ui.state.borrow().account != owner {
+                return glib::ControlFlow::Break;
+            }
+            if !location.is_mapped() {
+                if let Some(binding) = attached.as_ref() {
+                    binding.visible(false);
+                }
+                return glib::ControlFlow::Continue;
+            }
             if !ui.attachment_is_current(&owner, &peer, &id, &file) {
                 return glib::ControlFlow::Break;
             }

@@ -344,14 +344,19 @@ impl Ui {
                 animating.set(false);
                 return glib::ControlFlow::Break;
             };
-            if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+            if ui.state.borrow().account != owner {
                 animating.set(false);
                 return glib::ControlFlow::Break;
             }
-            // Video preparation/playback may fail after a preview has been revealed.
+            // Cached rows are detached and their chat's loaded messages are cleared.
+            // Keep the poll alive until remapped, then validate the restored attachment.
             if !controls.is_visible() || !ui.in_chat_viewport(&controls) {
                 animating.set(false);
                 return glib::ControlFlow::Continue;
+            }
+            if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+                animating.set(false);
+                return glib::ControlFlow::Break;
             }
             let mut state = if cancelled.get() {
                 Some(Status::Cancelled)

@@ -367,7 +367,7 @@ impl Ui {
             else {
                 return glib::ControlFlow::Break;
             };
-            if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+            if ui.state.borrow().account != owner {
                 return glib::ControlFlow::Break;
             }
             if picture.paintable().is_some() {
@@ -378,6 +378,9 @@ impl Ui {
             };
             if !ui.in_chat_prefetch(&location) {
                 return glib::ControlFlow::Continue;
+            }
+            if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+                return glib::ControlFlow::Break;
             }
             let ready = ui.cached_image_source(&file);
             let source = ready.clone().or_else(|| {

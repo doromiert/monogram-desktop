@@ -597,3 +597,17 @@ placeholder also ellipsizes within its overlay. The existing 1080px timeline
 maximum, 432px bubble maximum, narrow row sizing and sidebar breakpoints remain.
 Android's action bar already lays out its title against the available width.
 Compilation/package validation only; resize/GUI tests remain disabled by request.
+
+### 2026-12-01: retained desktop media updates
+
+Switching chats clears the inactive chat's loaded messages while retaining a
+bounded set of detached timeline widgets. Media progress and image/video polls
+now pause while detached instead of permanently ending on the absent message.
+They revalidate attachment identity before work when mapped again, and still
+stop immediately on account changes or widget disposal. Detached inline videos
+release their visible-player reference and pause. Transfer limits, cancellation,
+authentication and preview sandboxing remain unchanged. Android cells already
+restore download observation through their normal binding/update path.
+Read-only process inspection found no active transfer workers or partial files
+despite visible busy rings. Build validation only; no automated/GUI tests or
+live transfer manipulation were performed at the user's request.
