@@ -2625,6 +2625,25 @@ impl Ui {
             self.welcome_account.borrow_mut().take();
             self.show_main();
         }
+        let local_delivery = match &event {
+            BackendEvent::Sent { peer, id } => Some((peer, id, "sent")),
+            BackendEvent::Receipt { peer, id } => Some((peer, id, "delivered")),
+            BackendEvent::Failed { peer, id, .. } => Some((peer, id, "failed")),
+            BackendEvent::Uncertain { peer, id } => Some((peer, id, "uncertain")),
+            _ => None,
+        };
+        if let Some((peer, id, status)) = local_delivery {
+            match self.store.local_retraction_delivery(owner, peer, id, status) {
+                Ok(true) => {
+                    if matches!(status, "failed" | "uncertain") {
+                        self.notice("Messages were deleted locally. Some removal requests failed or delivery is uncertain.");
+                    }
+                    return;
+                }
+                Err(_) => { self.notice("Removal request status could not be saved"); return; }
+                Ok(false) => {}
+            }
+        }
         match event {
             BackendEvent::Status {
                 online,
