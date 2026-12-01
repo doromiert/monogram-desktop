@@ -587,3 +587,13 @@ preview…”. The image/video viewer uses the same status text. The existing wo
 80 ms progress updates, account/attachment checks, cancellation, limits and file
 authentication remain unchanged. The caption has a contrasting background.
 Desktop build validation only; automated/GUI tests remain disabled by request.
+
+### 2026-12-01: desktop conversation width
+
+The conversation header name and status now ellipsize within available space;
+the full name remains in the header button's tooltip. A long room name no longer
+requests its entire unwrapped width as the minimum chat width. The composer
+placeholder also ellipsizes within its overlay. The existing 1080px timeline
+maximum, 432px bubble maximum, narrow row sizing and sidebar breakpoints remain.
+Android's action bar already lays out its title against the available width.
+Compilation/package validation only; resize/GUI tests remain disabled by request.
