@@ -87,6 +87,7 @@ pub struct Ui {
     pub(crate) reply_scroll: RefCell<Option<adw::TimedAnimation>>,
     chat_refresh_pending: Cell<bool>,
     pub media_stack: gtk::Stack,
+    pub(crate) media_initialized: Cell<bool>,
     pub(crate) media_search: gtk::SearchEntry,
     pub media_pane: adw::ToolbarView,
     pub media_mode: RefCell<String>,
@@ -420,6 +421,7 @@ impl Ui {
                 .transition_type(gtk::StackTransitionType::SlideLeftRight)
                 .transition_duration(150)
                 .build(),
+            media_initialized: Cell::new(false),
             media_search: gtk::SearchEntry::builder()
                 .placeholder_text("Search")
                 .build(),
@@ -517,7 +519,6 @@ impl Ui {
             ui.show_welcome_status("", false, false);
         });
         ui.make_content();
-        ui.make_media();
         ui.load_favorite_orders();
         let weak=Rc::downgrade(&ui);welcome_sync.connect_clicked(move|_|{if let Some(ui)=weak.upgrade(){crate::lan_sync_ui::show(&ui);}});
         ui.actions();
@@ -2334,8 +2335,7 @@ impl Ui {
         }
         for (name, t) in self.media_toggles.borrow().iter() {
             t.set_enabled(
-                matches!(name.as_str(), "emoji" | "stickers")
-                    || name == "gifs" && self.gif_page.borrow().is_some()
+                matches!(name.as_str(), "emoji" | "stickers" | "gifs")
                     || name == "monero"
                     || !live,
             )
@@ -2460,9 +2460,11 @@ impl Ui {
         self.reload_contact_details();
         self.load_favorite_orders();
         self.load_blocking_cache();
-        self.rebuild_pack_library();
-        self.rebuild_gif_library();
-        self.refresh_monero_sidebar();
+        if self.media_initialized.get() {
+            self.rebuild_pack_library();
+            self.rebuild_gif_library();
+            self.refresh_monero_sidebar();
+        }
         self.timeline_scope_changed();
         self.history_pages.borrow_mut().clear();
         self.history_pending.borrow_mut().clear();

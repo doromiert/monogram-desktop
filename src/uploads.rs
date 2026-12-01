@@ -4,6 +4,7 @@ use crate::{
     iq::{Client, Kind},
 };
 use gtk::{gio, prelude::*};
+use futures_util::FutureExt;
 use openssl::{
     hash::{Hasher, MessageDigest},
     symm::{Cipher, Crypter, Mode},
@@ -46,6 +47,7 @@ pub struct Job {
     pub source: gio::Cancellable,
     pub phase: Mutex<Phase>,
     pub diagnostic: Mutex<Option<String>>,
+    pub(crate) providers: Arc<ProviderCache>,
 }
 impl Default for Job {
     fn default() -> Self {
@@ -54,6 +56,7 @@ impl Default for Job {
             source: gio::Cancellable::new(),
             phase: Mutex::new(Phase::Discovering),
             diagnostic: Mutex::new(None),
+            providers: Arc::default(),
         }
     }
 }
@@ -70,9 +73,48 @@ impl Job {
         }
     }
 }
+#[derive(Clone)]
 struct Provider {
     jid: String,
     limit: u64,
+}
+#[derive(Default)]
+pub(crate) struct ProviderCache {
+    current: Mutex<Option<(String, ProviderDiscovery)>>,
+}
+type ProviderDiscovery = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(tokio::time::Instant, Provider)>>>;
+impl ProviderCache {
+    async fn get(&self, iq: &Client, owner: &str) -> Result<Provider> {
+        let discovery = {
+            let mut current = self.current.lock().unwrap();
+            let reusable = current.as_ref().is_some_and(|(account, discovery)| {
+                account == owner && match discovery.peek() {
+                    Some(result) => result.as_ref().is_ok_and(|(at, _)| at.elapsed() < Duration::from_secs(60)),
+                    // The cache alone must not keep a cancelled, unpolled request reusable.
+                    None => discovery.strong_count().is_some_and(|count| count > 1),
+                }
+            });
+            if !reusable {
+                let (iq, account) = (iq.clone(), owner.to_string());
+                let discovery = async move {
+                    let provider = discover(&iq, &account).await?;
+                    Ok((tokio::time::Instant::now(), provider))
+                }.boxed().shared();
+                *current = Some((owner.into(), discovery));
+            }
+            current.as_ref().unwrap().1.clone()
+        };
+        // Share the same failure too, so an outage cannot serialize concurrent 45s lookups.
+        tokio::time::timeout(Duration::from_secs(45), discovery)
+            .await.map_err(|_| "Upload discovery timed out")?
+            .map(|(_, provider)| provider)
+    }
+    fn invalidate(&self, owner: &str) {
+        let mut current = self.current.lock().unwrap();
+        if current.as_ref().is_some_and(|(account, _)| account == owner) {
+            *current = None;
+        }
+    }
 }
 fn value(field: &Element) -> Option<String> {
     let values: Vec<_> = field.children().filter(|e| e.is("value", DATA)).collect();
@@ -140,8 +182,8 @@ async fn discover(iq: &Client, owner: &str) -> Result<Provider> {
         .to_string();
     let search = async {
         let (own, items) = tokio::join!(
-            iq.request(&domain, Kind::Get, crate::protocol::el("query", INFO)),
-            iq.request(&domain, Kind::Get, crate::protocol::el("query", ITEMS))
+            iq.request_on_main_loop(&domain, Kind::Get, crate::protocol::el("query", INFO)),
+            iq.request_on_main_loop(&domain, Kind::Get, crate::protocol::el("query", ITEMS))
         );
         let mut candidates = vec![];
         if let Ok(Some(root)) = own {
@@ -172,7 +214,7 @@ async fn discover(iq: &Client, owner: &str) -> Result<Provider> {
         }
         let replies = futures_util::future::join_all(
             jids.iter()
-                .map(|jid| iq.request(jid, Kind::Get, crate::protocol::el("query", INFO))),
+                .map(|jid| iq.request_on_main_loop(jid, Kind::Get, crate::protocol::el("query", INFO))),
         )
         .await;
         for (jid, reply) in jids.iter().zip(replies) {
@@ -187,9 +229,9 @@ async fn discover(iq: &Client, owner: &str) -> Result<Provider> {
             .max_by_key(|p| p.limit)
             .ok_or("No HTTP upload service available")
     };
-    tokio::time::timeout(Duration::from_secs(45), search)
-        .await
-        .map_err(|_| "Upload discovery timed out")?
+    // Shared discovery may outlive its first worker runtime. Only each subscriber
+    // owns a Tokio deadline; these IQ waits also retain the session actor's expiry.
+    search.await
 }
 struct Slot {
     put: Url,
@@ -758,7 +800,7 @@ pub async fn run(
         crate::encryption_policy::Mode::Omemo2 | crate::encryption_policy::Mode::Pq
     );
     job.check()?;
-    let provider = discover(iq, owner).await?;
+    let provider = job.providers.get(iq, owner).await?;
     job.check()?;
     let limit = provider
         .limit
@@ -838,7 +880,14 @@ pub async fn run(
             }
         },
     )
-    .await?;
+    .await;
+    let slot = match slot {
+        Ok(slot) => slot,
+        Err(error) => {
+            job.providers.invalidate(owner);
+            return Err(error);
+        }
+    };
     let wire_url = if encrypted {
         let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
         format!("aesgcm{}#{hex}", &slot.get.as_str()[5..])
@@ -886,6 +935,156 @@ mod tests {
     }
     fn xml(text: &str) -> Element {
         text.parse().unwrap()
+    }
+    #[test]
+    fn repeated_provider_discovery_roundtrips() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let online = Arc::new(AtomicBool::new(true));
+            let available = online.clone();
+            let seen = requests.clone();
+            let server = tokio::spawn(async move {
+                while let Some(crate::protocol::Command::Iq { to, payload, reply, .. }) = rx.recv().await {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    let online = available.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if !online.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(crate::iq::Error::Closed));
+                            return;
+                        }
+                        let response = if payload.ns() == ITEMS {
+                            xml(&format!("<query xmlns='{ITEMS}'><item jid='upload.example.org'/></query>"))
+                        } else if to == "upload.example.org" {
+                            xml(&format!("<query xmlns='{INFO}'><feature var='{NS}'/><x xmlns='{DATA}' type='result'><field var='FORM_TYPE'><value>{NS}</value></field><field var='max-file-size'><value>1048576</value></field></x></query>"))
+                        } else { xml(&format!("<query xmlns='{INFO}'/>")) };
+                        let _ = reply.send(Ok(Some(response)));
+                    });
+                }
+            });
+            let iq = Client::new(tx);
+            let start = tokio::time::Instant::now();
+            for _ in 0..4 {
+                let provider = discover(&iq, "alice@example.org").await.unwrap();
+                assert_eq!(provider.jid, "upload.example.org");
+                assert_eq!(provider.limit, 1048576);
+            }
+            let elapsed = start.elapsed();
+            eprintln!("Repeated discovery baseline: {} IQs, {} ms at100ms simulated RTT", requests.load(Ordering::Relaxed), elapsed.as_millis());
+            assert_eq!(requests.load(Ordering::Relaxed), 12);
+            assert!(elapsed >= Duration::from_millis(800) && elapsed < Duration::from_millis(850));
+            let cache = ProviderCache::default();
+            let start = tokio::time::Instant::now();
+            for _ in 0..4 {
+                assert_eq!(cache.get(&iq, "alice@example.org").await.unwrap().limit, 1048576);
+            }
+            let cached_elapsed = start.elapsed();
+            assert_eq!(requests.load(Ordering::Relaxed), 15, "successive uploads reuse one discovery");
+            assert!(cached_elapsed < Duration::from_millis(250));
+            let start = tokio::time::Instant::now();
+            cache.get(&iq, "alice@example.org").await.unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO, "a warm upload does not wait for metadata IQs");
+            assert_eq!(requests.load(Ordering::Relaxed), 15);
+            eprintln!("Shared discovery: 3 IQs, {} ms cold /0 ms warm at100ms simulated RTT", cached_elapsed.as_millis());
+            tokio::time::advance(Duration::from_secs(60)).await;
+            cache.get(&iq, "alice@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 18, "expired capabilities refresh");
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 21, "accounts never share capabilities");
+            cache.invalidate("alice@example.org");
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 21, "a departing account cannot invalidate another");
+            cache.invalidate("other@example.org");
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 24, "transfer failures invalidate cached discovery");
+            cache.invalidate("other@example.org");
+            online.store(false, Ordering::Release);
+            let (a, b, c, d) = tokio::join!(
+                cache.get(&iq, "other@example.org"), cache.get(&iq, "other@example.org"),
+                cache.get(&iq, "other@example.org"), cache.get(&iq, "other@example.org"),
+            );
+            assert!([a, b, c, d].into_iter().all(|result| result.is_err()));
+            assert_eq!(requests.load(Ordering::Relaxed), 26);
+            online.store(true, Ordering::Release);
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 29, "failed discovery is never cached");
+            let concurrent = ProviderCache::default();
+            let (a, b, c, d) = tokio::join!(
+                concurrent.get(&iq, "alice@example.org"), concurrent.get(&iq, "alice@example.org"),
+                concurrent.get(&iq, "alice@example.org"), concurrent.get(&iq, "alice@example.org"),
+            );
+            for result in [a, b, c, d] { assert_eq!(result.unwrap().limit, 1048576); }
+            assert_eq!(requests.load(Ordering::Relaxed), 32, "concurrent uploads coalesce discovery");
+            let abandoned = futures_util::future::pending::<Result<(tokio::time::Instant, Provider)>>().boxed().shared();
+            *cache.current.lock().unwrap() = Some(("alice@example.org".into(), abandoned));
+            tokio::time::timeout(Duration::from_secs(1), cache.get(&iq, "alice@example.org"))
+                .await.expect("cancelled discovery must not trap the next upload").unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 35);
+            server.abort();
+        });
+    }
+    #[test]
+    fn cancelling_first_upload_runtime_keeps_shared_discovery_alive() {
+        let cache = Arc::new(ProviderCache::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let iq = Client::new(tx);
+        let (cancel_first, cancelled) = tokio::sync::oneshot::channel();
+        let (first_cache, first_iq) = (cache.clone(), iq.clone());
+        let first = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = cancelled => (),
+                    _ = first_cache.get(&first_iq, "alice@example.org") => panic!("fixture discovery completed too early"),
+                }
+            });
+        });
+        let request = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::protocol::Command>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(command) = rx.try_recv() { return Some(command); }
+                if std::time::Instant::now() >= deadline { return None; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let initial = [request(&mut rx).unwrap(), request(&mut rx).unwrap()];
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (cancel_second, stop_second) = tokio::sync::oneshot::channel();
+        let second = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let lookup = cache.get(&iq, "alice@example.org");
+                tokio::pin!(lookup);
+                assert!(futures_util::poll!(&mut lookup).is_pending());
+                ready_tx.send(()).unwrap();
+                let result = tokio::select! {
+                    result = lookup => result.map(|provider| provider.jid),
+                    _ = stop_second => Err("fixture cancelled"),
+                };
+                let _ = done_tx.send(result);
+            });
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_first.send(()).unwrap();
+        first.join().unwrap();
+        for command in initial {
+            let crate::protocol::Command::Iq { payload, reply, .. } = command else { panic!("expected IQ") };
+            let response = if payload.ns() == ITEMS {
+                xml(&format!("<query xmlns='{ITEMS}'><item jid='upload.example.org'/></query>"))
+            } else { xml(&format!("<query xmlns='{INFO}'/>")) };
+            let _ = reply.send(Ok(Some(response)));
+        }
+        if let Some(crate::protocol::Command::Iq { reply, .. }) = request(&mut rx) {
+            let _ = reply.send(Ok(Some(xml(&format!("<query xmlns='{INFO}'><feature var='{NS}'/></query>")))));
+        }
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = cancel_second.send(());
+        assert!(second.join().is_ok(), "surviving upload must not poll a shut-down timer driver");
+        assert_eq!(result.unwrap().unwrap(), "upload.example.org");
     }
     struct Https {
         url: String,

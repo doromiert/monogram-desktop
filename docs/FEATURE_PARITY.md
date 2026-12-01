@@ -1,5 +1,14 @@
 # Feature parity ledger
 
+The [2026-11-30 performance investigation](../PERF.md) preserves existing
+protocol, crypto, media quality and history semantics. Desktop startup uses an
+indexed reference lookup and deferred, incrementally populated media panel;
+upload-provider discovery is connection-scoped. Mobile history paging exposes
+the existing timeline index's timestamp range. Desktop rejects invalid or
+already-closed portal camera connections before the native plugin can block.
+Native/emulator fixtures verify
+these paths; live workload and physical battery acceptance remain separate.
+
 Both clients retain per-message failure details across retries, including safe
 transport/encryption causes and server status/conditions. Desktop exposes a
 bounded history with Copy in Message Details; mobile exposes its native full
@@ -514,3 +523,16 @@ checks socket health on quick foreground resumes. Existing typing/presence
 projection passes current-source checks; live acceptance on the reporter’s device
 is still separate. See mobile/docs/BLADE_REPORTS.md for verification and limits.
 No watch companion is included; the user assigned that exploration separately.
+
+Desktop PCM voice/audio output now uses the desktop application ID for sound-server
+state restoration. A muted video preview's app-name state cannot mute voice output;
+explicit user audio mute remains respected. The private PipeWire/WirePlumber null-sink
+regression covers both cases. Android continues to use its existing native media
+audio routing; this correction does not change the voice wire format or encryption.
+
+Legacy room retractions now follow the existing mobile encrypted-body/outer-reference
+path rather than rendering their fallback as text. Verified room author context is
+preserved during archive repair; both stanza-ID and old origin-ID references are
+tested with actual encrypted receive, media scrubbing, duplicate replay and cached
+fallback removal. Foreign authors/rooms, missing context and Classic/PQ originals
+remain protected from Legacy deletion.

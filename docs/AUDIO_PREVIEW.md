@@ -79,6 +79,12 @@ GTK process.
    restarts the helper at the new position rather than seeking inside a container. Dropping the
    player ends the helper.
 
+   Audio output identifies itself as `com.negzero.MonogramDesktop`, including the sink chosen
+   inside `autoaudiosink`. This keeps PipeWire/WirePlumber from restoring the app-name mute
+   written by a muted inline video preview onto a voice message. Existing sink properties are
+   preserved, and a user mute applied to this audio output in the system mixer is still restored.
+   It does not force-unmute the sound server or select a hardware device.
+
 ## FFmpeg
 
 MP3 and AAC (M4A) have a small GStreamer decoder (mpg123, faad) and an FFmpeg one (gst-libav).
@@ -116,6 +122,11 @@ and on the button instead of a player. Only one audio plays at a time.
   result or a refusal each time.
 - `cargo test -- --ignored --test-threads=1 audio_player`: play, progress, pause, resume, seek,
   stop during start (silent `fakesink` in place of a sound card).
+- `python3 tests/audio_output_fixture.py --test-binary <compiled monogram-desktop test binary>`:
+  private PipeWire/WirePlumber and a null sink reproduce inherited preview mute, verify real
+  automatic audio output remains unmuted, and verify an explicit user audio mute persists.
+  Requires `pipewire`, `pipewire-pulse`, `pw-cli`, `wireplumber` and `pactl` on PATH; no real audio
+  device, user state or live sound server is used.
 - `tools/headless-gtk-test.sh --bin monogram-desktop -- --ignored the_bubble_prepares`: the
   bubble end to end, and `an_audio_message_in_the_timeline`: the player appears for audio
   messages and not for other files.

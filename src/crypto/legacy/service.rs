@@ -76,18 +76,18 @@ fn empty(element: &Element) -> bool {
 fn reply_fallback(element: &Element) -> bool {
     element.is("fallback", FALLBACK) && element.attr("for") == Some(REPLY)
 }
-fn legacy_action(outer: &Element, room: bool) -> Result<Option<crate::message_actions::Action>> {
+fn legacy_action(outer: &Element) -> Result<Option<crate::message_actions::Action>> {
     Ok(crate::message_actions::parse(outer)
         .map_err(|_| Error::Invalid("legacy message action"))?
-        .filter(|action| matches!(action, crate::message_actions::Action::Correct { .. })
-            || !room && matches!(action, crate::message_actions::Action::Retract { .. })))
+        .filter(|action| matches!(action, crate::message_actions::Action::Correct { .. }
+            | crate::message_actions::Action::Retract { .. })))
 }
 fn recovered_action(
     outer: &Element,
     stored: &Message,
     metadata: &Message,
 ) -> Result<Option<Message>> {
-    let Some(action) = legacy_action(outer, metadata.legacy_room_sender.is_some())?
+    let Some(action) = legacy_action(outer)?
     else {
         return Ok(None);
     };
@@ -115,6 +115,7 @@ fn recovered_action(
             timestamp: stored.timestamp.clone(),
             delivery: stored.delivery.clone(),
             aliases: stored.aliases.clone(),
+            legacy_room_sender: stored.legacy_room_sender.clone(),
             ..Default::default()
         }
     };
@@ -1005,8 +1006,8 @@ impl Worker {
             };
             let (peer, metadata, historical) = outer_metadata(&self.owner, &metadata_frame, room)
                 .ok_or(Error::Invalid("legacy envelope metadata"))?;
-            // Legacy encrypts the body; XEP-0308 references remain outer metadata, as on mobile.
-            if let Some(action) = legacy_action(outer, room.is_some())?
+            // Legacy action references remain outer metadata; projection enforces author/room/mode.
+            if let Some(action) = legacy_action(outer)?
             {
                 crate::message_actions::decorate(&mut content, &action);
             }
@@ -1720,6 +1721,60 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn legacy_room_retractions_remove_media_and_repair_cached_fallbacks() {
+        use super::super::{encrypt_for_kind, receive_for, tests::{approve, device, fixture}, wire::{attr, Envelope}};
+        use crate::message_actions::{self as actions, Action, Event};
+        let owner="owner@example.org";let author="author@example.org";let room="room@conference.example.org";
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (reference, metadata) in [
+            ("room-stanza", "<retract xmlns='urn:xmpp:message-retract:1' id='room-stanza'/><fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:message-retract:1'/>"),
+            ("origin-id", "<apply-to xmlns='urn:xmpp:fasten:0' id='origin-id'><retract xmlns='urn:xmpp:message-retract:0'/></apply-to><fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:message-retract:0'/>")
+        ] {
+            let (mut sender,_,sender_bundle)=fixture(author,101);let (mut receiver,journal,receiver_bundle)=fixture(owner,202);
+            approve(&mut sender,owner,202,&receiver_bundle);approve(&mut receiver,author,101,&sender_bundle);
+            let room_sender=RoomSender{room:room.into(),occupant:format!("{room}/Author"),author:author.into()};
+            let mut outer=encrypt_for_kind(&mut sender,room,"This message has been retracted by the sender.","control-wire",&[(device(owner,202,&receiver_bundle),Some(receiver_bundle.clone()))],true).unwrap();
+            let literal:Element=format!("<message xmlns='jabber:client'>{metadata}</message>").parse().unwrap();
+            for child in literal.children(){outer.append_child(child.clone());}
+            outer=attr(attr(outer,"from",&room_sender.occupant),"to",owner);
+            let context=Some(Context{archive:Some(("control-archive".into(),"2026-11-29T19:40:57Z".into())),historical:true,receipt_to:None,room:Some(RoomContext{sender:room_sender.clone(),metadata:Message{id:"control".into(),wire_id:"control-wire".into(),aliases:vec!["room-archive:control-archive".into(),"wire:control-wire".into()],..Default::default()}})});
+            let envelope=Envelope::parse_room(&outer,owner,202,&room_sender).unwrap();
+            let received=receive_for(&mut receiver,&journal,&outer,&envelope,1795981257000,context).unwrap();
+            let (events,result)=mpsc::channel();let (network,_requests)=channel::unbounded_channel();
+            let mut worker=Worker{owner:owner.into(),generation:1,network,events,root:PathBuf::new(),local:None,online:false,ready:false,repair_tx:None};
+            runtime.block_on(worker.deliver(received,None,alias(envelope.digest))).unwrap();
+            let (_,_,BackendEvent::LegacyEncryptedMessage{message:control,..})=result.recv().unwrap() else{panic!("missing decrypted room retraction")};
+            assert!(matches!(&control.action,Some(Action::Retract{target,..}) if target==reference));
+            assert!(control.text.is_empty(),"fallback must not become a visible chat message");
+            assert_eq!(control.legacy_room_sender,Some(room_sender.clone()));
+            let mut original=Message{id:"original".into(),wire_id:"original-wire".into(),sender:room_sender.occupant.clone(),legacy_room_sender:Some(room_sender.clone()),text:"caption".into(),aliases:vec!["wire:original-wire".into(),"origin:origin-id".into(),"room-archive:room-stanza".into()],attachment:crate::file_share::Attachment::bare("https://files.example.org/photo.jpg"),..Default::default()};
+            original.set_encryption(Mode::Legacy,"other-approved-device".into());
+            let project=|base:Message,event:Message|actions::project(vec![base],vec![Event{row:1,message:event,failed:false,resolved:None}],owner,room);
+            for mode in [Mode::Omemo2,Mode::Pq]{let mut base=original.clone();base.set_encryption(mode,"modern-key".into());assert!(!project(base,control.clone()).messages[0].retracted,"Legacy cannot retract a modern protected original");}
+            let mut foreign=control.clone();foreign.legacy_room_sender.as_mut().unwrap().author="other@example.org".into();
+            assert!(!project(original.clone(),foreign).messages[0].retracted,"another room author cannot retract this message");
+            let mut cross_room=control.clone();cross_room.legacy_room_sender.as_mut().unwrap().room="other@conference.example.org".into();
+            assert!(!project(original.clone(),cross_room).messages[0].retracted);
+            let mut no_context=control.clone();no_context.legacy_room_sender=None;
+            assert!(!project(original.clone(),no_context).messages[0].retracted);
+            let mut collision=original.clone();collision.id="foreign-original".into();collision.legacy_room_sender.as_mut().unwrap().author="other@example.org".into();
+            let projected=actions::project(vec![original.clone(),collision],vec![Event{row:1,message:control.clone(),failed:false,resolved:None}],owner,room);
+            assert_eq!(projected.events[0].resolved.as_deref(),Some("original"));
+            assert!(!projected.messages.iter().find(|message|message.id=="foreign-original").unwrap().retracted);
+            let db=crate::storage::Store::open(true).unwrap();db.save_account(&crate::model::Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();
+            let chat=crate::model::Chat{jid:room.into(),group:true,..Default::default()};db.save_chat_message(owner,&chat,Some(&original)).unwrap();
+            let mut fallback=control.clone();fallback.action=None;fallback.text="This message has been retracted by the sender.".into();db.save_chat_message(owner,&chat,Some(&fallback)).unwrap();
+            let recovered=recovered_action(&outer,&fallback,&control).unwrap().unwrap();
+            assert_eq!(recovered.legacy_room_sender,Some(room_sender));
+            for _ in 0..2{db.record_action(owner,room,&recovered,"received").unwrap();db.reconcile_actions(owner,room).unwrap();}
+            let deleted=db.message(owner,room,"original").unwrap();assert!(deleted.retracted && deleted.text.is_empty() && deleted.attachment.is_none());
+            assert!(db.message(owner,room,"control").is_none());assert!(db.history(owner,room,None,20).is_empty());
+            let plain:Element="<message xmlns='jabber:client'><body>This message has been retracted by the sender.</body></message>".parse().unwrap();
+            assert!(recovered_action(&plain,&fallback,&control).unwrap().is_none(),"ordinary text cannot trigger deletion");
         }
     }
 

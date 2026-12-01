@@ -272,13 +272,19 @@ mod tests {
     #[test]
     fn local_day_dst_scope_and_unloaded_ids() {
         if std::env::var_os("MONOGRAM_DST_CHILD").is_none() {
+            // An explicit tzfile works even when the sandbox has no system zoneinfo directory.
+            let timezone = std::env::var_os("TZDIR").map(|dir| {
+                let mut value = std::ffi::OsString::from(":");
+                value.push(std::path::PathBuf::from(dir).join("Europe/Warsaw"));
+                value
+            }).unwrap_or_else(|| "Europe/Warsaw".into());
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "selection_actions::tests::local_day_dst_scope_and_unloaded_ids",
                     "--exact",
                     "--nocapture",
                 ])
-                .env("TZ", "Europe/Warsaw")
+                .env("TZ", timezone)
                 .env("MONOGRAM_DST_CHILD", "1")
                 .output()
                 .unwrap();

@@ -46,24 +46,35 @@ in craneLib.buildPackage (commonArgs // {
   inherit cargoArtifacts cargoVendorDir;
   cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview${hdrFeatureArgs}";
   passthru = { inherit cargoArtifacts gtk4Fixed mathRenderer; };
-  nativeCheckInputs = [ xorg-server dbus prosody openssl python3 gnome-keyring ];
-  postCheck = ''
-    export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state
-    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
-    Xvfb :87 -screen 0 2000x1200x24 -nolisten tcp >xvfb.log 2>&1 &
+  nativeCheckInputs = [ xorg-server pkgs.xdotool dbus prosody openssl python3 gnome-keyring ];
+  preCheck = ''
+    export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state XDG_RUNTIME_DIR=$TMPDIR/runtime
+    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+    Xvfb :87 -screen 0 2000x1200x24 -nolisten tcp -displayfd 3 3>xvfb-display >xvfb.log 2>&1 &
     xvfb_pid=$!
     trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
+    for attempt in {1..100}; do
+      test ! -s xvfb-display || break
+      kill -0 "$xvfb_pid" || { cat xvfb.log; exit 1; }
+      sleep 0.05
+    done
+    test -s xvfb-display || { cat xvfb.log; exit 1; }
     export LIBGL_ALWAYS_SOFTWARE=1
     export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
     export LIBGL_DRIVERS_PATH=${mesa}/lib/dri
     export MONOGRAM_EPOXY_LIBRARY=${libepoxy}/lib/libepoxy.so.0
     export DISPLAY=:87 GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none G_DEBUG=fatal-criticals
     export FONTCONFIG_FILE=${fontConfig}
+    export TZDIR=${pkgs.tzdata}/share/zoneinfo
     export GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}/glib-2.0/schemas
-    export XDG_DATA_DIRS=${gtk4}/share/gsettings-schemas/${gtk4.name}:''${XDG_DATA_DIRS:-}
+    export XDG_DATA_DIRS=${glycin-loaders}/share:${pkgs.shared-mime-info}/share:${gtk4}/share/gsettings-schemas/${gtk4.name}:''${XDG_DATA_DIRS:-}
+  '';
+  postCheck = ''
     crypto_test=
     for candidate in target/${stdenv.hostPlatform.rust.rustcTarget}/release/deps/monogram_desktop-*; do
-      if [ -f "$candidate" ] && [ -x "$candidate" ] && "$candidate" --list 2>/dev/null | grep -Fqx 'crypto::lifecycle::tests::isolated_identity_lifecycle: test'; then
+      if [ -f "$candidate" ] && [ -x "$candidate" ] && "$candidate" --list 2>/dev/null | grep -Fx 'crypto::lifecycle::tests::isolated_identity_lifecycle: test' >/dev/null; then
         crypto_test=$candidate
         break
       fi
