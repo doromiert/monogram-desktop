@@ -557,3 +557,21 @@ Classic trust checks, expired Legacy caches and list removal. Verification for
 this delivery is compilation/package builds only: automated tests, live sends,
 deletions and UI interaction were not run at the user's request. No measured
 end-to-end latency claim is made.
+
+### 2026-12-01: desktop search archive responsiveness
+
+Searching older server history exercised the normal message-action projection on
+GTK's thread for every archived message. Its room archive-ID fallback joined all
+aliases against every action event. The query now starts with the events and
+probes the existing account/peer/own/alias primary key for both ownership scopes.
+The ordinary stanza-reference lookup and action projection/author checks remain
+unchanged. No search limit, history fetch, reaction, edit or retraction is removed.
+Android's existing indexed stanza lookup remains unchanged by this desktop-only
+query-planner correction.
+
+Read-only SQLite 3.51.2 profiling on the same saved-history snapshot: the largest
+action conversation had 134 events and 13,620 aliases; original query 160–162 ms,
+indexed alias lookup 2.28–2.40 ms, identical 117 base rows. Changing the separate
+stanza-reference branch to event-first regressed to 79–81 ms and was rejected.
+These are query timings, not an end-to-end search benchmark. Automated/live tests
+remain disabled at the user's request; build and user acceptance are separate.
