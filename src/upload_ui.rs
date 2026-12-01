@@ -889,6 +889,7 @@ impl Ui {
         let owner = self.state.borrow().account.clone();
         let peer = self.state.borrow().current().jid.clone();
         let content = bx(true, 8);
+        content.add_css_class("attachment-controls");
         let line = bx(false, 10);
         let info = bx(true, 2);
         info.set_hexpand(true);
