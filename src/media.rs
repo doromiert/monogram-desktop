@@ -1607,7 +1607,8 @@ impl MediaViewer {
                 }
                 let Some(path) = ui.cached_image_source(&file) else {
                     if current {
-                        viewer.preview_status.set_text("Loading video…");
+                        let status = ui.downloads.borrow().status(&viewer.owner, &file);
+                        viewer.preview_status.set_text(&crate::attachment_ui::download_status(status.as_ref()));
                         viewer.preview_status.set_visible(true);
                     }
                     return glib::ControlFlow::Continue;
@@ -1663,15 +1664,8 @@ impl MediaViewer {
             }
             if index == viewer.index.get() {
                 let status = ui.downloads.borrow().status(&viewer.owner, &file);
-                let feedback = match status {
-                    Some(
-                        crate::downloads::Status::Failed(reason)
-                        | crate::downloads::Status::Deferred { reason, .. },
-                    ) => reason,
-                    Some(crate::downloads::Status::Cancelled) => "Download cancelled",
-                    _ => "Loading preview…",
-                };
-                viewer.preview_status.set_text(feedback);
+                let feedback = crate::attachment_ui::download_status(status.as_ref());
+                viewer.preview_status.set_text(&feedback);
                 viewer
                     .preview_status
                     .set_visible(picture.paintable().is_none());

@@ -575,3 +575,15 @@ indexed alias lookup 2.28–2.40 ms, identical 117 base rows. Changing the separ
 stanza-reference branch to event-first regressed to 79–81 ms and was rejected.
 These are query timings, not an end-to-end search benchmark. Automated/live tests
 remain disabled at the user's request; build and user acceptance are separate.
+
+### 2026-12-01: desktop media download byte progress
+
+The existing media transfer overlay now displays downloaded bytes / total bytes
+below its cancel ring, matching the native Android transfer counter. An unknown
+server/metadata size displays received bytes without inventing a total. A known
+positive total uses determinate progress even before the first byte. Reconnects
+retain the counter, while completed downloads awaiting decoding say “Preparing
+preview…”. The image/video viewer uses the same status text. The existing worker,
+80 ms progress updates, account/attachment checks, cancellation, limits and file
+authentication remain unchanged. The caption has a contrasting background.
+Desktop build validation only; automated/GUI tests remain disabled by request.
