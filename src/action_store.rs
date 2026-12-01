@@ -255,7 +255,8 @@ impl Store {
             })
             .collect();
         let bases = {
-            let mut query=self.db.prepare("SELECT b.body FROM message_bases b WHERE b.account=?1 AND b.peer=?2 AND b.id IN(SELECT r.message FROM action_refs r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND e.target=r.value WHERE r.account=?1 AND r.peer=?2 UNION SELECT r.message FROM aliases r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND r.alias='room-archive:'||e.target WHERE r.account=?1 AND r.peer=?2 UNION SELECT resolved FROM action_events WHERE account=?1 AND peer=?2)")?;
+            // Both own scopes are eligible; name them so the alias PK can seek each event's target.
+            let mut query=self.db.prepare("SELECT b.body FROM message_bases b WHERE b.account=?1 AND b.peer=?2 AND b.id IN(SELECT r.message FROM action_refs r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND e.target=r.value WHERE r.account=?1 AND r.peer=?2 UNION SELECT r.message FROM action_events e CROSS JOIN aliases r ON e.account=r.account AND e.peer=r.peer AND r.own IN (0,1) AND r.alias='room-archive:'||e.target WHERE r.account=?1 AND r.peer=?2 UNION SELECT resolved FROM action_events WHERE account=?1 AND peer=?2)")?;
             query
                 .query_map(params![a, peer], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?

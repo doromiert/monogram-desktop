@@ -823,6 +823,12 @@ pub struct UploadDraft {
     #[serde(default)]
     pub local_sticker: Option<i64>,
 }
+impl UploadDraft {
+    pub(crate) fn media_candidate(&self) -> bool {
+        crate::file_share::Attachment::image_name(&self.name)
+            || crate::file_share::Attachment::video_name(&self.name)
+    }
+}
 impl std::fmt::Debug for UploadDraft {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploadDraft")

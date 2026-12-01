@@ -136,26 +136,26 @@ impl crate::storage::Store {
 /// The caller supplies one account/conversation's loaded window. Missing parents
 /// leave their companions visible; neither wire message is changed or removed.
 pub(crate) fn display_messages(messages: &[Message]) -> Vec<Message> {
-    let completed = |message: &Message| {
+    let local = |message: &Message| {
         message.own
             && message.mode() == Mode::Legacy
             && !message.retracted
             && !message.unavailable
             && message.ciphertext.is_empty()
-            && message.upload.is_none()
             && message.action.is_none()
+    };
+    let completed = |message: &Message| {
+        local(message) && message.upload.is_none()
             && matches!(message.delivery.as_str(), "sent" | "delivered" | "read")
     };
     let mut display = messages.to_vec();
     recover_loaded(&mut display);
     let mut parents = HashMap::new();
     for (index, message) in display.iter().enumerate() {
-        if readable(message)
+        if (readable(message) || local(message) && message.upload.is_some())
             && !message.wire_id.is_empty()
-            && message
-                .attachment
-                .as_ref()
-                .is_some_and(|file| file.link().is_some_and(|link| link.encrypted()))
+            && (message.upload.is_some() || readable(message) && message.attachment.as_ref()
+                .is_some_and(|file| file.link().is_some_and(|link| link.encrypted())))
         {
             parents
                 .entry(message.wire_id.as_str())
@@ -165,7 +165,8 @@ pub(crate) fn display_messages(messages: &[Message]) -> Vec<Message> {
     }
     let mut captions = HashMap::new();
     for (index, message) in display.iter().enumerate() {
-        if (completed(message) || forward_marker(message))
+        if (completed(message) || forward_marker(message)
+            || local(message) && message.upload.is_none() && message.delivery == "waiting-upload")
             && message.kind == "text"
             && message.attachment.is_none()
             && message.poll.is_none()
@@ -173,6 +174,9 @@ pub(crate) fn display_messages(messages: &[Message]) -> Vec<Message> {
             && let Some(Some(parent)) = parents.get(message.upload_caption_for.as_str())
             && *parent != index
             && display[*parent].own == message.own
+            && (completed(message) && completed(&display[*parent])
+                || forward_marker(message) && readable(&display[*parent])
+                || message.delivery == "waiting-upload" && display[*parent].upload.is_some())
         {
             // Ambiguous local metadata must never hide a message.
             captions
@@ -419,4 +423,27 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn waiting_legacy_caption_uses_upload_bubble_without_changing_wire_or_hiding_failures() {
+        let mut messages = pair();
+        messages[0].upload = Some(crate::model::UploadDraft {
+            uri: "file:///private/photo.jpg".into(), name: "photo.jpg".into(),
+            error: None, sticker: false, local_sticker: None,
+        });
+        messages[0].attachment = None;
+        messages[0].delivery = "sending".into();
+        messages[1].delivery = "waiting-upload".into();
+        let display = display_messages(&messages);
+        assert_eq!(display.len(), 1);
+        assert_eq!(display[0].text, "Caption");
+        assert!(display[0].upload.as_ref().unwrap().media_candidate());
+        assert!(messages[0].text.is_empty());
+        assert_eq!(messages[1].delivery, "waiting-upload");
+        messages[1].delivery = "failed".into();
+        assert_eq!(display_messages(&messages).len(), 2);
+        messages[1].delivery = "waiting-upload".into();
+        messages.push(messages[1].clone());
+        assert_eq!(display_messages(&messages).len(), 3);
+    }
+
 }

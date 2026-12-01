@@ -84,6 +84,26 @@ mod tests {
         }
     }
     #[test]
+    fn bulk_claim_and_local_ack_keep_tombstones_retryable_and_do_not_consume_other_actions() {
+        let (store, mut state) = setup();
+        let rows=(0..4).map(|id|message(&format!("bulk-{id}"),true)).collect::<Vec<_>>();
+        state.chat_for(PEER).messages=rows.clone();store.save(&state).unwrap();
+        let ids=rows.iter().map(|message|message.id.clone()).collect::<Vec<_>>();
+        let requests=rows.iter().map(|base|(base.id.clone(),request(base))).collect::<Vec<_>>();
+        store.apply_selected_deletion(OWNER,PEER,&ids,&requests).unwrap();
+        let keys=requests.iter().map(|(_,message)|(PEER.into(),message.wire_id.clone())).collect::<Vec<_>>();
+        assert_eq!(store.claim_local_retractions(OWNER,&keys).unwrap().len(),4);
+        assert!(store.claim_local_retractions(OWNER,&keys).unwrap().is_empty());
+        assert!(!store.local_retraction_delivery(OWNER,PEER,"unrelated","sent").unwrap());
+        assert!(store.local_retraction_delivery(OWNER,PEER,&keys[0].1,"failed").unwrap());
+        assert!(store.local_retraction_delivery(OWNER,PEER,&keys[1].1,"delivered").unwrap());
+        assert!(store.local_retraction_delivery(OWNER,PEER,&keys[1].1,"sent").unwrap());
+        store.reset_local_retractions(OWNER).unwrap();
+        let pending=store.pending_local_retractions(OWNER).unwrap();
+        assert_eq!(pending.len(),1);assert_eq!(pending[0].1.wire_id,keys[0].1);
+        assert!(ids.iter().all(|id|store.message(OWNER,PEER,id).unwrap().retracted));
+    }
+    #[test]
     fn mixed_deletion_survives_restart_and_retries_same_request_without_resurrection() {
         let (store, mut state) = setup();
         let mut own = message("own", true);
@@ -539,20 +559,36 @@ impl Store {
         })?
         .collect()
     }
-    fn claim_local_retraction(
-        &self,
-        owner: &str,
-        peer: &str,
-        wire: &str,
-    ) -> rusqlite::Result<bool> {
+    #[cfg(test)]
+    fn claim_local_retraction(&self, owner: &str, peer: &str, wire: &str) -> rusqlite::Result<bool> {
+        Ok(self.claim_local_retractions(owner, &[(peer.into(), wire.into())])?
+            .contains(&(peer.into(), wire.into())))
+    }
+    fn claim_local_retractions(
+        &self, owner: &str, candidates: &[(String, String)],
+    ) -> rusqlite::Result<HashSet<(String, String)>> {
         let tx = self.db.unchecked_transaction()?;
-        let claimed=tx.execute("UPDATE local_retractions SET attempted=1 WHERE account=?1 AND peer=?2 AND wire=?3 AND attempted=0 AND EXISTS(SELECT 1 FROM action_events e WHERE e.account=?1 AND e.peer=?2 AND e.wire=?3 AND e.own=1 AND e.status NOT IN('sent','delivered','read'))",params![owner,peer,wire])?==1;
-        if claimed {
-            tx.execute("UPDATE action_events SET status='sending' WHERE account=? AND peer=? AND own=1 AND wire=? AND status NOT IN('sent','delivered','read')",params![owner,peer,wire])?;
+        let mut claimed = HashSet::new();
+        {
+            let mut claim=tx.prepare_cached("UPDATE local_retractions SET attempted=1 WHERE account=?1 AND peer=?2 AND wire=?3 AND attempted=0 AND EXISTS(SELECT 1 FROM action_events e WHERE e.account=?1 AND e.peer=?2 AND e.wire=?3 AND e.own=1 AND e.status NOT IN('sent','delivered','read'))")?;
+            let mut sending=tx.prepare_cached("UPDATE action_events SET status='sending' WHERE account=? AND peer=? AND own=1 AND wire=? AND status NOT IN('sent','delivered','read')")?;
+            for (peer, wire) in candidates {
+                if claim.execute(params![owner,peer,wire])? == 1 {
+                    sending.execute(params![owner,peer,wire])?;
+                    claimed.insert((peer.clone(), wire.clone()));
+                }
+            }
         }
         tx.commit()?;
         Ok(claimed)
     }
+    pub(crate) fn local_retraction_delivery(
+        &self, owner: &str, peer: &str, wire: &str, status: &str,
+    ) -> rusqlite::Result<bool> {
+        // Bulk deletion already scrubbed the original and its base atomically. ACKs only change retry state.
+        Ok(self.db.execute("UPDATE action_events SET status=CASE WHEN status='delivered' THEN status ELSE ?4 END WHERE account=?1 AND peer=?2 AND own=1 AND wire=?3 AND json_type(body,'$.action.Retract')='object' AND EXISTS(SELECT 1 FROM local_retractions r WHERE r.account=?1 AND r.peer=?2 AND r.wire=?3)", params![owner,peer,wire,status])? > 0)
+    }
+
 }
 
 impl Ui {
@@ -821,16 +857,26 @@ impl Ui {
             let Some(ui)=weak.upgrade() else{return};
             let a=owner.clone();
             let Ok(pending)=ui.store.read_snapshot(move|store|store.pending_local_retractions(&a)).await else{return};
-            for (peer,message) in pending {
+            for chunk in pending.chunks(32) {
                 if !ui.online.get() || ui.state.borrow().account!=owner || ui.generation.get()!=generation {return;}
-                if !matches!(message.action,Some(Action::Retract{..})) || !message.own || message.sender!=owner || ui.fingerprint_for_send(message.mode()).as_deref()!=Some(message.fingerprint.as_str()) {continue;}
-                if ui.state.borrow().chats.iter().find(|c|c.jid==peer).is_some_and(|c|c.group && (!c.room_can_send || !c.room_joined || message.mode()!=Mode::Pq)) {continue;}
-                let (a,p,wire)=(owner.clone(),peer.clone(),message.wire_id.clone());
-                if !ui.store.write_snapshot(move|store|store.claim_local_retraction(&a,&p,&wire)).await.unwrap_or(false){continue;}
-                if !ui.online.get() || ui.state.borrow().account!=owner || ui.generation.get()!=generation {return;}
-                if !ui.command(Command::Send{peer:peer.clone(),message:message.clone(),quote:String::new()}) {
-                    let _=ui.store.action_delivery(&owner,&peer,&message.wire_id,"failed");
-                    ui.notice("Messages were deleted locally. Removal requests are saved and will retry after reconnecting.");
+                let eligible:Vec<_>=chunk.iter().filter(|(peer,message)| {
+                    matches!(message.action,Some(Action::Retract{..})) && message.own && message.sender==owner
+                        && ui.fingerprint_for_send(message.mode()).as_deref()==Some(message.fingerprint.as_str())
+                        && !ui.state.borrow().chats.iter().find(|c|c.jid==*peer).is_some_and(|c|c.group && (!c.room_can_send || !c.room_joined || message.mode()!=Mode::Pq))
+                }).collect();
+                if eligible.is_empty() {continue;}
+                let keys=eligible.iter().map(|(peer,message)|(peer.clone(),message.wire_id.clone())).collect::<Vec<_>>();
+                let a=owner.clone();
+                let Ok(claimed)=ui.store.write_snapshot(move|store|store.claim_local_retractions(&a,&keys)).await else {
+                    ui.notice("Removal requests could not be queued. They remain saved for retry.");return;
+                };
+                for (peer,message) in eligible {
+                    if !ui.online.get() || ui.state.borrow().account!=owner || ui.generation.get()!=generation {return;}
+                    if !claimed.contains(&(peer.clone(),message.wire_id.clone())) {continue;}
+                    if !ui.command(Command::Send{peer:peer.clone(),message:message.clone(),quote:String::new()}) {
+                        let _=ui.store.local_retraction_delivery(&owner,peer,&message.wire_id,"failed");
+                        ui.notice("Messages were deleted locally. Removal requests are saved and will retry after reconnecting.");
+                    }
                 }
             }
         });

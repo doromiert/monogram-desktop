@@ -298,7 +298,10 @@ impl Attachment {
         self.mime.starts_with("video/") || self.video_extension()
     }
     pub fn video_extension(&self) -> bool {
-        self.name.rsplit_once('.').is_some_and(|(_, extension)| {
+        Self::video_name(&self.name)
+    }
+    pub(crate) fn video_name(name: &str) -> bool {
+        name.rsplit_once('.').is_some_and(|(_, extension)| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
                 "mp4" | "m4v" | "webm" | "mkv" | "mov" | "ogv"
@@ -309,7 +312,10 @@ impl Attachment {
         self.sticker || self.mime.starts_with("image/") || self.image_extension()
     }
     pub fn image_extension(&self) -> bool {
-        self.name.rsplit_once('.').is_some_and(|(_, ext)| {
+        Self::image_name(&self.name)
+    }
+    pub(crate) fn image_name(name: &str) -> bool {
+        name.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "avif" | "gif" | "heic" | "jpeg" | "jpg" | "png" | "webp"

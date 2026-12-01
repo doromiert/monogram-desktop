@@ -536,3 +536,42 @@ preserved during archive repair; both stanza-ID and old origin-ID references are
 tested with actual encrypted receive, media scrubbing, duplicate replay and cached
 fallback removal. Foreign authors/rooms, missing context and Classic/PQ originals
 remain protected from Legacy deletion.
+
+### 2026-12-01: fast sends in every supported OMEMO profile
+
+Legacy, Classic OMEMO 2 and PQ OMEMO 2 on both clients send with an existing,
+identity-bound trusted session and a persisted authoritative recipient list.
+A successful warm send does not refresh keys because the list aged or because
+blind trust is disabled. Live PEP list updates replace cached recipients,
+including removals; unknown state still requires discovery. Setup remembers the
+already verified own-device list. Explicit blocks and own-device copies remain
+mandatory. Local encryption failure can perform one refresh before sending;
+uncertain network delivery is never resent automatically. Text, attachment
+metadata, captions and retractions share these paths. Existing room eligibility,
+complete membership and echo checks are unchanged. Android's PQ capability probe
+uses recipient preparation without creating or advancing a discarded ratchet.
+
+The desktop delivery also includes the previously built pending-caption layout
+and batched local retraction bookkeeping. New regression source covers warm
+Classic trust checks, expired Legacy caches and list removal. Verification for
+this delivery is compilation/package builds only: automated tests, live sends,
+deletions and UI interaction were not run at the user's request. No measured
+end-to-end latency claim is made.
+
+### 2026-12-01: desktop search archive responsiveness
+
+Searching older server history exercised the normal message-action projection on
+GTK's thread for every archived message. Its room archive-ID fallback joined all
+aliases against every action event. The query now starts with the events and
+probes the existing account/peer/own/alias primary key for both ownership scopes.
+The ordinary stanza-reference lookup and action projection/author checks remain
+unchanged. No search limit, history fetch, reaction, edit or retraction is removed.
+Android's existing indexed stanza lookup remains unchanged by this desktop-only
+query-planner correction.
+
+Read-only SQLite 3.51.2 profiling on the same saved-history snapshot: the largest
+action conversation had 134 events and 13,620 aliases; original query 160–162 ms,
+indexed alias lookup 2.28–2.40 ms, identical 117 base rows. Changing the separate
+stanza-reference branch to event-first regressed to 79–81 ms and was rejected.
+These are query timings, not an end-to-end search benchmark. Automated/live tests
+remain disabled at the user's request; build and user acceptance are separate.

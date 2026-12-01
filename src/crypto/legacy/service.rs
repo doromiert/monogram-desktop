@@ -238,6 +238,7 @@ fn split_fallback(outer: &Element, body: &str) -> Option<(String, String)> {
 #[derive(Debug)]
 pub enum Request {
     Online(bool),
+    DeviceList { peer:String, ids:BTreeSet<u32> },
     Enable,
     Review(String),
     ReviewRoom {
@@ -1281,6 +1282,17 @@ impl Worker {
     }
     async fn process(&mut self, request: Request) {
         match request {
+            Request::DeviceList {peer,ids}=>{
+                if self.online {
+                    if let Some(local)=self.local.as_mut() {
+                        match local.device_list_changed(&peer,ids) {
+                            Ok(false)=>{self.ready=false; self.status(Some("Your Legacy device list changed; retry setup".into()));}
+                            Err(error)=>self.status(Some(describe(&error))),
+                            _=>{},
+                        }
+                    }
+                }
+            }
             Request::Online(online) => {
                 self.online = online;
                 if online {

@@ -771,7 +771,7 @@ impl Ui {
             });
             bubble.set_own(m.own);
             bubble.set_emoji_only(planned.emoji_only[index]);
-            bubble.set_document(m.attachment.is_some() && !media);
+            bubble.set_document((m.attachment.is_some() || m.upload.is_some()) && !media && !sticker);
             bubble.set_highlighted(
                 self.history_window
                     .highlighted
@@ -957,18 +957,23 @@ impl Ui {
                         bubble.append(&overlay_meta(&content, &meta));
                     } else {
                         bubble.append(&content);
-                        bubble.append(&MessageText::new(&wrap(&m.text,"message-text"),&meta));
+                        let body=wrap(&m.text,"message-text");
+                        body.set_max_width_chars(1);
+                        let caption=MessageText::with_rich(&body,&meta,planned.formatting[index].1.clone());
+                        caption.add_css_class("media-caption");
+                        caption.set_orientation(gtk::Orientation::Vertical);
+                        caption.set_margin_start(11); caption.set_margin_end(11);
+                        caption.set_margin_top(8); caption.set_margin_bottom(5);
+                        bubble.append(&caption);
                     }
                 }
-                "file" if m.upload.is_some() => {
-                    bubble.append(&self.upload_content(&m));
-                    if !m.text.is_empty() {
-                        bubble.append(&MessageText::new(&wrap(&m.text, "message-text"), &meta));
-                    }
-                }
-                "file" if m.attachment.is_some() => {
-                    let (attachment,spoiler_button) = crate::formatting_ui::hidden_media(&self.attachment_content(&m),crate::formatting_ui::model(&m).spoiler);
-                    if sticker || media && m.text.is_empty() {
+                "file" if m.upload.is_some() || m.attachment.is_some() => {
+                    let (attachment,spoiler_button) = if m.upload.is_some() {
+                        (self.upload_content(&m).upcast::<gtk::Widget>(), None)
+                    } else {
+                        crate::formatting_ui::hidden_media(&self.attachment_content(&m),crate::formatting_ui::model(&m).spoiler)
+                    };
+                    if sticker || media && m.text.is_empty() && m.upload.is_none() {
                         bubble.append(&overlay_meta(&attachment, &meta));
                     } else {
                         bubble.append(&attachment);

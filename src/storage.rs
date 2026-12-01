@@ -33,7 +33,7 @@ const READY_UPLOAD_CAPTIONS: &str = "SELECT dependency.peer,caption.body
       AND json_type(parent.body,'$.attachment')='object'";
 impl Store {
     pub(crate) fn init_selection_actions(&self) -> rusqlite::Result<()> {
-        self.db.execute_batch("CREATE TABLE IF NOT EXISTS local_retractions(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,wire TEXT NOT NULL,attempted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,peer,wire));")
+        self.db.execute_batch("CREATE TABLE IF NOT EXISTS local_retractions(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,wire TEXT NOT NULL,attempted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,peer,wire));CREATE INDEX IF NOT EXISTS action_wire ON action_events(account,peer,own,wire);")
     }
 
     pub async fn write_snapshot<T: Send + 'static>(

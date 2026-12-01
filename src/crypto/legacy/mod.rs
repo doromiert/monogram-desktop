@@ -28,6 +28,10 @@ use wire::{Envelope, attr, element};
 
 pub const NS: &str = "eu.siacs.conversations.axolotl";
 const DEVICES: &str = "eu.siacs.conversations.axolotl.devicelist";
+pub(crate) fn device_list_event(root: &Element) -> Option<(String,BTreeSet<u32>)> {
+    let (peer,list)=pep::device_list_event(root,DEVICES)?;
+    Some((peer,wire::device_ids(list.as_ref()).ok()?))
+}
 const MAX_WIRE: usize = 1024 * 1024;
 const NO_DEVICES: &str = "No eligible Legacy OMEMO devices";
 /// The refusal reads `<DENIED_PREFIX> <contact's bare address>`.
@@ -75,7 +79,6 @@ pub struct Legacy {
     /// Room members whose keys could not be fetched, when, and why. Only filled and read while the
     /// sender has chosen to leave unreachable members out.
     unreachable: BTreeMap<String, (tokio::time::Instant, String)>,
-    discovery_backoff: BTreeMap<String, Instant>,
 }
 #[derive(Debug)]
 pub struct Repair {
@@ -179,7 +182,6 @@ impl Legacy {
             repairs: BTreeMap::new(),
             pending_repairs: BTreeMap::new(),
             unreachable: BTreeMap::new(),
-            discovery_backoff: BTreeMap::new(),
         })
     }
     pub fn device(&self) -> u32 {
@@ -229,6 +231,9 @@ impl Legacy {
         if !seen.is_subset(&wire::device_ids(latest.as_ref())?) {
             return Err(Error::Changed);
         }
+        let mut own=wire::device_ids(latest.as_ref())?;
+        own.remove(&self.device());
+        self.save_devices(&owner,&own)?;
         self.pep
             .ensure_open_access(DEVICES)
             .await
@@ -340,6 +345,8 @@ impl Legacy {
         fetched: Vec<(u32, Bundle)>,
         conversation: Option<&str>,
     ) -> Result<Vec<(Device, Bundle)>> {
+        let ids=fetched.iter().map(|(id,_)|*id).collect();
+        self.save_devices(peer,&ids)?;
         let mut entries = vec![];
         for (id, bundle) in fetched {
             let trust = self.observe(peer, id, &bundle.identity, conversation)?;
@@ -372,57 +379,53 @@ impl Legacy {
             .map_err(|_| Error::Incomplete)?;
         self.store.transaction(|tx| tx.save(crate::crypto::records::DEVICES, peer, 0, Some(&bytes)))
     }
-    async fn sending_ids(&mut self, peer: &str, conversation: Option<&str>) -> Result<BTreeSet<u32>> {
-        let cached = self.cached_devices(peer)?;
-        let blind = self.blind_trust(peer, conversation)?;
-        if blind && cached.as_ref().is_some_and(|cache| now().checked_sub(cache.time).is_some_and(|age| age < 60_000)) {
-            return Ok(cached.unwrap().ids);
+    pub(crate) fn device_list_changed(&mut self, peer: &str, mut ids: BTreeSet<u32>) -> Result<bool> {
+        if peer!=self.store.owner && self.cached_devices(peer)?.is_none() {return Ok(true);}
+        if peer==self.store.owner && !ids.remove(&self.device()) {
+            self.store.transaction(|tx|tx.save(crate::crypto::records::DEVICES,peer,0,None))?;
+            return Ok(false);
         }
-        let result = if blind && self.discovery_backoff.get(peer).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
-            Err(Error::Unavailable(KEY_SERVER_TIMEOUT))
-        } else { self.published_ids(peer).await };
-        match result {
-            Ok(ids) => {
-                self.discovery_backoff.remove(peer);
-                self.save_devices(peer, &ids)?;
-                Ok(ids)
-            }
-            Err(error @ Error::Unavailable(KEY_SERVER_TIMEOUT))
-                if self.blind_trust(peer, conversation)? => {
-                if self.discovery_backoff.len() >= 256 { self.discovery_backoff.clear(); }
-                let at = self.discovery_backoff.entry(peer.into()).or_insert_with(Instant::now);
-                if at.elapsed() >= Duration::from_secs(60) { *at = Instant::now(); }
-                if let Some(cache) = cached {
-                    return if now().checked_sub(cache.time).is_some_and(|age| age < 86_400_000) {
-                        eprintln!("Monogram Legacy discovery: using cached device list during remote timeout");
-                        Ok(cache.ids)
-                    } else { Err(error) };
-                }
-                // Upgrade profiles have trusted ratchets but no persisted discovery cache yet.
-                let known = self.store.transaction(|tx| tx.peer_ids(SESSION, peer))?;
-                let mut ids = BTreeSet::new();
-                for id in known {
-                    if self.session_device(peer, id)?.is_some() {
-                        ids.insert(id);
-                    }
-                }
-                if ids.is_empty() { return Err(error); }
-                self.save_devices(peer, &ids)?;
-                eprintln!("Monogram Legacy discovery: recovered device list from established sessions");
-                Ok(ids)
-            }
-            Err(error) => Err(error),
+        self.save_devices(peer,&ids)?;
+        Ok(true)
+    }
+    fn blocked(&mut self,peer:&str,id:u32)->Result<bool> {
+        self.store.transaction(|tx| {
+            let Some(key)=tx.load(SEEN,peer,id)? else{return Ok(false);};
+            let key=key.as_slice().try_into().map_err(|_|Error::Incomplete)?;
+            Ok(device::trust(tx,peer,id,&key)?==Trust::Rejected)
+        })
+    }
+    fn session_targets(&mut self,peer:&str)->Result<Option<Vec<(Device,Option<Bundle>)>>> {
+        let Some(cached)=self.cached_devices(peer)? else{return Ok(None);};
+        let mut targets=vec![];
+        for id in cached.ids {
+            if self.blocked(peer,id)? {continue;}
+            let Some(device)=self.session_device(peer,id)? else{return Ok(None);};
+            targets.push((device,None));
         }
+        Ok(Some(targets))
+    }
+    async fn sending_ids(&mut self, peer: &str, _conversation: Option<&str>) -> Result<BTreeSet<u32>> {
+        if let Some(cache)=self.cached_devices(peer)? {return Ok(cache.ids);}
+        let ids=self.published_ids(peer).await?;
+        self.save_devices(peer,&ids)?;
+        Ok(ids)
     }
     async fn devices(
         &mut self,
         peer: &str,
-        conversation: Option<&str>,
+        conversation: Option<&str>, force:bool,
     ) -> Result<Vec<(Device, Option<Bundle>)>> {
         let mut entries = vec![];
         let mut missing = false;
-        for id in self.sending_ids(peer, conversation).await? {
-            if self.blind_trust(peer, conversation)? {
+        let ids=if force {
+            let ids=self.published_ids(peer).await?;
+            self.save_devices(peer,&ids)?;
+            ids
+        }else {self.sending_ids(peer,conversation).await?};
+        for id in ids {
+            if self.blocked(peer,id)? {continue;}
+            if !force {
                 if let Some(device) = self.session_device(peer, id)? {
                     entries.push((device, None));
                     continue;
@@ -454,6 +457,7 @@ impl Legacy {
             let Some(identity) = tx.load(SESSION_IDENTITY, peer, id)? else {
                 return Err(Error::Incomplete);
             };
+            if tx.load(SEEN,peer,id)?.as_ref().map(|value|value.as_slice())!=Some(identity.as_slice()) {return Ok(None);}
             let key = identity.as_slice().try_into().map_err(|_| Error::Incomplete)?;
             if device::trust(tx, peer, id, &key)? != Trust::Trusted {
                 return Ok(None);
@@ -493,9 +497,17 @@ impl Legacy {
         }
     }
     pub async fn encrypt(&mut self, peer: &str, body: &str, wire_id: &str) -> Result<Element> {
+        match self.encrypt_once(peer,body,wire_id,false).await {
+            Err(Error::Native(_))=>{
+                self.encrypt_once(peer,body,wire_id,true).await
+            }
+            result=>result,
+        }
+    }
+    async fn encrypt_once(&mut self, peer: &str, body: &str, wire_id: &str, force:bool) -> Result<Element> {
         address(peer, 1)?;
         let owner = self.store.owner.clone();
-        let mut targets = self.devices(peer, Some(peer)).await?;
+        let mut targets = self.devices(peer, Some(peer),force).await?;
         if !targets
             .iter()
             .any(|(device, _)| device.trust != Trust::Rejected)
@@ -514,7 +526,7 @@ impl Legacy {
         }
         if owner != peer {
             // Failure to read our own devices is not evidence that they don't exist.
-            let copies = self.devices(&owner, Some(peer)).await.map_err(|error| {
+            let copies = self.devices(&owner, Some(peer),force).await.map_err(|error| {
                 if probe_unavailable(&error) {
                     Error::Unavailable("Could not verify your other Legacy OMEMO devices")
                 } else {
@@ -532,13 +544,21 @@ impl Legacy {
         targets.retain(|(device, _)| device.trust == Trust::Trusted);
         encrypt_for(&mut self.store, peer, body, wire_id, &targets)
     }
-    pub async fn encrypt_room(
+    pub async fn encrypt_room(&mut self, room:&str,members:&BTreeSet<String>,body:&str,wire_id:&str,skip_unreachable:bool)->Result<(Element,Vec<(String,String)>)> {
+        match self.encrypt_room_once(room,members,body,wire_id,skip_unreachable,false).await {
+            Err(Error::Native(_))=>{
+                self.encrypt_room_once(room,members,body,wire_id,skip_unreachable,true).await
+            }
+            result=>result,
+        }
+    }
+    async fn encrypt_room_once(
         &mut self,
         room: &str,
         members: &BTreeSet<String>,
         body: &str,
         wire_id: &str,
-        skip_unreachable: bool,
+        skip_unreachable: bool, force:bool,
     ) -> Result<(Element, Vec<(String, String)>)> {
         address(room, 1)?;
         if members.is_empty() || members.len() > 4096 || !members.contains(&self.store.owner) {
@@ -568,12 +588,18 @@ impl Legacy {
         } else {
             BTreeMap::new()
         };
+        let mut warm=BTreeMap::new();
+        if !automatic && !force {
+            for peer in members {
+                if let Some(targets)=self.session_targets(peer)? {warm.insert(peer.clone(),targets);}
+            }
+        }
         let mut fetched: BTreeMap<String, Result<Vec<(u32, Bundle)>>> = if automatic {
             BTreeMap::new()
         } else {
             use futures_util::stream::{self, StreamExt};
             let this = &*self;
-            stream::iter(members.iter().filter(|peer| !remembered.contains_key(*peer)).cloned())
+            stream::iter(members.iter().filter(|peer| !remembered.contains_key(*peer) && !warm.contains_key(*peer)).cloned())
                 .map(|peer| async move {
                     let result = this.fetch_member(&peer).await;
                     (peer, result)
@@ -598,7 +624,9 @@ impl Legacy {
                 continue;
             }
             let result = if automatic {
-                self.devices(peer, Some(room)).await
+                self.devices(peer, Some(room),force).await
+            } else if let Some(targets)=warm.remove(peer) {
+                Ok(targets)
             } else {
                 let found = fetched.remove(peer).expect("every member was fetched");
                 found
@@ -1182,7 +1210,6 @@ mod repair_tests {
             repairs: BTreeMap::new(),
             pending_repairs: BTreeMap::new(),
             unreachable: BTreeMap::new(),
-            discovery_backoff: BTreeMap::new(),
         };
         let envelope = Envelope::parse(&first, B, 202).unwrap();
         let accepted = receiver.receive_for(&first, &envelope, 0, None).unwrap();
@@ -1342,7 +1369,6 @@ mod denial_tests {
             repairs: BTreeMap::new(),
             pending_repairs: BTreeMap::new(),
             unreachable: BTreeMap::new(),
-            discovery_backoff: BTreeMap::new(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let outcome = runtime.block_on(async {
@@ -1432,7 +1458,6 @@ mod bundle_tests {
             repairs: BTreeMap::new(),
             pending_repairs: BTreeMap::new(),
             unreachable: BTreeMap::new(),
-            discovery_backoff: BTreeMap::new(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -1550,7 +1575,6 @@ mod room_skip_tests {
             repairs: BTreeMap::new(),
             pending_repairs: BTreeMap::new(),
             unreachable: BTreeMap::new(),
-            discovery_backoff: BTreeMap::new(),
         };
         let members: BTreeSet<String> = members.iter().map(|m| m.to_string()).collect();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1766,7 +1790,6 @@ mod room_perf {
             repairs: BTreeMap::new(),
             pending_repairs: BTreeMap::new(),
             unreachable: BTreeMap::new(),
-            discovery_backoff: BTreeMap::new(),
         };
         let count = Arc::new(AtomicUsize::new(0));
         let held = Arc::new(Mutex::new(Vec::new()));
