@@ -575,3 +575,39 @@ indexed alias lookup 2.28–2.40 ms, identical 117 base rows. Changing the separ
 stanza-reference branch to event-first regressed to 79–81 ms and was rejected.
 These are query timings, not an end-to-end search benchmark. Automated/live tests
 remain disabled at the user's request; build and user acceptance are separate.
+
+### 2026-12-01: desktop media download byte progress
+
+The existing media transfer overlay now displays downloaded bytes / total bytes
+below its cancel ring, matching the native Android transfer counter. An unknown
+server/metadata size displays received bytes without inventing a total. A known
+positive total uses determinate progress even before the first byte. Reconnects
+retain the counter, while completed downloads awaiting decoding say “Preparing
+preview…”. The image/video viewer uses the same status text. The existing worker,
+80 ms progress updates, account/attachment checks, cancellation, limits and file
+authentication remain unchanged. The caption has a contrasting background.
+Desktop build validation only; automated/GUI tests remain disabled by request.
+
+### 2026-12-01: desktop conversation width
+
+The conversation header name and status now ellipsize within available space;
+the full name remains in the header button's tooltip. A long room name no longer
+requests its entire unwrapped width as the minimum chat width. The composer
+placeholder also ellipsizes within its overlay. The existing 1080px timeline
+maximum, 432px bubble maximum, narrow row sizing and sidebar breakpoints remain.
+Android's action bar already lays out its title against the available width.
+Compilation/package validation only; resize/GUI tests remain disabled by request.
+
+### 2026-12-01: retained desktop media updates
+
+Switching chats clears the inactive chat's loaded messages while retaining a
+bounded set of detached timeline widgets. Media progress and image/video polls
+now pause while detached instead of permanently ending on the absent message.
+They revalidate attachment identity before work when mapped again, and still
+stop immediately on account changes or widget disposal. Detached inline videos
+release their visible-player reference and pause. Transfer limits, cancellation,
+authentication and preview sandboxing remain unchanged. Android cells already
+restore download observation through their normal binding/update path.
+Read-only process inspection found no active transfer workers or partial files
+despite visible busy rings. Build validation only; no automated/GUI tests or
+live transfer manipulation were performed at the user's request.

@@ -387,6 +387,7 @@ impl Ui {
             composer_inline,
             composer_placeholder: gtk::Label::builder()
                 .label("Message…")
+                .ellipsize(gtk::pango::EllipsizeMode::End)
                 .xalign(0.)
                 .halign(gtk::Align::Fill)
                 .valign(gtk::Align::Center)
@@ -1807,13 +1808,18 @@ impl Ui {
             self.header_presence.replace(Some(dot));
         }
         let words = bx(true, 0);
-        words.append(&text(chat.display_name(), "chat-title"));
+        // The full room name must not become the conversation's minimum width.
+        let name = text(chat.display_name(), "chat-title");
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        words.append(&name);
         let subtitle = text("", "chat-subtitle dim-label");
+        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         words.append(&subtitle);
         self.header_subtitle.replace(Some(subtitle));
         self.update_chat_subtitle();
         title.append(&words);
         self.title.set_child(Some(&title));
+        self.title.set_tooltip_text(Some(chat.display_name()));
         if let Some(a) = self
             .window
             .lookup_action("notifications")

@@ -210,6 +210,7 @@
 .media-bubble.own.cluster-previous .media-download:not(.sticker-download):not(.round-video) { border-top-left-radius: 10px; border-top-right-radius: 3px; }
 .media-download.sticker-download { background: transparent; border-radius: 0; }
 .media-download-controls { background: transparent; color: white; }
+.media-download-controls > label { background: rgba(0,0,0,.58); border-radius: 9px; color: white; padding: 3px 7px; }
 .media-download-action { min-width: 40px; min-height: 40px; padding: 0; color: white; background: rgba(0,0,0,.48); border: none; box-shadow: none; }
 
 .picker-section-list, .picker-section-list > row { background: transparent; }

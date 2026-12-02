@@ -9,6 +9,22 @@ use std::{
 pub(crate) fn automatic_media_allowed(smoke: bool, own: bool, encrypted: bool, chat: &crate::model::Chat) -> bool {
     !smoke && (own || encrypted || chat.contact || chat.group && chat.room_joined)
 }
+pub(crate) fn download_status(status: Option<&Status>) -> String {
+    match status {
+        Some(Status::Running { bytes, total, reconnecting }) => {
+            let mut text = match total {
+                Some(total) => format!("{} / {}", glib::format_size(*bytes), glib::format_size(*total)),
+                None => format!("{} downloaded", glib::format_size(*bytes)),
+            };
+            if *reconnecting { text.push_str(" · Reconnecting…"); }
+            text
+        }
+        Some(Status::Ready(_)) => "Preparing preview…".into(),
+        Some(Status::Failed(reason) | Status::Deferred { reason, .. }) => (*reason).into(),
+        Some(Status::Cancelled) => "Download cancelled".into(),
+        None => "Preparing download…".into(),
+    }
+}
 impl Ui {
     pub fn attachment_content(self: &Rc<Self>, message: &Message) -> gtk::Box {
         let file = message.attachment.as_ref().unwrap().clone();
@@ -328,14 +344,19 @@ impl Ui {
                 animating.set(false);
                 return glib::ControlFlow::Break;
             };
-            if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+            if ui.state.borrow().account != owner {
                 animating.set(false);
                 return glib::ControlFlow::Break;
             }
-            // Video preparation/playback may fail after a preview has been revealed.
+            // Cached rows are detached and their chat's loaded messages are cleared.
+            // Keep the poll alive until remapped, then validate the restored attachment.
             if !controls.is_visible() || !ui.in_chat_viewport(&controls) {
                 animating.set(false);
                 return glib::ControlFlow::Continue;
+            }
+            if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+                animating.set(false);
+                return glib::ControlFlow::Break;
             }
             let mut state = if cancelled.get() {
                 Some(Status::Cancelled)
@@ -349,6 +370,7 @@ impl Ui {
                     .start_automatic(&owner, file.clone(), if ui.auto_download_enabled.get(){ui.auto_download_limit.get()}else{0});
                 state = ui.downloads.borrow().status(&owner, &file);
             }
+            let detail = download_status(state.as_ref());
             let preview_error = controls.has_css_class("media-preview-error");
             let active = !preview_error
                 && (matches!(
@@ -367,17 +389,17 @@ impl Ui {
                     Some(Status::Running {
                         bytes,
                         total,
-                        reconnecting,
+                        ..
                     }) => (
                         "process-stop-symbolic",
                         "Cancel download",
-                        reconnecting.then_some("Reconnecting to download server…"),
+                        Some(detail.as_str()),
                         total
-                            .filter(|total| *total > 0 && bytes > 0)
+                            .filter(|total| *total > 0)
                             .map(|total| bytes as f64 / total as f64),
                     ),
                     Some(Status::Ready(_)) => {
-                        ("process-stop-symbolic", "Cancel preparation", None, None)
+                        ("process-stop-symbolic", "Cancel preparation", Some(detail.as_str()), None)
                     }
                     Some(Status::Failed(reason) | Status::Deferred { reason, .. }) => (
                         "view-refresh-symbolic",
