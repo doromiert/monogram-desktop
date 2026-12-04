@@ -94,6 +94,8 @@ pub struct HistoryWindow {
     pub scheduled: Cell<bool>,
     pub moving: Cell<bool>,
     pub highlighted: RefCell<Option<(String, Instant)>>,
+    /// A requested jump that has not landed yet. Re-renders must not replace it.
+    pub jump: RefCell<Option<String>>,
     pending: Cell<bool>,
     older_end: Cell<bool>,
     newer_end: Cell<bool>,
@@ -103,6 +105,7 @@ impl HistoryWindow {
     pub fn reset(&self, newest: bool) {
         self.revision.set(self.revision.get().wrapping_add(1));
         self.pending.set(false);
+        self.jump.take();
         self.older_end.set(false);
         self.newer_end.set(newest);
     }
