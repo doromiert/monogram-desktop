@@ -976,3 +976,54 @@ mod hats_tests {
     }
 }
 
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    const OWNER: &str = "owner@example.invalid";
+    const ROOM: &str = "room@conference.example.invalid";
+
+    fn joined() -> Rooms {
+        let mut rooms = Rooms::new(OWNER.into());
+        rooms.membership.insert(
+            ROOM.into(),
+            Membership::Joined {
+                occupant: format!("{ROOM}/me").parse().unwrap(),
+                can_send: true,
+                locked: false,
+                created: false,
+                owner: false,
+            },
+        );
+        rooms
+    }
+    fn plain(text: &str) -> Message {
+        Message {
+            wire_id: "wire-1".into(),
+            kind: "text".into(),
+            text: text.into(),
+            own: true,
+            encryption_mode: Some(Mode::Plain),
+            ..Default::default()
+        }
+    }
+
+    /// A room can carry a plain text message but not a reaction (or any other action): this is why
+    /// reacting in a Legacy OMEMO room cannot be offered as a public reaction. If this starts to
+    /// pass for a reaction, see `a_reaction_in_a_legacy_room_is_refused_and_never_queued`.
+    #[test]
+    fn a_room_carries_plain_text_but_not_a_reaction() {
+        let rooms = joined();
+        assert!(rooms.outgoing(ROOM, &plain("hello"), "").is_ok());
+        let mut reaction = plain("");
+        reaction.action = Some(crate::message_actions::Action::React {
+            target: "stanza-1".into(),
+            emojis: ["\u{1f44d}".to_owned()].into(),
+        });
+        assert!(matches!(rooms.outgoing(ROOM, &reaction, ""), Err(Error::UnsupportedMessage)));
+        // Not even with text next to it.
+        let mut with_text = plain("\u{1f44d}");
+        with_text.action = reaction.action.clone();
+        assert!(matches!(rooms.outgoing(ROOM, &with_text, ""), Err(Error::UnsupportedMessage)));
+    }
+}
