@@ -133,7 +133,7 @@ pub struct Ui {
     /// The most reachable device's `show` and idle time for each contact who is online.
     pub(crate) contact_status: RefCell<HashMap<String, crate::contact_status::Detail>>,
     /// The status circle on the open conversation's avatar.
-    pub(crate) header_presence: RefCell<Option<crate::components::PresenceAvatar>>,
+    pub(crate) header_presence: RefCell<Option<crate::profile_avatar::ProfileAvatar>>,
     pub blocking_error: RefCell<Option<String>>,
     pub blocking_list: RefCell<Option<crate::blocking_ui::ListControls>>,
     pub review_request: RefCell<Option<(String, crate::encryption_policy::Mode)>>,
@@ -1265,7 +1265,7 @@ impl Ui {
             let leading: gtk::Widget = if chat.group {
                 avatar.upcast()
             } else {
-                let dot = crate::components::PresenceAvatar::new(&avatar);
+                let dot = crate::profile_avatar::ProfileAvatar::new(&avatar);
                 dot.set_presence(self.contact_presence(&chat));
                 dot.set_dot_visible(self.shows_contact_status());
                 self.profile_button(&dot, &chat.jid, chat.display_name()).upcast()
@@ -1840,7 +1840,7 @@ impl Ui {
             self.header_presence.replace(None);
             title.append(&self.chat_avatar(chat, 28));
         } else {
-            let dot = crate::components::PresenceAvatar::new(&self.chat_avatar(chat, 28));
+            let dot = crate::profile_avatar::ProfileAvatar::new(&self.chat_avatar(chat, 28));
             dot.set_dot_visible(self.shows_contact_status());
             title.append(&dot);
             self.header_presence.replace(Some(dot));

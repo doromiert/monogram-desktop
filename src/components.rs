@@ -8,7 +8,8 @@
 //! * [`MessageBubble`]: the timeline bubble; `kind`, `own`, `document`, `emoji-only` and
 //!   `highlighted` properties own the style classes the stylesheet keys on.
 //! * [`ChatRow`]: one conversation in the sidebar list.
-//! * [`PresenceAvatar`]: an avatar with a presence dot.
+//! * [`PresenceAvatar`]: an avatar with a presence dot. It moved to
+//!   [`crate::profile_avatar::ProfileAvatar`] and is re-exported here under the old name.
 //! * [`StoryAvatar`]: an avatar with the unseen/seen ring and an optional "add" badge.
 //! * [`HatChip`] and [`HatStrip`]: XEP-0317 hats, drawn as an outlined pill in the hat's own hue.
 //! * [`ContactRow`]: a list row for a person (avatar, name, optional address, optional check).
@@ -233,7 +234,7 @@ impl MessageBubble {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PresenceAvatar
+// Presence
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, glib::Enum)]
@@ -249,7 +250,7 @@ pub enum Presence {
 }
 
 impl Presence {
-    fn class(self) -> &'static str {
+    pub(crate) fn class(self) -> &'static str {
         match self {
             Presence::Online => "presence-online",
             Presence::Away => "presence-away",
@@ -295,89 +296,7 @@ impl Presence {
     }
 }
 
-mod presence_imp {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-
-    #[derive(glib::Properties, Default)]
-    #[properties(wrapper_type = super::PresenceAvatar)]
-    pub struct PresenceAvatar {
-        #[property(get, set = Self::set_presence, explicit_notify, builder(Presence::Online))]
-        presence: Cell<Presence>,
-        pub overlay: gtk::Overlay,
-        pub dot: RefCell<Option<gtk::Box>>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for PresenceAvatar {
-        const NAME: &'static str = "MonogramPresenceAvatar";
-        type Type = super::PresenceAvatar;
-        type ParentType = adw::Bin;
-    }
-
-    #[glib::derived_properties]
-    impl ObjectImpl for PresenceAvatar {
-        fn constructed(&self) {
-            self.parent_constructed();
-            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            dot.add_css_class("presence-dot");
-            dot.add_css_class(self.presence.get().class());
-            dot.set_tooltip_text(Some(self.presence.get().meaning()));
-            dot.set_halign(gtk::Align::End);
-            dot.set_valign(gtk::Align::End);
-            dot.set_can_target(false);
-            self.overlay.add_overlay(&dot);
-            self.obj().set_child(Some(&self.overlay));
-            self.dot.replace(Some(dot));
-        }
-    }
-    impl WidgetImpl for PresenceAvatar {}
-    impl BinImpl for PresenceAvatar {}
-
-    impl PresenceAvatar {
-        fn set_presence(&self, value: Presence) {
-            let previous = self.presence.replace(value);
-            if previous == value {
-                return;
-            }
-            if let Some(dot) = self.dot.borrow().as_ref() {
-                dot.remove_css_class(previous.class());
-                dot.add_css_class(value.class());
-                // Colour alone must not carry the meaning.
-                dot.set_tooltip_text(Some(value.meaning()));
-            }
-            self.obj().update_property(&[gtk::accessible::Property::Label(&format!("Status: {}", value.meaning()))]);
-            self.obj().notify_presence();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct PresenceAvatar(ObjectSubclass<presence_imp::PresenceAvatar>)
-        @extends adw::Bin, gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-}
-
-impl PresenceAvatar {
-    pub fn new(avatar: &adw::Avatar) -> Self {
-        let this: Self = glib::Object::new();
-        this.set_avatar(avatar);
-        this
-    }
-    /// Show or hide the circle (a privacy option can turn status off without changing the avatar).
-    pub fn set_dot_visible(&self, visible: bool) {
-        if let Some(dot) = self.imp().dot.borrow().as_ref() {
-            dot.set_visible(visible);
-        }
-    }
-    pub fn dot_visible(&self) -> bool {
-        self.imp().dot.borrow().as_ref().is_some_and(|dot| dot.is_visible())
-    }
-    /// Swap the picture (a recycled list row binds a new person) and keep the dot on top.
-    pub fn set_avatar(&self, avatar: &adw::Avatar) {
-        self.imp().overlay.set_child(Some(avatar));
-    }
-}
+pub use crate::profile_avatar::ProfileAvatar as PresenceAvatar;
 
 // ---------------------------------------------------------------------------------------------
 // ChatRow

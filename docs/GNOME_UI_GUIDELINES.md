@@ -26,7 +26,7 @@ keys on, so views set properties rather than adding classes by hand.
 | `UtilityPane` | every right-hand utility sidebar (info, shared media, participants) | heading, `back()`, `close()`, `flat()` |
 | `MessageBubble` | a timeline message | `kind` (text, media, sticker, action), `own`, `document`, `emoji-only`, `highlighted` |
 | `ChatRow` | one conversation in the sidebar list | `title`, `time`, `preview`, `unread`, `unread-mark`, `pinned` |
-| `PresenceAvatar` | a person with a status circle: green online, yellow away, red do not disturb, grey unknown or refused; always with a tooltip and accessible name | `presence` |
+| `ProfileAvatar` (`PresenceAvatar` is an alias) | a person with a status circle: green online, yellow away, red do not disturb, grey unknown or refused; always with a tooltip and accessible name | `presence` |
 | `HatChip`, `HatStrip` | an XEP-0317 hat: outlined pill, hue-coloured text for the scheme in force | hat title, hue |
 | `StoryAvatar` | a story ring around an avatar, with an optional "add" badge | `unseen`, `add-badge` |
 | `ContactRow` | a person in a list or a multi-select (`with_check`, `pickable`) | title, address |
@@ -35,6 +35,12 @@ keys on, so views set properties rather than adding classes by hand.
 | `titled_page()` | a page with only the standard header bar (start-up, welcome) | |
 
 A fourth copy of one of these is a sign it belongs here.
+
+### Profile pictures and status circle
+
+- Every avatar that shows presence uses `crate::profile_avatar::ProfileAvatar`, wrapping an `adw::Avatar`.
+- The status circle is at most 35% of the picture size (`profile_avatar::dot_diameter`), sits flush in the bottom-right corner, and carries a tooltip and accessible name.
+- Callers never size, margin or align the circle; they only set the picture (`set_avatar`) and the presence.
 
 ## Pick the native widget
 

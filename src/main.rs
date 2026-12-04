@@ -80,6 +80,7 @@ mod profiles;
 mod profile_ui;
 mod pq_security_ui;
 mod read_markers;
+mod profile_avatar;
 mod read_state;
 mod request_logic;
 #[allow(dead_code)] // Reached from the editor dialog in the next authoring step.
