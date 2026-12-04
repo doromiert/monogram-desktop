@@ -308,15 +308,11 @@ fn group_row(state: &Rc<Page>, ui: &Rc<Ui>, name: &str, expanded: bool) -> adw::
         ("non_contacts", "Non-Contacts"),
         ("groups", "Groups"),
         ("channels", "Channels"),
-        ("bots", "Bots"),
     ] {
         let row = adw::SwitchRow::builder()
             .title(title)
             .active(folder.types.contains(key))
             .build();
-        if key == "bots" {
-            row.set_subtitle("Needs the contact to announce itself as a bot");
-        }
         bind_switch(&row, ui, name, move |f, on| {
             f.types = toggled_types(&f.types, key, on)
         });
@@ -851,6 +847,46 @@ mod tests {
         pump();
         press_save(&edit_dialog(&ui));
         assert_eq!(ui.state.borrow().folders[&name].icon_name, "starred-symbolic");
+        pump();
+    }
+
+    /// "Bots" is not offered: nothing marks a chat as a bot, so it could never match. A folder
+    /// that already has the type (demo data, or synced from another device) keeps it untouched.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn there_is_no_bots_switch_and_an_existing_bots_type_is_kept() {
+        let ui = fixture("NoBotsSwitchFixture");
+        let name = ui.create_folder().unwrap();
+        assert!(ui.update_folder(&name, |f| {
+            f.types.insert("bots".into());
+            f.types.insert("groups".into());
+        }));
+        let titles = |root: &gtk::Widget| -> Vec<String> {
+            descendants(root)
+                .into_iter()
+                .filter_map(|w| w.downcast::<adw::SwitchRow>().ok())
+                .map(|r| r.title().to_string())
+                .collect()
+        };
+        // The Chat Groups page.
+        let dialog = adw::PreferencesDialog::new();
+        add(&ui, &dialog);
+        dialog.present(Some(&ui.window));
+        pump();
+        let page = titles(dialog.upcast_ref());
+        assert!(page.iter().any(|t| t == "Groups"), "the page lists the type switches: {page:?}");
+        assert!(!page.iter().any(|t| t == "Bots"), "no Bots switch on the page: {page:?}");
+        dialog.force_close();
+        pump();
+        // The Edit folder dialog, and saving it untouched must not lose the hidden type.
+        ui.edit_folder(&name);
+        pump();
+        let edit = edit_dialog(&ui);
+        let rows = titles(edit.upcast_ref());
+        assert!(rows.iter().any(|t| t == "Groups") && !rows.iter().any(|t| t == "Bots"), "{rows:?}");
+        press_save(&edit);
+        let types = ui.state.borrow().folders[&name].types.clone();
+        assert!(types.contains("bots") && types.contains("groups"), "{types:?}");
         pump();
     }
 

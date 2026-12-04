@@ -709,7 +709,6 @@ impl Ui {
             ("non_contacts", "Non-Contacts"),
             ("groups", "Groups"),
             ("channels", "Channels"),
-            ("bots", "Bots"),
         ] {
             let row = adw::SwitchRow::builder()
                 .title(title)
@@ -806,10 +805,14 @@ impl Ui {
                 let previous=ui.state.borrow().folders.get(&old).cloned().unwrap_or_default();
                 let rule = Folder {
                     icon:previous.icon,pinned:previous.pinned,icon_name:chosen_icon.borrow().clone(),regex:previous.regex,
-                    types: types
+                    // Types this dialog has no switch for (a folder from another device or from
+                    // the demo data may have "bots") are kept as they were.
+                    types: previous
+                        .types
                         .iter()
-                        .filter(|(_, r)| r.is_active())
-                        .map(|(k, _)| k.clone())
+                        .filter(|kept| !types.contains_key(kept.as_str()))
+                        .cloned()
+                        .chain(types.iter().filter(|(_, r)| r.is_active()).map(|(k, _)| k.clone()))
                         .collect(),
                     exclude_muted: flags["exclude_muted"].is_active(),
                     exclude_read: flags["exclude_read"].is_active(),
