@@ -661,6 +661,124 @@ mod tests {
         assert!(!state.folders[&second].include.contains("real-menu-chat"));
     }
 
+    /// Fires each way a context menu opens on `widget`: 0 right-click, 1 long-press, 2 Menu key,
+    /// 3 Shift+F10, by emitting the signal of the controller the component installed.
+    fn open_by(widget: &gtk::Widget, route: usize) {
+        let controllers = widget.observe_controllers();
+        for i in 0..controllers.n_items() {
+            let Some(controller) = controllers.item(i).and_downcast::<gtk::EventController>() else { continue };
+            match route {
+                0 => {
+                    if let Some(click) = controller.downcast_ref::<gtk::GestureClick>().filter(|c| c.button() == 3) {
+                        click.emit_by_name::<()>("pressed", &[&1i32, &5.0f64, &5.0f64]);
+                    }
+                }
+                1 => {
+                    if controller.is::<gtk::GestureLongPress>() {
+                        controller.emit_by_name::<()>("pressed", &[&5.0f64, &5.0f64]);
+                    }
+                }
+                _ => {
+                    if controller.is::<gtk::EventControllerKey>() {
+                        let (key, state) = if route == 2 {
+                            (gtk::gdk::Key::Menu, gtk::gdk::ModifierType::empty())
+                        } else {
+                            (gtk::gdk::Key::F10, gtk::gdk::ModifierType::SHIFT_MASK)
+                        };
+                        controller.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &state]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_menus(widget: &gtk::Widget) -> Vec<gtk::PopoverMenu> {
+        let mut all = vec![];
+        descendants(widget, &mut all);
+        all.into_iter()
+            .filter_map(|w| w.downcast::<gtk::PopoverMenu>().ok())
+            .filter(|p| p.is_visible())
+            .collect()
+    }
+
+    fn labels(model: &gtk::gio::MenuModel) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+        let (mut flat, mut subs) = (vec![], vec![]);
+        for i in 0..model.n_items() {
+            let label = model.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>()).unwrap_or_default();
+            if let Some(sub) = model.item_link(i, "submenu") {
+                let inner = (0..sub.n_items())
+                    .filter_map(|j| sub.item_attribute_value(j, "label", None).and_then(|v| v.get::<String>()))
+                    .collect();
+                subs.push((label, inner));
+            } else {
+                flat.push(label);
+            }
+        }
+        (flat, subs)
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_chat_row_opens_its_menu_by_right_click_long_press_and_keyboard() {
+        let ui = fixture("ChatRowMenuRoutesFixture");
+        ui.window.present();
+        settle();
+        only_all(&ui);
+        ui.state.borrow_mut().chats.push(menu_chat("route-chat"));
+        let group = ui.create_folder().unwrap();
+        // The new group is selected and empty; the chat row is listed under "All".
+        ui.set_folder("All");
+        ui.refresh_chats(None);
+        settle();
+        let mut all = vec![];
+        descendants(ui.window.upcast_ref(), &mut all);
+        let row = all
+            .into_iter()
+            .find(|w| w.is::<gtk::ListBoxRow>() && w.widget_name() == "route-chat")
+            .expect("the chat row");
+        for route in 0..4 {
+            open_by(&row, route);
+            settle();
+            let menus = open_menus(&row);
+            assert_eq!(menus.len(), 1, "route {route} opens exactly one menu");
+            let (flat, subs) = labels(&menus[0].menu_model().unwrap());
+            assert_eq!(flat.len(), 5, "route {route}: {flat:?}");
+            assert_eq!(subs, vec![("Add to Group".to_string(), vec![group.clone()])], "route {route}");
+            menus[0].popdown();
+            settle();
+            assert!(open_menus(&row).is_empty(), "route {route} closes");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_folder_tab_opens_its_menu_by_every_route_and_new_folder_survives() {
+        let ui = fixture("TabMenuRoutesFixture");
+        ui.window.present();
+        settle();
+        for route in 0..4 {
+            let anchor = tab(&ui, "All");
+            open_by(anchor.upcast_ref(), route);
+            settle();
+            let menus = open_menus(anchor.upcast_ref());
+            assert_eq!(menus.len(), 1, "route {route} opens exactly one menu");
+            let (flat, _) = labels(&menus[0].menu_model().unwrap());
+            assert!(flat.iter().any(|l| l == "New folder…"), "route {route}: {flat:?}");
+            menus[0].popdown();
+            settle();
+        }
+        let anchor = tab(&ui, "All");
+        open_by(anchor.upcast_ref(), 2);
+        settle();
+        let menu = open_menus(anchor.upcast_ref()).pop().expect("the keyboard menu");
+        // As in the app, nothing but the bar keeps the tab alive: it is freed by the rebuild.
+        drop(anchor);
+        menu.activate_action("context.activate", Some(&"folder-new".to_variant())).unwrap();
+        settle();
+        settle();
+        assert!(ui.state.borrow().folders.contains_key("New Group"));
+    }
+
     #[test]
     fn moved_index_cases() {
         assert_eq!(moved_index(2, 5, -1), Some(1));

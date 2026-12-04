@@ -18,6 +18,7 @@ mod chat_navigation;
 mod contact_access;
 mod contact_details;
 mod contact_details_ui;
+mod context_menu;
 mod contact_access_ui;
 mod composer_attachments_ui;
 mod credentials;

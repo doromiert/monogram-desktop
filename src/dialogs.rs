@@ -555,31 +555,37 @@ impl Ui {
         items: Vec<(String, String)>,
         submenus: Vec<(String, Vec<(String, String)>)>,
     ) {
-        let right = gtk::GestureClick::new();
-        right.set_button(3);
-        let parent = widget.as_ref().downgrade();
         let weak = Rc::downgrade(self);
-        right.connect_pressed(move |_, _, x, y| {
-            if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-                ui.open_context_menu(&parent, &items, &submenus, x, y);
-            }
-        });
-        widget.add_controller(right);
+        crate::context_menu::attach(
+            widget,
+            move || crate::context_menu::MenuSpec {
+                items: items.clone(),
+                submenus: submenus.clone(),
+            },
+            move |key| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.context_action(key);
+                }
+            },
+        );
     }
     /// Pops a context menu up on `parent`. Choosing an item may rebuild the very widget the menu
     /// hangs on (a new folder rebuilds the whole tab bar), so the menu lets go of it as soon as
     /// it is destroyed; see `widgets::attach_popover`.
     pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], submenus: &[(String, Vec<(String, String)>)], x: f64, y: f64) -> gtk::PopoverMenu {
         let weak = Rc::downgrade(self);
-        let p = crate::widgets::context_menu_with(items, submenus, move |key| {
-            if let Some(ui) = weak.upgrade() {
-                ui.context_action(key);
-            }
-        });
-        crate::widgets::attach_popover(&p, parent);
-        p.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        p.popup();
-        p
+        let spec = crate::context_menu::MenuSpec { items: items.to_vec(), submenus: submenus.to_vec() };
+        crate::context_menu::open(
+            parent,
+            &spec,
+            move |key| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.context_action(key);
+                }
+            },
+            Some((x, y)),
+        )
+        .expect("a menu with entries")
     }
     fn context_action(self: &Rc<Self>, key: &str) {
         let (action, id) = key.split_once(':').unwrap_or((key, ""));

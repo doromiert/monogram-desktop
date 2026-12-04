@@ -1186,6 +1186,33 @@ impl Ui {
                 }
             });
             bubble.add_controller(right);
+            let press = gtk::GestureLongPress::new();
+            press.set_touch_only(true);
+            press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let id = m.id.clone();
+            let weak = Rc::downgrade(self);
+            let parent = bubble.as_box().downgrade();
+            press.connect_pressed(move |g, x, y| {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    ui.message_menu(&parent, &id, x, y)
+                }
+            });
+            bubble.add_controller(press);
+            let keys = gtk::EventControllerKey::new();
+            let id = m.id.clone();
+            let weak = Rc::downgrade(self);
+            let parent = bubble.as_box().downgrade();
+            keys.connect_key_pressed(move |_, key, _, state| {
+                if !crate::context_menu::is_menu_key(key, state) {
+                    return glib::Propagation::Proceed;
+                }
+                if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    ui.message_menu(&parent, &id, f64::from(parent.width() / 2), f64::from(parent.height() / 2));
+                }
+                glib::Propagation::Stop
+            });
+            bubble.add_controller(keys);
             let entry = RenderedRow {
                 message: m.clone(),
                 row: row.clone(),
