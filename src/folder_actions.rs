@@ -104,6 +104,23 @@ impl Ui {
         self.refresh_chats(None);
         true
     }
+    /// Puts a conversation into a custom group. The open folder view may now include or exclude
+    /// chats, so only the chat list is refreshed.
+    pub fn add_chat_to_folder(self: &Rc<Self>, folder: &str, chat_id: &str) -> bool {
+        let previous = self.state.borrow().folders.clone();
+        let result = self.state.borrow_mut().add_chat_to_folder(folder, chat_id);
+        if let Err(message) = result {
+            self.notice(&message);
+            return false;
+        }
+        if !self.persist() {
+            self.state.borrow_mut().folders = previous;
+            return false;
+        }
+        self.refresh_chats(None);
+        self.notice(&format!("Added to \u{201c}{folder}\u{201d}"));
+        true
+    }
     pub fn begin_folder_rename(self: &Rc<Self>, name: &str) {
         let weak = Rc::downgrade(self);
         let name = name.to_owned();
@@ -441,6 +458,7 @@ mod tests {
             let menu = ui.open_context_menu(
                 anchor.upcast_ref(),
                 &[("New folder…".to_string(), "folder-new".to_string())],
+                &[],
                 4.0,
                 4.0,
             );
@@ -531,6 +549,116 @@ mod tests {
         assert!(!state.folders.contains_key("Renamed"));
         assert!(!state.folder_order.iter().any(|n| n == "Renamed"));
         assert_ne!(state.folder, "Renamed");
+    }
+
+    /// The demo data ships its own custom groups ("Unread", "Groups", ...); tests of what the menu
+    /// offers start from only the built-in "All" so they decide exactly which groups exist.
+    fn only_all(ui: &Rc<Ui>) {
+        {
+            let mut state = ui.state.borrow_mut();
+            state.folders.clear();
+            state.folder_order.retain(|n| n == "All");
+            state.folder = "All".into();
+        }
+        ui.rebuild_folders();
+    }
+
+    fn menu_chat(id: &str) -> Chat {
+        Chat {
+            id: id.into(),
+            jid: format!("{id}@fixture.invalid"),
+            name: format!("Menu {id}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn chat_menu_lists_only_groups_the_chat_is_not_in() {
+        let ui = fixture("FolderChatMenuFixture");
+        only_all(&ui);
+        let chat = menu_chat("menu-chat");
+        ui.state.borrow_mut().chats.push(chat.clone());
+        let (items, submenus) = ui.chat_menu(&chat);
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0], ("Open".to_string(), "chat-open:menu-chat".to_string()));
+        assert!(submenus.iter().all(|(title, _)| title != "Add to Group"));
+        let first = ui.create_folder().unwrap();
+        let second = ui.create_folder().unwrap();
+        let (items, submenus) = ui.chat_menu(&chat);
+        assert_eq!(items.len(), 5);
+        assert_eq!(submenus.len(), 1);
+        assert_eq!(submenus[0].0, "Add to Group");
+        assert_eq!(
+            submenus[0].1,
+            vec![
+                (first.clone(), format!("chat-addgroup:menu-chat\u{1f}{first}")),
+                (second.clone(), format!("chat-addgroup:menu-chat\u{1f}{second}")),
+            ]
+        );
+        assert!(ui.add_chat_to_folder(&first, "menu-chat"));
+        let (_, submenus) = ui.chat_menu(&chat);
+        assert_eq!(submenus[0].1.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [second.as_str()]);
+        // A group whose type rules already show the chat is not offered.
+        assert!(ui.update_folder(&second, |f| f.regex = "^menu".into()));
+        let (_, submenus) = ui.chat_menu(&chat);
+        assert!(submenus.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn add_chat_to_folder_adds_and_rejects_unknown_groups() {
+        let ui = fixture("FolderAddChatFixture");
+        ui.state.borrow_mut().chats.push(menu_chat("added-chat"));
+        let name = ui.create_folder().unwrap();
+        assert!(!ui.state.borrow().filtered("").iter().any(|c| c.id == "added-chat"));
+        assert!(ui.add_chat_to_folder(&name, "added-chat"));
+        settle();
+        let state = ui.state.borrow();
+        assert!(state.folders[&name].include.contains("added-chat"));
+        assert!(state.filtered("").iter().any(|c| c.id == "added-chat"));
+        drop(state);
+        let before = ui.state.borrow().folders.clone();
+        assert!(!ui.add_chat_to_folder("All", "added-chat"));
+        assert!(!ui.add_chat_to_folder("No Such Group", "added-chat"));
+        assert_eq!(format!("{:?}", ui.state.borrow().folders), format!("{before:?}"));
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn add_to_group_submenu_in_the_real_menu_adds_the_chat() {
+        let ui = fixture("FolderAddMenuFixture");
+        ui.window.present();
+        settle();
+        only_all(&ui);
+        ui.state.borrow_mut().chats.push(menu_chat("real-menu-chat"));
+        let first = ui.create_folder().unwrap();
+        let second = ui.create_folder().unwrap();
+        settle();
+        let chat = menu_chat("real-menu-chat");
+        let (items, submenus) = ui.chat_menu(&chat);
+        let anchor = tab(&ui, "All");
+        let menu = ui.open_context_menu(anchor.upcast_ref(), &items, &submenus, 4.0, 4.0);
+        settle();
+        let model = menu.menu_model().unwrap();
+        let mut groups = vec![];
+        for i in 0..model.n_items() {
+            let label = model.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>());
+            if label.as_deref() == Some("Add to Group") {
+                let sub = model.item_link(i, "submenu").expect("Add to Group is a submenu");
+                for j in 0..sub.n_items() {
+                    groups.push(sub.item_attribute_value(j, "label", None).unwrap().get::<String>().unwrap());
+                }
+            }
+        }
+        assert_eq!(groups, vec![first.clone(), second.clone()]);
+        let key = submenus[0].1[0].1.clone();
+        menu.activate_action("context.activate", Some(&key.to_variant())).unwrap();
+        settle();
+        settle();
+        let state = ui.state.borrow();
+        assert!(state.folders[&first].include.contains("real-menu-chat"));
+        assert!(!state.folders[&second].include.contains("real-menu-chat"));
     }
 
     #[test]

@@ -547,13 +547,21 @@ impl Ui {
         widget: &impl IsA<gtk::Widget>,
         items: Vec<(String, String)>,
     ) {
+        self.context_actions_with_submenus(widget, items, vec![]);
+    }
+    pub fn context_actions_with_submenus(
+        self: &Rc<Self>,
+        widget: &impl IsA<gtk::Widget>,
+        items: Vec<(String, String)>,
+        submenus: Vec<(String, Vec<(String, String)>)>,
+    ) {
         let right = gtk::GestureClick::new();
         right.set_button(3);
         let parent = widget.as_ref().downgrade();
         let weak = Rc::downgrade(self);
         right.connect_pressed(move |_, _, x, y| {
             if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-                ui.open_context_menu(&parent, &items, x, y);
+                ui.open_context_menu(&parent, &items, &submenus, x, y);
             }
         });
         widget.add_controller(right);
@@ -561,9 +569,9 @@ impl Ui {
     /// Pops a context menu up on `parent`. Choosing an item may rebuild the very widget the menu
     /// hangs on (a new folder rebuilds the whole tab bar), so the menu lets go of it as soon as
     /// it is destroyed; see `widgets::attach_popover`.
-    pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], x: f64, y: f64) -> gtk::PopoverMenu {
+    pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], submenus: &[(String, Vec<(String, String)>)], x: f64, y: f64) -> gtk::PopoverMenu {
         let weak = Rc::downgrade(self);
-        let p = crate::widgets::context_menu(items, move |key| {
+        let p = crate::widgets::context_menu_with(items, submenus, move |key| {
             if let Some(ui) = weak.upgrade() {
                 ui.context_action(key);
             }
@@ -635,6 +643,11 @@ impl Ui {
                 }
             }
             "chat-open" => self.select_chat(id),
+            "chat-addgroup" => {
+                if let Some((chat_id, folder)) = id.split_once('\u{1f}') {
+                    self.add_chat_to_folder(folder, chat_id);
+                }
+            }
             "chat-pin" | "chat-unread" | "chat-archive" | "chat-mute" => {
                 let mut s = self.state.borrow_mut();
                 if let Some(c) = s.chats.iter_mut().find(|c| c.id == id) {

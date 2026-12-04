@@ -1284,6 +1284,56 @@ impl Ui {
         }
         if let Some(direction)=changed {self.refresh_chats(Some(direction));self.persist();}
     }
+    /// Chat-row context menu: the flat items plus an "Add to Group" submenu listing the custom
+    /// groups the conversation is not shown in (omitted when there are none).
+    pub(crate) fn chat_menu(&self, chat: &Chat) -> (Vec<(String, String)>, Vec<(String, Vec<(String, String)>)>) {
+        let actions = vec![
+            ("Open".into(), format!("chat-open:{}", chat.id)),
+            (
+                (if chat.pinned { "Unpin" } else { "Pin" }).into(),
+                format!("chat-pin:{}", chat.id),
+            ),
+            (
+                (if chat.unread > 0 || chat.unread_mark {
+                    "Mark read"
+                } else {
+                    "Mark unread"
+                })
+                .into(),
+                format!("chat-unread:{}", chat.id),
+            ),
+            (
+                (if chat.archived {
+                    "Unarchive"
+                } else {
+                    "Archive"
+                })
+                .into(),
+                format!("chat-archive:{}", chat.id),
+            ),
+            (
+                (if chat.notifications == "all" {
+                    "Mute"
+                } else {
+                    "Unmute"
+                })
+                .into(),
+                format!("chat-mute:{}", chat.id),
+            ),
+        ];
+        let groups: Vec<(String, String)> = self
+            .state
+            .borrow()
+            .addable_folders(&chat.id)
+            .into_iter()
+            .map(|group| {
+                let key = format!("chat-addgroup:{}\u{1f}{}", chat.id, group);
+                (group, key)
+            })
+            .collect();
+        let submenus = if groups.is_empty() { vec![] } else { vec![("Add to Group".to_string(), groups)] };
+        (actions, submenus)
+    }
     pub fn refresh_chats(self: &Rc<Self>, direction: Option<bool>) {
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
@@ -1325,41 +1375,8 @@ impl Ui {
             row.set_unread(chat.unread);
             row.set_unread_mark(chat.unread_mark);
             row.set_pinned(chat.pinned);
-            let actions = vec![
-                ("Open".into(), format!("chat-open:{}", chat.id)),
-                (
-                    (if chat.pinned { "Unpin" } else { "Pin" }).into(),
-                    format!("chat-pin:{}", chat.id),
-                ),
-                (
-                    (if chat.unread > 0 || chat.unread_mark {
-                        "Mark read"
-                    } else {
-                        "Mark unread"
-                    })
-                    .into(),
-                    format!("chat-unread:{}", chat.id),
-                ),
-                (
-                    (if chat.archived {
-                        "Unarchive"
-                    } else {
-                        "Archive"
-                    })
-                    .into(),
-                    format!("chat-archive:{}", chat.id),
-                ),
-                (
-                    (if chat.notifications == "all" {
-                        "Mute"
-                    } else {
-                        "Unmute"
-                    })
-                    .into(),
-                    format!("chat-mute:{}", chat.id),
-                ),
-            ];
-            self.context_actions(&row, actions);
+            let (actions, submenus) = self.chat_menu(&chat);
+            self.context_actions_with_submenus(&row, actions, submenus);
             list.append(&row);
             if chat.id == state.active {
                 list.select_row(Some(&row))
