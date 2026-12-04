@@ -553,14 +553,25 @@ impl Ui {
         let weak = Rc::downgrade(self);
         right.connect_pressed(move |_, _, x, y| {
             if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-                let weak=Rc::downgrade(&ui);
-                let p=crate::widgets::context_menu(&items,move|key|{if let Some(ui)=weak.upgrade(){ui.context_action(key);}});
-                p.set_parent(&parent);
-                p.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32,y as i32,1,1)));
-                p.popup();
+                ui.open_context_menu(&parent, &items, x, y);
             }
         });
         widget.add_controller(right);
+    }
+    /// Pops a context menu up on `parent`. Choosing an item may rebuild the very widget the menu
+    /// hangs on (a new folder rebuilds the whole tab bar), so the menu lets go of it as soon as
+    /// it is destroyed; see `widgets::attach_popover`.
+    pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], x: f64, y: f64) -> gtk::PopoverMenu {
+        let weak = Rc::downgrade(self);
+        let p = crate::widgets::context_menu(items, move |key| {
+            if let Some(ui) = weak.upgrade() {
+                ui.context_action(key);
+            }
+        });
+        crate::widgets::attach_popover(&p, parent);
+        p.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        p.popup();
+        p
     }
     fn context_action(self: &Rc<Self>, key: &str) {
         let (action, id) = key.split_once(':').unwrap_or((key, ""));
@@ -568,7 +579,10 @@ impl Ui {
             "story-new" => self.new_story(),
             "story-history" => self.show_story_history(),
             "folder-edit" => self.edit_folder(id),
-            "folder-new" => self.edit_folder(""),
+            "folder-new" => {
+                self.create_folder();
+            }
+            "folder-rename" => self.begin_folder_rename(id),
             "folder-hide-all" => {
                 self.set_all_folder_hidden(true);
             }
@@ -674,6 +688,14 @@ impl Ui {
             .title("Folder name")
             .text(name)
             .build();
+        let chosen_icon = Rc::new(RefCell::new(rule.icon_name.clone()));
+        let picker = {
+            let chosen_icon = chosen_icon.clone();
+            crate::chat_groups_ui::icon_picker_button(&rule.icon_name, move |icon| {
+                *chosen_icon.borrow_mut() = icon;
+            })
+        };
+        entry.add_prefix(&picker);
         group.add(&entry);
         page.add(&group);
         let include = adw::PreferencesGroup::builder()
@@ -783,7 +805,7 @@ impl Ui {
                 }
                 let previous=ui.state.borrow().folders.get(&old).cloned().unwrap_or_default();
                 let rule = Folder {
-                    icon:previous.icon,pinned:previous.pinned,
+                    icon:previous.icon,pinned:previous.pinned,icon_name:chosen_icon.borrow().clone(),regex:previous.regex,
                     types: types
                         .iter()
                         .filter(|(_, r)| r.is_active())
@@ -1488,6 +1510,24 @@ impl Ui {
             }
         });
         appearance.add(&theme);
+        {
+            use crate::folder_tab_style::{TabStyle, PREF_KEY};
+            let titles: Vec<&str> = TabStyle::ALL.iter().map(|s| s.title()).collect();
+            let tabs = adw::ComboRow::builder()
+                .title("Chat Group Tabs")
+                .subtitle("What each tab in the chat group bar shows")
+                .model(&gtk::StringList::new(&titles))
+                .build();
+            tabs.set_selected(TabStyle::from_key(&self.store.pref(PREF_KEY, "both")).index());
+            let weak = Rc::downgrade(self);
+            tabs.connect_selected_notify(move |r| {
+                if let Some(ui) = weak.upgrade() {
+                    let _ = ui.store.set_pref(PREF_KEY, TabStyle::from_index(r.selected()).key());
+                    ui.rebuild_folders();
+                }
+            });
+            appearance.add(&tabs);
+        }
         let emoji = adw::SwitchRow::builder()
             .title("Large emoji")
             .subtitle("Enlarge messages containing only emoji")
@@ -1781,6 +1821,7 @@ impl Ui {
         dialog.add(&account);
         crate::monero_settings_ui::add(self, &dialog);
         crate::lan_sync_ui::add_preferences(self,&dialog);
+        crate::chat_groups_ui::add(self, &dialog);
         if owner.is_empty() {
             for (title, icon, groups) in [
                 (

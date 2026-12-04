@@ -1166,18 +1166,50 @@ impl Ui {
             }
         });
     }
+    pub(crate) fn folder_tab_style(&self) -> crate::folder_tab_style::TabStyle {
+        crate::folder_tab_style::TabStyle::from_key(&self.store.pref(crate::folder_tab_style::PREF_KEY, "both"))
+    }
     pub fn rebuild_folders(self: &Rc<Self>) {
         while let Some(c) = self.folder_bar.first_child() {
             self.folder_bar.remove(&c)
         }
+        let style = self.folder_tab_style();
         let state = self.state.borrow();
         let visible_names = state.visible_folder_names();
         let all_visible = state.folder_visible("All");
         let mut first: Option<gtk::ToggleButton> = None;
         for name in &visible_names {
-            let b = gtk::ToggleButton::with_label(name);
+            let b = gtk::ToggleButton::new();
             b.add_css_class("flat");b.set_widget_name(name);
-            if let Some(rule)=state.folders.get(name){if let Some(glyph)=crate::folders::icon(&rule.icon){let child=bx(false,6);child.append(&label(glyph,""));child.append(&label(name,""));b.set_child(Some(&child));}}
+            let rule=state.folders.get(name);
+            let glyph=rule.and_then(|rule|crate::folders::icon(&rule.icon));
+            let named_icon=rule.map(|rule|rule.icon_name.as_str()).filter(|icon|!icon.is_empty());
+            let parts=style.parts(named_icon.is_some()||glyph.is_some());
+            let icon:Option<gtk::Widget>=if parts.icon {
+                if let Some(icon_name)=named_icon {
+                    let image=gtk::Image::from_icon_name(icon_name);image.set_pixel_size(16);Some(image.upcast())
+                } else {glyph.map(|glyph|label(glyph,"").upcast())}
+            } else {None};
+            match (icon,parts.text) {
+                (Some(icon),true)=>{let child=bx(false,6);child.append(&icon);child.append(&label(name,""));b.set_child(Some(&child));}
+                (Some(icon),false)=>{
+                    b.set_child(Some(&icon));
+                    b.set_tooltip_text(Some(name));
+                    b.update_property(&[gtk::accessible::Property::Label(name)]);
+                }
+                (None,_)=>b.set_child(Some(&label(name,""))),
+            }
+            if rule.is_some(){
+                let weak=Rc::downgrade(self);let target=name.clone();
+                let click=gtk::GestureClick::new();
+                click.connect_pressed(move |gesture,presses,_,_|{
+                    if presses==2 {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        if let Some(ui)=weak.upgrade(){ui.begin_folder_rename(&target);}
+                    }
+                });
+                b.add_controller(click);
+            }
             if let Some(ref first) = first {
                 b.set_group(Some(first))
             } else {
@@ -1207,6 +1239,7 @@ impl Ui {
                 ("New folder…".into(), "folder-new".into()),
             ];
             if state.folders.contains_key(&name) {
+                actions.push(("Rename".into(), format!("folder-rename:{name}")));
                 actions.push(("Delete folder…".into(), format!("folder-delete:{name}")));
             }
             if name == "All" {
@@ -1217,6 +1250,13 @@ impl Ui {
             self.context_actions(&b, actions);
             self.folder_bar.append(&b);
         }
+        drop(state);
+        let weak = Rc::downgrade(self);
+        self.folder_bar.append_add_button(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.create_folder();
+            }
+        });
     }
     pub fn set_folder(self: &Rc<Self>, name: &str) {
         let changed = {

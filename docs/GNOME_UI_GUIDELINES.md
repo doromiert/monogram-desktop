@@ -89,6 +89,13 @@ A fourth copy of one of these is a sign it belongs here.
   destructive responses and `suggested-action` for the primary one, at most one
   of each per view.
 
+### Chat group tabs
+
+- Preferences > Appearance has a "Chat Group Tabs" row: Icons and Text, Icons Only or Text Only.
+- An icon-only tab always carries a tooltip and an accessible name (the group name).
+- A tab without an icon keeps its text in every mode, so no tab is ever empty.
+- The setting applies immediately, without a restart.
+
 ## Details
 
 - **Icons:** symbolic only, named `action-object-symbolic`, taken from the GNOME

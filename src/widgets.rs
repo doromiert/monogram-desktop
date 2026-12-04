@@ -1318,6 +1318,23 @@ pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'sta
     popup
 }
 
+/// Hangs `popup` on `parent` and unparents it again when `parent` is destroyed.
+///
+/// A popover set on a widget with `set_parent` must be unparented by its owner before that
+/// widget goes away. When a menu choice rebuilds the widget (removing it from its container),
+/// the popover was left holding a pointer to the dead widget, and the idle in `context_menu`
+/// that cleans up read it: `assertion failed: instance_of::<Self>(ptr)`, a non-unwinding panic
+/// that aborted the app.
+pub(crate) fn attach_popover(popup:&gtk::PopoverMenu, parent:&gtk::Widget) {
+    popup.set_parent(parent);
+    let popup=popup.downgrade();
+    parent.connect_destroy(move|_| {
+        if let Some(popup)=popup.upgrade() {
+            if popup.parent().is_some() {popup.popdown();popup.unparent();}
+        }
+    });
+}
+
 pub(crate) fn style_context_button(button:&gtk::Button) {
     button.add_css_class("flat");button.add_css_class("context-menu-row");
     if let Some(label)=button.child().and_downcast::<gtk::Label>() {label.set_xalign(0.);}

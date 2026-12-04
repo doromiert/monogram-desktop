@@ -1,8 +1,44 @@
 use crate::encryption_policy::{Mode, Preference, Selection};
 use chrono::{Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
+
+pub const NEW_FOLDER_NAME: &str = "New Group";
+const FOLDER_NAME_MAX_CHARS: usize = 64;
+const FOLDER_REGEX_MAX_CHARS: usize = 256;
+const FOLDER_REGEX_CACHE_MAX: usize = 64;
+
+thread_local! {
+    static FOLDER_REGEX_CACHE: RefCell<HashMap<String, Option<regex::Regex>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn compile_folder_regex(pattern: &str) -> Result<regex::Regex, String> {
+    if pattern.chars().count() > FOLDER_REGEX_MAX_CHARS {
+        return Err(format!("Pattern is longer than {FOLDER_REGEX_MAX_CHARS} characters"));
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(64 * 1024)
+        .build()
+        .map_err(|_| "Invalid regular expression".to_string())
+}
+
+fn validate_folder_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Folder name cannot be empty".into());
+    }
+    if name.chars().count() > FOLDER_NAME_MAX_CHARS {
+        return Err(format!("Folder name is longer than {FOLDER_NAME_MAX_CHARS} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Folder name cannot contain control characters".into());
+    }
+    Ok(name.to_string())
+}
 
 pub fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
@@ -399,6 +435,8 @@ impl Chat {
 #[serde(default)]
 pub struct Folder {
     pub icon:String,
+    /// Freedesktop/GNOME symbolic icon name; empty means no icon.
+    pub icon_name: String,
     pub pinned:Vec<String>,
     pub types: BTreeSet<String>,
     pub exclude_muted: bool,
@@ -406,8 +444,35 @@ pub struct Folder {
     pub exclude_archived: bool,
     pub include: BTreeSet<String>,
     pub exclude: BTreeSet<String>,
+    /// Case-insensitive regex matched against the chat name and JID; empty means off.
+    pub regex: String,
 }
 impl Folder {
+    /// Returns `None` when the pattern is empty or valid, otherwise a short message.
+    pub fn regex_error(pattern: &str) -> Option<String> {
+        if pattern.is_empty() {
+            return None;
+        }
+        compile_folder_regex(pattern).err()
+    }
+    fn regex_matches(&self, c: &Chat) -> bool {
+        if self.regex.is_empty() {
+            return false;
+        }
+        FOLDER_REGEX_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if !cache.contains_key(&self.regex) {
+                if cache.len() >= FOLDER_REGEX_CACHE_MAX {
+                    cache.clear();
+                }
+                cache.insert(self.regex.clone(), compile_folder_regex(&self.regex).ok());
+            }
+            match cache.get(&self.regex) {
+                Some(Some(re)) => re.is_match(c.display_name()) || re.is_match(&c.jid),
+                _ => false,
+            }
+        })
+    }
     pub fn matches(&self, c: &Chat) -> bool {
         if self.exclude.contains(&c.id) {
             return false;
@@ -435,7 +500,7 @@ impl Folder {
             "contacts"
         } else {
             "non_contacts"
-        })
+        }) || self.regex_matches(c)
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -616,6 +681,55 @@ impl State {
         self.current_mut().messages.push(m);
         Some(id)
     }
+    fn folder_name_taken(&self, name: &str) -> bool {
+        name == "All"
+            || self.folders.contains_key(name)
+            || self.folder_order.iter().any(|folder| folder == name)
+    }
+    pub fn unique_folder_name(&self, base: &str) -> String {
+        if !self.folder_name_taken(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|n| format!("{base} {n}"))
+            .find(|candidate| !self.folder_name_taken(candidate))
+            .expect("unbounded counter always finds a free name")
+    }
+    pub fn add_folder(&mut self, name: &str) -> Result<String, String> {
+        let name = validate_folder_name(name)?;
+        if self.folder_name_taken(&name) {
+            return Err("A folder with this name already exists".into());
+        }
+        self.folders.insert(name.clone(), Folder::default());
+        // A new group is the rightmost tab, next to the "+" that made it, never in front of "All".
+        self.folder_order.push(name.clone());
+        Ok(name)
+    }
+    pub fn rename_folder(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let new = validate_folder_name(new)?;
+        if old == "All" || new == "All" {
+            return Err("The All folder cannot be renamed or replaced".into());
+        }
+        if !self.folders.contains_key(old) {
+            return Err("Folder not found".into());
+        }
+        if new == old {
+            return Ok(());
+        }
+        if self.folder_name_taken(&new) {
+            return Err("A folder with this name already exists".into());
+        }
+        if let Some(folder) = self.folders.remove(old) {
+            self.folders.insert(new.clone(), folder);
+        }
+        if let Some(slot) = self.folder_order.iter().position(|n| n == old) {
+            self.folder_order[slot] = new.clone();
+        }
+        if self.folder == old {
+            self.folder = new;
+        }
+        Ok(())
+    }
     pub fn reorder(&mut self, name: &str, index: usize) {
         if let Some(old) = self.folder_order.iter().position(|n| n == name) {
             let name = self.folder_order.remove(old);
@@ -666,6 +780,140 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn folder_state(names: &[&str]) -> State {
+        let mut s = State::demo();
+        s.folders.clear();
+        s.folder_order = names.iter().map(|n| n.to_string()).collect();
+        for n in names.iter().filter(|n| **n != "All") {
+            s.folders.insert(n.to_string(), Folder::default());
+        }
+        s.folder = "All".into();
+        s
+    }
+    fn regex_chat(name: &str, jid: &str) -> Chat {
+        let mut c = State::demo().chats[0].clone();
+        c.name = name.into();
+        c.local_name = String::new();
+        c.jid = jid.into();
+        c
+    }
+    #[test]
+    fn folder_regex_is_off_by_default() {
+        let c = regex_chat("Alpha Team", "room42@conference.example.org");
+        let f = Folder::default();
+        assert!(f.regex.is_empty());
+        assert!(!f.matches(&c));
+        assert_eq!(Folder::regex_error(""), None);
+    }
+    #[test]
+    fn folder_regex_matches_name_and_jid_case_insensitively() {
+        let c = regex_chat("Alpha Team", "room42@conference.example.org");
+        let mut f = Folder::default();
+        f.regex = "ALPHA".into();
+        assert!(f.matches(&c));
+        f.regex = "room42".into();
+        assert!(f.matches(&c));
+        f.regex = "^beta".into();
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_exclude_still_wins_over_regex() {
+        let c = regex_chat("Alpha Team", "room42@conference.example.org");
+        let mut f = Folder::default();
+        f.regex = "alpha".into();
+        assert!(f.matches(&c));
+        f.exclude.insert(c.id.clone());
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_invalid_regex_reports_error_and_matches_nothing() {
+        let c = regex_chat("(", "x@example.org");
+        let mut f = Folder::default();
+        f.regex = "(".into();
+        assert!(Folder::regex_error("(").is_some());
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_regex_rejects_patterns_over_256_chars() {
+        assert!(Folder::regex_error(&"a".repeat(256)).is_none());
+        assert!(Folder::regex_error(&"a".repeat(257)).is_some());
+        let c = regex_chat("aaaa", "x@example.org");
+        let mut f = Folder::default();
+        f.regex = "a".repeat(257);
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_json_without_new_fields_still_loads() {
+        let f: Folder = serde_json::from_str(r#"{"icon":"star","types":["groups"]}"#).unwrap();
+        assert_eq!(f.icon, "star");
+        assert!(f.icon_name.is_empty());
+        assert!(f.regex.is_empty());
+        assert!(f.types.contains("groups"));
+    }
+    #[test]
+    fn unique_folder_name_skips_taken_names() {
+        let s = folder_state(&["All"]);
+        assert_eq!(s.unique_folder_name(NEW_FOLDER_NAME), "New Group");
+        let s = folder_state(&["New Group", "All"]);
+        assert_eq!(s.unique_folder_name(NEW_FOLDER_NAME), "New Group 2");
+        let s = folder_state(&["New Group", "New Group 2", "All"]);
+        assert_eq!(s.unique_folder_name(NEW_FOLDER_NAME), "New Group 3");
+        let s = folder_state(&["All"]);
+        assert_eq!(s.unique_folder_name("All"), "All 2");
+    }
+    #[test]
+    fn add_folder_places_the_new_group_at_the_right_end_after_all() {
+        let mut s = folder_state(&["All", "Groups", "Unread"]);
+        let name = s.add_folder("  Work  ").unwrap();
+        assert_eq!(name, "Work");
+        assert_eq!(s.folder_order, ["All", "Groups", "Unread", "Work"]);
+        assert!(s.folders.contains_key("Work"));
+        // The next one goes after it, so groups keep the order they were made in.
+        s.add_folder("Family").unwrap();
+        assert_eq!(s.folder_order, ["All", "Groups", "Unread", "Work", "Family"]);
+        assert!(s.add_folder("Work").is_err());
+        assert!(s.add_folder("All").is_err());
+        // Only "All": the new tab is right after it.
+        let mut s = folder_state(&["All"]);
+        s.add_folder("Work").unwrap();
+        assert_eq!(s.folder_order, ["All", "Work"]);
+        // Whatever the user's own order was, "All" is not moved.
+        let mut s = folder_state(&["Groups", "All", "Unread"]);
+        s.add_folder("Work").unwrap();
+        assert_eq!(s.folder_order, ["Groups", "All", "Unread", "Work"]);
+        assert_eq!(s.visible_folder_names().last().map(String::as_str), Some("Work"));
+    }
+    #[test]
+    fn rename_folder_keeps_position_and_selection() {
+        let mut s = folder_state(&["Groups", "Unread", "All"]);
+        s.folder = "Unread".into();
+        s.rename_folder("Unread", "Chats").unwrap();
+        assert_eq!(s.folder_order, ["Groups", "Chats", "All"]);
+        assert!(s.folders.contains_key("Chats"));
+        assert!(!s.folders.contains_key("Unread"));
+        assert_eq!(s.folder, "Chats");
+    }
+    #[test]
+    fn rename_folder_rejects_invalid_names() {
+        let mut s = folder_state(&["Groups", "Unread", "All"]);
+        assert!(s.rename_folder("All", "Everything").is_err());
+        assert!(s.rename_folder("Groups", "All").is_err());
+        assert!(s.rename_folder("Groups", "   ").is_err());
+        assert!(s.rename_folder("Groups", "Unread").is_err());
+        assert!(s.rename_folder("missing", "Fresh").is_err());
+        assert!(s.rename_folder("Groups", &"a".repeat(65)).is_err());
+        assert!(s.rename_folder("Groups", &"a".repeat(64)).is_ok());
+        assert!(s.rename_folder("Groups", "bad\tname").is_err());
+        assert!(s.rename_folder("Groups", "bad\nname").is_err());
+    }
+    #[test]
+    fn rename_folder_to_same_name_is_noop() {
+        let mut s = folder_state(&["Groups", "All"]);
+        assert!(s.rename_folder("Groups", "Groups").is_ok());
+        assert!(s.rename_folder("Groups", " Groups ").is_ok());
+        assert_eq!(s.folder_order, ["Groups", "All"]);
+        assert!(s.folders.contains_key("Groups"));
+    }
     #[test]
     fn folder_visible_reordering_preserves_hidden_all_position() {
         let mut state = State::demo();

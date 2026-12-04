@@ -1,5 +1,6 @@
 use gtk::{glib, graphene, prelude::*, subclass::prelude::*};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 struct Tab {
     widget: gtk::Widget,
@@ -42,6 +43,13 @@ mod imp {
             for (index, tab) in drag.tabs.iter().enumerate() {
                 if index != drag.from && tab.widget.parent().as_ref() == Some(obj.upcast_ref()) {
                     obj.snapshot_tab(&tab.widget, snapshot, tab.shift);
+                }
+            }
+            let mut child = obj.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if widget.has_css_class("folder-add") {
+                    obj.snapshot_tab(&widget, snapshot, 0.);
                 }
             }
             if let Some(bounds) = drag.button.compute_bounds(&*obj) {
@@ -116,6 +124,114 @@ impl FolderBar {
         button.add_controller(gesture);
     }
 
+    pub fn append_add_button(&self, on_click: impl Fn() + 'static) {
+        let mut child = self.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if widget.has_css_class("folder-add") {
+                self.remove(&widget);
+            }
+        }
+        let button = gtk::Button::from_icon_name("list-add-symbolic");
+        button.add_css_class("flat");
+        button.add_css_class("circular");
+        button.add_css_class("folder-add");
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some("New Group"));
+        button.update_property(&[gtk::accessible::Property::Label("New Group")]);
+        button.connect_clicked(move |_| on_click());
+        self.append(&button);
+    }
+
+    pub fn begin_rename(
+        &self,
+        button: &gtk::ToggleButton,
+        current: &str,
+        on_done: impl Fn(Option<String>) + 'static,
+    ) {
+        if button.child().is_some_and(|child| child.is::<gtk::Entry>()) {
+            return;
+        }
+        // An entry that is not on screen cannot take the keyboard focus: GTK answers with
+        // `gtk_widget_get_parent: assertion 'GTK_IS_WIDGET (widget)' failed`. Nothing was
+        // changed yet, so the caller just learns that no edit happened.
+        if !button.is_mapped() || button.root().is_none() {
+            on_done(None);
+            return;
+        }
+        let previous = button.child();
+        let label = button.label();
+        let entry = gtk::Entry::new();
+        entry.add_css_class("folder-rename");
+        entry.set_text(current);
+        entry.set_width_chars(12);
+        entry.set_max_length(64);
+        entry.update_property(&[gtk::accessible::Property::Label("Group name")]);
+        button.set_child(Some(&entry));
+
+        let done = Rc::new(Cell::new(false));
+        let original = current.to_string();
+        let on_done = Rc::new(on_done);
+        let finish: Rc<dyn Fn(bool)> = {
+            let done = done.clone();
+            let button = button.downgrade();
+            let entry = entry.downgrade();
+            Rc::new(move |escaped: bool| {
+                if done.replace(true) {
+                    return;
+                }
+                let typed = entry.upgrade().map(|e| e.text().to_string()).unwrap_or_default();
+                let outcome = rename_outcome(&original, &typed, escaped);
+                // This runs inside the entry's own `activate`/`focus-leave` signal. Taking the
+                // focused entry out of the button, or letting `on_done` rebuild the whole bar,
+                // while GTK is still moving the focus leaves it holding destroyed widgets: it
+                // prints `gtk_widget_get_parent: assertion 'GTK_IS_WIDGET (widget)' failed`
+                // over and over. So only the text is read here; the rest waits for the signal
+                // to finish.
+                let (button, previous, label, on_done) =
+                    (button.clone(), previous.clone(), label.clone(), on_done.clone());
+                // High priority: still after the signal returns, but ahead of the frame clock so
+                // a running animation cannot hold the edit open.
+                let mut work = Some(move || {
+                    if let Some(button) = button.upgrade() {
+                        button.set_child(previous.as_ref());
+                        if let Some(label) = label.as_deref() {
+                            button.set_label(label);
+                        }
+                    }
+                    on_done(outcome);
+                });
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    if let Some(work) = work.take() {
+                        work();
+                    }
+                    glib::ControlFlow::Break
+                });
+            })
+        };
+
+        let f = finish.clone();
+        entry.connect_activate(move |_| f(false));
+        let focus = gtk::EventControllerFocus::new();
+        let f = finish.clone();
+        focus.connect_leave(move |_| f(false));
+        entry.add_controller(focus);
+        let keys = gtk::EventControllerKey::new();
+        let f = finish;
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                f(true);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        entry.add_controller(keys);
+
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+
     fn begin_drag(&self, button: gtk::ToggleButton) -> bool {
         let Some(bounds) = button.compute_bounds(self) else {
             return false;
@@ -123,10 +239,17 @@ impl FolderBar {
         if self.imp().drag.borrow().is_some() {
             return false;
         }
+        if button.child().is_some_and(|child| child.is::<gtk::Entry>()) {
+            return false;
+        }
         let mut tabs = Vec::new();
         let mut child = self.first_child();
         while let Some(widget) = child {
             child = widget.next_sibling();
+            // The "+" button is not a tab: it never moves and is drawn separately.
+            if widget.has_css_class("folder-add") {
+                continue;
+            }
             tabs.push(Tab {
                 widget,
                 shift: 0.,
@@ -255,3 +378,73 @@ impl FolderBar {
 }
 
 pub fn icon(name:&str)->Option<&'static str>{Some(match name{"cat"=>"🐱","book"=>"📖","money"=>"💰","game"=>"🎮","light"=>"💡","like"=>"👍","note"=>"📝","palette"=>"🎨","travel"=>"🧳","sport"=>"⚽","favorite"=>"⭐","study"=>"🎓","airplane"=>"✈️","private"=>"🔒","group"=>"👥","all"=>"💬","unread"=>"📩","bots"=>"🤖","crown"=>"👑","flower"=>"🌸","home"=>"🏠","love"=>"❤️","mask"=>"🎭","party"=>"🎉","trade"=>"🤝","work"=>"💼","unmuted"=>"🔔","channels"=>"📣","custom"=>"📁","setup"=>"⚙️",_=>return None})}
+
+/// Decides what a finished rename produces: `Some(new_name)` only for a real change.
+pub(crate) fn rename_outcome(original: &str, typed: &str, escaped: bool) -> Option<String> {
+    let typed = typed.trim();
+    (!escaped && !typed.is_empty() && typed != original.trim()).then(|| typed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_is_none() {
+        assert_eq!(rename_outcome("Work", "Work", false), None);
+        assert_eq!(rename_outcome("Work", "  Work ", false), None);
+    }
+
+    #[test]
+    fn empty_and_whitespace_are_none() {
+        assert_eq!(rename_outcome("Work", "", false), None);
+        assert_eq!(rename_outcome("Work", " \t ", false), None);
+    }
+
+    #[test]
+    fn escaped_is_none() {
+        assert_eq!(rename_outcome("Work", "Play", true), None);
+    }
+
+    #[test]
+    fn trimmed_change() {
+        assert_eq!(rename_outcome("Work", "  Play ", false), Some("Play".into()));
+    }
+
+    #[test]
+    fn case_change_counts() {
+        assert_eq!(rename_outcome("work", "Work", false), Some("Work".into()));
+    }
+
+    #[test]
+    fn unicode() {
+        assert_eq!(rename_outcome("Work", " Café 🐱 ", false), Some("Café 🐱".into()));
+        assert_eq!(rename_outcome("Café", "Café", false), None);
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn add_button_is_last_and_unique() {
+        adw::init().unwrap();
+        let bar = FolderBar::new();
+        for name in ["a", "b"] {
+            bar.append(&gtk::ToggleButton::with_label(name));
+        }
+        bar.append_add_button(|| {});
+        assert!(bar.last_child().unwrap().has_css_class("folder-add"));
+        while let Some(child) = bar.first_child() {
+            bar.remove(&child);
+        }
+        bar.append(&gtk::ToggleButton::with_label("a"));
+        bar.append_add_button(|| {});
+        bar.append_add_button(|| {});
+        let mut count = 0;
+        let mut child = bar.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            count += widget.has_css_class("folder-add") as usize;
+        }
+        assert_eq!(count, 1);
+        assert!(bar.last_child().unwrap().has_css_class("folder-add"));
+    }
+}
