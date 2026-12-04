@@ -493,10 +493,7 @@ impl Manager {
             || root.children().any(|child| {
                 matches!(
                     child.ns().as_str(),
-                    "urn:xmpp:delay"
-                        | "jabber:x:delay"
-                        | "urn:xmpp:carbons:2"
-                        | "urn:xmpp:forward:0"
+                    "urn:xmpp:carbons:2" | "urn:xmpp:forward:0"
                 )
             })
         {
@@ -1088,9 +1085,13 @@ mod status_tests {
         let (manager, receive, epoch) = manager();
         manager.apply_roster(epoch, roster("both")).unwrap();
         receive.try_iter().for_each(drop);
-        // Delayed, forwarded or carbon-copied presence is history, not the contact's state now.
-        presence(&manager, "phone", "", "<delay xmlns='urn:xmpp:delay' stamp='2025-06-15T11:00:00Z'/><show>dnd</show>");
+        // Forwarded or carbon-copied presence is history, not the contact's state now.
+        presence(&manager, "phone", "", "<forwarded xmlns='urn:xmpp:forward:0'/><show>dnd</show>");
         assert!(status(&receive).is_none(), "ignored altogether");
+        // A delay stamp is not history: servers stamp the probe reply that tells us who is
+        // already online when we connect, and dropping it left those contacts offline.
+        presence(&manager, "phone", "", "<delay xmlns='urn:xmpp:delay' stamp='2025-06-15T11:00:00Z'/><show>dnd</show>");
+        assert_eq!(status(&receive).unwrap().unwrap().show, Show::DoNotDisturb);
         // A bad idle time costs only the idle time.
         presence(&manager, "phone", "", "<show>away</show><idle xmlns='urn:xmpp:idle:1' since='not a time'/>");
         let detail = status(&receive).unwrap().unwrap();
