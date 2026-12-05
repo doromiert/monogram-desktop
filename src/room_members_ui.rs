@@ -193,7 +193,7 @@ fn factory(ui: Weak<Ui>, room:String) -> gtk::SignalListItemFactory {
         person.set_margin_bottom(6);
         person.set_margin_start(12);
         person.set_margin_end(12);
-        person.append(&crate::components::PresenceAvatar::new(&adw::Avatar::new(40, None, true)));
+        person.append(&crate::profile_avatar::ProfileAvatar::new(&adw::Avatar::new(40, None, true)));
         let name = label("", "");
         name.set_xalign(0.);
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -240,7 +240,7 @@ fn factory(ui: Weak<Ui>, room:String) -> gtk::SignalListItemFactory {
                 heading.set_visible(false);
                 profile.set_visible(true);
                 person.set_visible(true);
-                let overlay = person.first_child().and_downcast::<crate::components::PresenceAvatar>().unwrap();
+                let overlay = person.first_child().and_downcast::<crate::profile_avatar::ProfileAvatar>().unwrap();
                 let Some(owner)=ui.upgrade() else{return};
                 let chat=owner.participant_chat(&bind_room,&participant);
                 overlay.set_avatar(&owner.chat_avatar(&chat,40));

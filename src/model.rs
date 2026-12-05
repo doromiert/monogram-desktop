@@ -1,8 +1,44 @@
 use crate::encryption_policy::{Mode, Preference, Selection};
 use chrono::{Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
+
+pub const NEW_FOLDER_NAME: &str = "New Group";
+const FOLDER_NAME_MAX_CHARS: usize = 64;
+const FOLDER_REGEX_MAX_CHARS: usize = 256;
+const FOLDER_REGEX_CACHE_MAX: usize = 64;
+
+thread_local! {
+    static FOLDER_REGEX_CACHE: RefCell<HashMap<String, Option<regex::Regex>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn compile_folder_regex(pattern: &str) -> Result<regex::Regex, String> {
+    if pattern.chars().count() > FOLDER_REGEX_MAX_CHARS {
+        return Err(format!("Pattern is longer than {FOLDER_REGEX_MAX_CHARS} characters"));
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(64 * 1024)
+        .build()
+        .map_err(|_| "Invalid regular expression".to_string())
+}
+
+fn validate_folder_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Folder name cannot be empty".into());
+    }
+    if name.chars().count() > FOLDER_NAME_MAX_CHARS {
+        return Err(format!("Folder name is longer than {FOLDER_NAME_MAX_CHARS} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Folder name cannot contain control characters".into());
+    }
+    Ok(name.to_string())
+}
 
 pub fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
@@ -399,6 +435,8 @@ impl Chat {
 #[serde(default)]
 pub struct Folder {
     pub icon:String,
+    /// Freedesktop/GNOME symbolic icon name; empty means no icon.
+    pub icon_name: String,
     pub pinned:Vec<String>,
     pub types: BTreeSet<String>,
     pub exclude_muted: bool,
@@ -406,8 +444,35 @@ pub struct Folder {
     pub exclude_archived: bool,
     pub include: BTreeSet<String>,
     pub exclude: BTreeSet<String>,
+    /// Case-insensitive regex matched against the chat name and JID; empty means off.
+    pub regex: String,
 }
 impl Folder {
+    /// Returns `None` when the pattern is empty or valid, otherwise a short message.
+    pub fn regex_error(pattern: &str) -> Option<String> {
+        if pattern.is_empty() {
+            return None;
+        }
+        compile_folder_regex(pattern).err()
+    }
+    fn regex_matches(&self, c: &Chat) -> bool {
+        if self.regex.is_empty() {
+            return false;
+        }
+        FOLDER_REGEX_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if !cache.contains_key(&self.regex) {
+                if cache.len() >= FOLDER_REGEX_CACHE_MAX {
+                    cache.clear();
+                }
+                cache.insert(self.regex.clone(), compile_folder_regex(&self.regex).ok());
+            }
+            match cache.get(&self.regex) {
+                Some(Some(re)) => re.is_match(c.display_name()) || re.is_match(&c.jid),
+                _ => false,
+            }
+        })
+    }
     pub fn matches(&self, c: &Chat) -> bool {
         if self.exclude.contains(&c.id) {
             return false;
@@ -435,7 +500,7 @@ impl Folder {
             "contacts"
         } else {
             "non_contacts"
-        })
+        }) || self.regex_matches(c)
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -616,6 +681,101 @@ impl State {
         self.current_mut().messages.push(m);
         Some(id)
     }
+    fn folder_name_taken(&self, name: &str) -> bool {
+        name == "All"
+            || self.folders.contains_key(name)
+            || self.folder_order.iter().any(|folder| folder == name)
+    }
+    pub fn unique_folder_name(&self, base: &str) -> String {
+        if !self.folder_name_taken(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|n| format!("{base} {n}"))
+            .find(|candidate| !self.folder_name_taken(candidate))
+            .expect("unbounded counter always finds a free name")
+    }
+    pub fn add_folder(&mut self, name: &str) -> Result<String, String> {
+        let name = validate_folder_name(name)?;
+        if self.folder_name_taken(&name) {
+            return Err("A folder with this name already exists".into());
+        }
+        self.folders.insert(name.clone(), Folder::default());
+        // A new group is the rightmost tab, next to the "+" that made it, never in front of "All".
+        self.folder_order.push(name.clone());
+        Ok(name)
+    }
+    pub fn rename_folder(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let new = validate_folder_name(new)?;
+        if old == "All" || new == "All" {
+            return Err("The All folder cannot be renamed or replaced".into());
+        }
+        if !self.folders.contains_key(old) {
+            return Err("Folder not found".into());
+        }
+        if new == old {
+            return Ok(());
+        }
+        if self.folder_name_taken(&new) {
+            return Err("A folder with this name already exists".into());
+        }
+        if let Some(folder) = self.folders.remove(old) {
+            self.folders.insert(new.clone(), folder);
+        }
+        if let Some(slot) = self.folder_order.iter().position(|n| n == old) {
+            self.folder_order[slot] = new.clone();
+        }
+        if self.folder == old {
+            self.folder = new;
+        }
+        Ok(())
+    }
+    /// Names of the chat groups this conversation can still be added to, in tab order:
+    /// custom groups only (never "All"), skipping every group that already shows the chat.
+    pub fn addable_folders(&self, chat_id: &str) -> Vec<String> {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else {
+            return Vec::new();
+        };
+        let mut names: Vec<&str> = Vec::new();
+        // Tab order first, then any custom group missing from it (BTreeMap keys are sorted).
+        for name in self
+            .folder_order
+            .iter()
+            .map(String::as_str)
+            .chain(self.folders.keys().map(String::as_str))
+        {
+            if name != "All" && self.folders.contains_key(name) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+            .into_iter()
+            .filter(|name| self.folders.get(*name).is_some_and(|f| !f.matches(chat)))
+            .map(str::to_string)
+            .collect()
+    }
+    /// Adds the conversation to a custom group by listing it under that group's `include`
+    /// (and removing it from that group's `exclude`, so it really shows up).
+    pub fn add_chat_to_folder(&mut self, folder: &str, chat_id: &str) -> Result<(), String> {
+        if folder == "All" || !self.folders.contains_key(folder) {
+            return Err("Folder not found".into());
+        }
+        let chat = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .ok_or_else(|| "Conversation not found".to_string())?;
+        let target = self
+            .folders
+            .get_mut(folder)
+            .ok_or_else(|| "Folder not found".to_string())?;
+        if target.matches(chat) {
+            return Err("Already in this group".into());
+        }
+        target.exclude.remove(chat_id);
+        target.include.insert(chat_id.to_string());
+        Ok(())
+    }
     pub fn reorder(&mut self, name: &str, index: usize) {
         if let Some(old) = self.folder_order.iter().position(|n| n == name) {
             let name = self.folder_order.remove(old);
@@ -666,6 +826,140 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) fn folder_state(names: &[&str]) -> State {
+        let mut s = State::demo();
+        s.folders.clear();
+        s.folder_order = names.iter().map(|n| n.to_string()).collect();
+        for n in names.iter().filter(|n| **n != "All") {
+            s.folders.insert(n.to_string(), Folder::default());
+        }
+        s.folder = "All".into();
+        s
+    }
+    fn regex_chat(name: &str, jid: &str) -> Chat {
+        let mut c = State::demo().chats[0].clone();
+        c.name = name.into();
+        c.local_name = String::new();
+        c.jid = jid.into();
+        c
+    }
+    #[test]
+    fn folder_regex_is_off_by_default() {
+        let c = regex_chat("Alpha Team", "room42@conference.example.org");
+        let f = Folder::default();
+        assert!(f.regex.is_empty());
+        assert!(!f.matches(&c));
+        assert_eq!(Folder::regex_error(""), None);
+    }
+    #[test]
+    fn folder_regex_matches_name_and_jid_case_insensitively() {
+        let c = regex_chat("Alpha Team", "room42@conference.example.org");
+        let mut f = Folder::default();
+        f.regex = "ALPHA".into();
+        assert!(f.matches(&c));
+        f.regex = "room42".into();
+        assert!(f.matches(&c));
+        f.regex = "^beta".into();
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_exclude_still_wins_over_regex() {
+        let c = regex_chat("Alpha Team", "room42@conference.example.org");
+        let mut f = Folder::default();
+        f.regex = "alpha".into();
+        assert!(f.matches(&c));
+        f.exclude.insert(c.id.clone());
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_invalid_regex_reports_error_and_matches_nothing() {
+        let c = regex_chat("(", "x@example.org");
+        let mut f = Folder::default();
+        f.regex = "(".into();
+        assert!(Folder::regex_error("(").is_some());
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_regex_rejects_patterns_over_256_chars() {
+        assert!(Folder::regex_error(&"a".repeat(256)).is_none());
+        assert!(Folder::regex_error(&"a".repeat(257)).is_some());
+        let c = regex_chat("aaaa", "x@example.org");
+        let mut f = Folder::default();
+        f.regex = "a".repeat(257);
+        assert!(!f.matches(&c));
+    }
+    #[test]
+    fn folder_json_without_new_fields_still_loads() {
+        let f: Folder = serde_json::from_str(r#"{"icon":"star","types":["groups"]}"#).unwrap();
+        assert_eq!(f.icon, "star");
+        assert!(f.icon_name.is_empty());
+        assert!(f.regex.is_empty());
+        assert!(f.types.contains("groups"));
+    }
+    #[test]
+    fn unique_folder_name_skips_taken_names() {
+        let s = folder_state(&["All"]);
+        assert_eq!(s.unique_folder_name(NEW_FOLDER_NAME), "New Group");
+        let s = folder_state(&["New Group", "All"]);
+        assert_eq!(s.unique_folder_name(NEW_FOLDER_NAME), "New Group 2");
+        let s = folder_state(&["New Group", "New Group 2", "All"]);
+        assert_eq!(s.unique_folder_name(NEW_FOLDER_NAME), "New Group 3");
+        let s = folder_state(&["All"]);
+        assert_eq!(s.unique_folder_name("All"), "All 2");
+    }
+    #[test]
+    fn add_folder_places_the_new_group_at_the_right_end_after_all() {
+        let mut s = folder_state(&["All", "Groups", "Unread"]);
+        let name = s.add_folder("  Work  ").unwrap();
+        assert_eq!(name, "Work");
+        assert_eq!(s.folder_order, ["All", "Groups", "Unread", "Work"]);
+        assert!(s.folders.contains_key("Work"));
+        // The next one goes after it, so groups keep the order they were made in.
+        s.add_folder("Family").unwrap();
+        assert_eq!(s.folder_order, ["All", "Groups", "Unread", "Work", "Family"]);
+        assert!(s.add_folder("Work").is_err());
+        assert!(s.add_folder("All").is_err());
+        // Only "All": the new tab is right after it.
+        let mut s = folder_state(&["All"]);
+        s.add_folder("Work").unwrap();
+        assert_eq!(s.folder_order, ["All", "Work"]);
+        // Whatever the user's own order was, "All" is not moved.
+        let mut s = folder_state(&["Groups", "All", "Unread"]);
+        s.add_folder("Work").unwrap();
+        assert_eq!(s.folder_order, ["Groups", "All", "Unread", "Work"]);
+        assert_eq!(s.visible_folder_names().last().map(String::as_str), Some("Work"));
+    }
+    #[test]
+    fn rename_folder_keeps_position_and_selection() {
+        let mut s = folder_state(&["Groups", "Unread", "All"]);
+        s.folder = "Unread".into();
+        s.rename_folder("Unread", "Chats").unwrap();
+        assert_eq!(s.folder_order, ["Groups", "Chats", "All"]);
+        assert!(s.folders.contains_key("Chats"));
+        assert!(!s.folders.contains_key("Unread"));
+        assert_eq!(s.folder, "Chats");
+    }
+    #[test]
+    fn rename_folder_rejects_invalid_names() {
+        let mut s = folder_state(&["Groups", "Unread", "All"]);
+        assert!(s.rename_folder("All", "Everything").is_err());
+        assert!(s.rename_folder("Groups", "All").is_err());
+        assert!(s.rename_folder("Groups", "   ").is_err());
+        assert!(s.rename_folder("Groups", "Unread").is_err());
+        assert!(s.rename_folder("missing", "Fresh").is_err());
+        assert!(s.rename_folder("Groups", &"a".repeat(65)).is_err());
+        assert!(s.rename_folder("Groups", &"a".repeat(64)).is_ok());
+        assert!(s.rename_folder("Groups", "bad\tname").is_err());
+        assert!(s.rename_folder("Groups", "bad\nname").is_err());
+    }
+    #[test]
+    fn rename_folder_to_same_name_is_noop() {
+        let mut s = folder_state(&["Groups", "All"]);
+        assert!(s.rename_folder("Groups", "Groups").is_ok());
+        assert!(s.rename_folder("Groups", " Groups ").is_ok());
+        assert_eq!(s.folder_order, ["Groups", "All"]);
+        assert!(s.folders.contains_key("Groups"));
+    }
     #[test]
     fn folder_visible_reordering_preserves_hidden_all_position() {
         let mut state = State::demo();
@@ -727,6 +1021,7 @@ mod tests {
 #[cfg(test)]
 mod encryption_downgrade_tests {
     use super::*;
+    use super::tests::folder_state;
 
     fn room() -> Chat {
         Chat { group: true, jid: "room@conference.example.org".into(), ..Default::default() }
@@ -808,6 +1103,127 @@ mod encryption_downgrade_tests {
         assert!(restored.encrypted_history);
         let old: Chat = serde_json::from_str(r#"{"jid":"a@b","group":true}"#).unwrap();
         assert!(!old.encrypted_history && !old.had_encryption());
+    }
+
+    fn plain_chat(id: &str) -> Chat {
+        Chat {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        }
+    }
+    fn group_state() -> State {
+        let mut s = folder_state(&["All", "Work", "Friends"]);
+        s.chats = vec![plain_chat("c1"), plain_chat("c2")];
+        s
+    }
+
+    #[test]
+    fn every_custom_group_is_offered_when_none_shows_the_chat() {
+        let s = group_state();
+        let offered = s.addable_folders("c1");
+        assert_eq!(offered, vec!["Work", "Friends"]);
+        assert!(!offered.iter().any(|name| name == "All"));
+    }
+
+    #[test]
+    fn a_group_that_already_shows_the_chat_by_type_is_not_offered() {
+        let mut s = group_state();
+        s.folders.get_mut("Friends").unwrap().types.insert("contacts".into());
+        s.chats[0].contact = true;
+        assert_eq!(s.addable_folders("c1"), vec!["Work"]);
+        assert_eq!(s.addable_folders("c2"), vec!["Work", "Friends"]);
+    }
+
+    #[test]
+    fn a_group_that_lists_the_chat_in_include_is_not_offered() {
+        let mut s = group_state();
+        s.folders.get_mut("Work").unwrap().include.insert("c1".into());
+        assert_eq!(s.addable_folders("c1"), vec!["Friends"]);
+        assert_eq!(s.addable_folders("c2"), vec!["Work", "Friends"]);
+    }
+
+    #[test]
+    fn addable_groups_follow_tab_order_then_append_unordered_custom_groups() {
+        let mut s = folder_state(&["All", "Zeta", "Alpha", "Mid"]);
+        s.folders.insert("Beta".into(), Folder::default());
+        s.folders.insert("Aardvark".into(), Folder::default());
+        s.chats = vec![plain_chat("c1")];
+        assert_eq!(
+            s.addable_folders("c1"),
+            vec!["Zeta", "Alpha", "Mid", "Aardvark", "Beta"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_conversation_has_no_addable_groups() {
+        let s = group_state();
+        assert!(s.addable_folders("nope").is_empty());
+    }
+
+    #[test]
+    fn adding_lists_the_chat_in_include_and_drops_the_group_from_the_offers() {
+        let mut s = group_state();
+        assert_eq!(s.add_chat_to_folder("Work", "c1"), Ok(()));
+        let work = &s.folders["Work"];
+        assert!(work.include.contains("c1"));
+        assert!(work.matches(&s.chats[0]));
+        assert_eq!(s.addable_folders("c1"), vec!["Friends"]);
+    }
+
+    #[test]
+    fn adding_a_chat_excluded_from_a_group_un_excludes_it() {
+        let mut s = group_state();
+        let work = s.folders.get_mut("Work").unwrap();
+        work.types.insert("contacts".into());
+        work.exclude.insert("c1".into());
+        s.chats[0].contact = true;
+        assert!(!s.folders["Work"].matches(&s.chats[0]));
+        assert_eq!(s.addable_folders("c1"), vec!["Work", "Friends"]);
+
+        assert_eq!(s.add_chat_to_folder("Work", "c1"), Ok(()));
+        let work = &s.folders["Work"];
+        assert!(!work.exclude.contains("c1"));
+        assert!(work.include.contains("c1"));
+        assert!(work.matches(&s.chats[0]));
+    }
+
+    #[test]
+    fn add_rejects_all_unknown_groups_and_unknown_chats() {
+        let mut s = group_state();
+        assert_eq!(s.add_chat_to_folder("All", "c1"), Err("Folder not found".into()));
+        assert_eq!(s.add_chat_to_folder("Nope", "c1"), Err("Folder not found".into()));
+        assert_eq!(
+            s.add_chat_to_folder("Work", "ghost"),
+            Err("Conversation not found".into())
+        );
+        assert!(s.folders["Work"].include.is_empty());
+    }
+
+    #[test]
+    fn add_rejects_a_chat_the_group_already_shows() {
+        let mut s = group_state();
+        s.folders.get_mut("Work").unwrap().types.insert("contacts".into());
+        s.chats[0].contact = true;
+        assert_eq!(
+            s.add_chat_to_folder("Work", "c1"),
+            Err("Already in this group".into())
+        );
+        assert!(s.folders["Work"].include.is_empty());
+        assert!(s.folders["Work"].exclude.is_empty());
+    }
+
+    #[test]
+    fn adding_to_one_group_leaves_the_others_alone() {
+        let mut s = group_state();
+        s.folders.get_mut("Friends").unwrap().exclude.insert("c1".into());
+        assert_eq!(s.add_chat_to_folder("Work", "c1"), Ok(()));
+        let friends = &s.folders["Friends"];
+        assert!(friends.include.is_empty());
+        assert!(friends.exclude.contains("c1"));
+        assert!(!friends.matches(&s.chats[0]));
+        assert_eq!(s.addable_folders("c1"), vec!["Friends"]);
+        assert_eq!(s.addable_folders("c2"), vec!["Work", "Friends"]);
     }
 }
 

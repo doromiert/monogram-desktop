@@ -55,7 +55,7 @@ impl Ui {
         let chat=self.profile_chat(&card.peer,&card.fallback,card.room.as_ref());
         card.title.set_label(&crate::text_safety::visible(chat.display_name(),128));
         card.status.set_label(&self.profile_status_text(&chat,card.room.is_some()));
-        if let Some(old)=card.banner.last_child().filter(|old|old.is::<adw::Avatar>()||old.is::<crate::components::PresenceAvatar>()) {card.banner.remove_overlay(&old);}
+        if let Some(old)=card.banner.last_child().filter(|old|old.is::<adw::Avatar>()||old.is::<crate::profile_avatar::ProfileAvatar>()) {card.banner.remove_overlay(&old);}
         add_avatar(self,&card.banner,&chat,card.room.is_some());
     }
 
@@ -373,7 +373,7 @@ fn add_avatar(ui:&Ui,banner:&gtk::Overlay,chat:&Chat,room:bool) {
     let avatar=ui.chat_avatar(chat,72);
     // A person (not a room occupant or a group) gets the status circle.
     let shown:gtk::Widget=if chat.group {avatar.upcast()} else {
-        let dot=crate::components::PresenceAvatar::new(&avatar);
+        let dot=crate::profile_avatar::ProfileAvatar::new(&avatar);
         // In a room the status is the occupant's presence in it; otherwise the contact's own.
         dot.set_presence(if room {crate::components::Presence::from_status(&chat.subtitle)} else {ui.contact_presence(chat)});
         // A contact's circle follows the status privacy option; an occupant's is their room presence.
@@ -456,7 +456,7 @@ mod tests {
             ui.room_roster_changed(room,vec![person.clone()]);check(&ui.participant_chat(room,&person));
             ui.participant_profile_card(&ui.title,room,&person);
             let controls=ui.profile_controls.borrow();let card=controls.as_ref().unwrap();assert_eq!(card.peer,owner);assert_eq!(card.title.label(),"Room Nick");
-            let shown=card.banner.last_child().unwrap().downcast::<crate::components::PresenceAvatar>().unwrap();
+            let shown=card.banner.last_child().unwrap().downcast::<crate::profile_avatar::ProfileAvatar>().unwrap();
             let avatar=shown.child().unwrap().downcast::<gtk::Overlay>().unwrap().child().unwrap().downcast::<adw::Avatar>().unwrap();
             assert_eq!(avatar.custom_image().unwrap(),image.clone().upcast::<gdk::Paintable>());drop(controls);
             ui.room_roster_changed(room,vec![]);
@@ -496,14 +496,15 @@ mod tests {
     #[test]
     #[ignore="requires private GTK display and D-Bus"]
     fn the_profile_avatar_has_a_status_circle_that_follows_the_room_or_the_contact() {
-        use crate::components::{Presence,PresenceAvatar};
+        use crate::components::Presence;
+        use crate::profile_avatar::ProfileAvatar;
         adw::init().unwrap();
         let app=adw::Application::builder().application_id("com.negzero.ProfileCircleFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);
         let circle=|chat:&Chat,room:bool|{
             let banner=gtk::Overlay::new();add_avatar(&ui,&banner,chat,room);
             let shown=banner.last_child().unwrap();
-            let Some(dot)=shown.downcast_ref::<PresenceAvatar>().cloned() else{return None};
+            let Some(dot)=shown.downcast_ref::<ProfileAvatar>().cloned() else{return None};
             Some(dot.presence())
         };
         let chat=|subtitle:&str,group:bool|Chat{jid:"bob@example.invalid".into(),subtitle:subtitle.into(),group,..Default::default()};

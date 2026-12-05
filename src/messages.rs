@@ -17,6 +17,8 @@ pub(crate) struct RenderedRows {
     big_emoji: bool,
     group: bool,
     render_request: Option<ScrollTarget>,
+    /// The serial whose rows are being prepared on a worker thread.
+    preparing: Option<u64>,
     serial: u64,
     rendering: bool,
 }
@@ -539,7 +541,11 @@ impl Ui {
             self.capture_scroll_position()
         };
         let mut rows = self.rendered_rows.borrow_mut();
-        rows.serial = rows.serial.wrapping_add(1);
+        // Superseding a preparation that is still running would throw it away. During a history
+        // sync the next request always arrives first, so no rows would ever be shown.
+        if rows.preparing != Some(rows.serial) {
+            rows.serial = rows.serial.wrapping_add(1);
+        }
         rows.rendering = true;
         let scheduled = rows.render_request.is_some();
         if !scheduled || bottom {
@@ -550,7 +556,13 @@ impl Ui {
             let weak = Rc::downgrade(self);
             self.scroll.add_tick_callback(move |_, _| {
                 if let Some(ui) = weak.upgrade() {
-                    let target = ui.rendered_rows.borrow_mut().render_request.take();
+                    let target = {
+                        let mut rows = ui.rendered_rows.borrow_mut();
+                        if rows.render_request.is_some() && rows.preparing == Some(rows.serial) {
+                            return glib::ControlFlow::Continue;
+                        }
+                        rows.render_request.take()
+                    };
                     if let Some(target) = target {
                         ui.render_messages_at(target);
                     }
@@ -565,8 +577,12 @@ impl Ui {
             rendered.render_request.take();
             rendered.serial = rendered.serial.wrapping_add(1);
             rendered.rendering = true;
+            rendered.preparing = Some(rendered.serial);
             rendered.serial
         };
+        if let ScrollTarget::Message(id) = &position {
+            self.history_window.jump.replace(Some(id.clone()));
+        }
         self.update_history_spinner();
         let state = self.state.borrow();
         let messages = state.current().messages.clone();
@@ -615,6 +631,12 @@ impl Ui {
             })
             .await;
             if let Some(ui) = weak.upgrade() {
+                {
+                    let mut rendered = ui.rendered_rows.borrow_mut();
+                    if rendered.preparing == Some(serial) {
+                        rendered.preparing = None;
+                    }
+                }
                 if let Ok(planned) = planned {
                     ui.apply_message_batch(Rc::new(planned), position);
                 } else if ui.rendered_rows.borrow().serial == serial {
@@ -654,6 +676,7 @@ impl Ui {
                 group,
                 serial: planned.serial,
                 rendering: true,
+                render_request: rendered.render_request.take(),
                 ..Default::default()
             };
         }
@@ -1163,6 +1186,33 @@ impl Ui {
                 }
             });
             bubble.add_controller(right);
+            let press = gtk::GestureLongPress::new();
+            press.set_touch_only(true);
+            press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let id = m.id.clone();
+            let weak = Rc::downgrade(self);
+            let parent = bubble.as_box().downgrade();
+            press.connect_pressed(move |g, x, y| {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    ui.message_menu(&parent, &id, x, y)
+                }
+            });
+            bubble.add_controller(press);
+            let keys = gtk::EventControllerKey::new();
+            let id = m.id.clone();
+            let weak = Rc::downgrade(self);
+            let parent = bubble.as_box().downgrade();
+            keys.connect_key_pressed(move |_, key, _, state| {
+                if !crate::context_menu::is_menu_key(key, state) {
+                    return glib::Propagation::Proceed;
+                }
+                if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    ui.message_menu(&parent, &id, f64::from(parent.width() / 2), f64::from(parent.height() / 2));
+                }
+                glib::Propagation::Stop
+            });
+            bubble.add_controller(keys);
             let entry = RenderedRow {
                 message: m.clone(),
                 row: row.clone(),
@@ -1262,13 +1312,29 @@ impl Ui {
     pub fn at_message_end(&self) -> bool {
         let adjustment = self.scroll.vadjustment();
         (self.state.borrow().account.is_empty() || self.history_window.newest())
+            && self.history_window.jump.borrow().is_none()
             && adjustment.upper() - adjustment.page_size() - adjustment.value() < 24.
     }
     pub(crate) fn deletion_scroll_target(&self, removed: &[String]) -> ScrollTarget {
         if self.at_message_end() { ScrollTarget::Bottom }
         else { self.capture_scroll_position_excluding(removed) }
     }
-    pub fn queue_message_scroll(self: &Rc<Self>, target: ScrollTarget) {
+    pub fn queue_message_scroll(self: &Rc<Self>, mut target: ScrollTarget) {
+        // An archive replay re-renders while a jump is still being laid out. Keeping the current
+        // position then would strand the view at the top, where it pages older history forever.
+        match &target {
+            ScrollTarget::Message(id) => {
+                self.history_window.jump.replace(Some(id.clone()));
+            }
+            ScrollTarget::Bottom => {
+                self.history_window.jump.take();
+            }
+            ScrollTarget::Position { .. } => {
+                if let Some(id) = self.history_window.jump.borrow().clone() {
+                    target = ScrollTarget::Message(id);
+                }
+            }
+        }
         let pending = self.message_scroll.borrow().is_some();
         // A receipt or an archive response may rebuild the rows in the same frame.
         if !pending || matches!(target, ScrollTarget::Bottom | ScrollTarget::Message(_)) {
@@ -1293,6 +1359,12 @@ impl Ui {
                         if let ScrollTarget::Message(id)=target {
                             if !ui.rendering_messages() && !ui.history_window.busy() { ui.timeline.set_opacity(1.); }
                             if let Some(value)=ui.highlight_position(id){ui.animate_reply_scroll(value);}
+                            else {
+                                ui.history_window.moving.set(false);
+                                // The target has no row, even though every row is built.
+                                if !ui.rendering_messages() { ui.history_window.jump.take(); }
+                                ui.schedule_history_maintenance();
+                            }
                             return None;
                         }
                         adjustment.set_value(match target {

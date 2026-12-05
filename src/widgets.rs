@@ -1294,11 +1294,24 @@ pub fn transfer_progress_ring(
 
 /// Standard model-backed menu, matching Nautilus's PopoverMenu/GMenu pattern.
 pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
-    let model=gio::Menu::new();
-    for (title,key) in items {
+    context_menu_with(items,&[],activate)
+}
+
+/// Like `context_menu`, with native GMenu submenus (Nautilus "Open With" pattern) after the flat
+/// items. Submenu entries use the same `context.activate` action; empty submenus are skipped.
+pub(crate) fn context_menu_with(items:&[(String,String)], submenus:&[(String,Vec<(String,String)>)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
+    fn entry(title:&str,key:&str)->gio::MenuItem {
         let item=gio::MenuItem::new(Some(title),None);
         item.set_action_and_target_value(Some("context.activate"),Some(&key.to_variant()));
-        model.append_item(&item);
+        item
+    }
+    let model=gio::Menu::new();
+    for (title,key) in items {model.append_item(&entry(title,key));}
+    for (title,entries) in submenus {
+        if entries.is_empty() {continue;}
+        let sub=gio::Menu::new();
+        for (title,key) in entries {sub.append_item(&entry(title,key));}
+        model.append_submenu(Some(title),&sub);
     }
     let popup=gtk::PopoverMenu::from_model(Some(&model));
     popup.set_has_arrow(false);popup.set_halign(gtk::Align::Start);popup.set_width_request(200);
@@ -1316,6 +1329,23 @@ pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'sta
         let popup=popup.clone();glib::idle_add_local_once(move||{if popup.parent().is_some(){popup.unparent();}});
     });
     popup
+}
+
+/// Hangs `popup` on `parent` and unparents it again when `parent` is destroyed.
+///
+/// A popover set on a widget with `set_parent` must be unparented by its owner before that
+/// widget goes away. When a menu choice rebuilds the widget (removing it from its container),
+/// the popover was left holding a pointer to the dead widget, and the idle in `context_menu`
+/// that cleans up read it: `assertion failed: instance_of::<Self>(ptr)`, a non-unwinding panic
+/// that aborted the app.
+pub(crate) fn attach_popover(popup:&gtk::PopoverMenu, parent:&gtk::Widget) {
+    popup.set_parent(parent);
+    let popup=popup.downgrade();
+    parent.connect_destroy(move|_| {
+        if let Some(popup)=popup.upgrade() {
+            if popup.parent().is_some() {popup.popdown();popup.unparent();}
+        }
+    });
 }
 
 pub(crate) fn style_context_button(button:&gtk::Button) {
@@ -1358,5 +1388,69 @@ mod context_menu_tests {
         assert_eq!(chosen.borrow().as_str(),"pin","native menu action must survive menu close");assert!(popup.parent().is_none(),"closed popover must be cleaned up");
         let button=gtk::Button::with_label("Add to Favorites");style_context_button(&button);assert_eq!(button.child().and_downcast::<gtk::Label>().unwrap().xalign(),0.);
         window.close();
+    }
+}
+
+#[cfg(test)]
+mod submenu_tests {
+    use super::*;
+
+    fn anchored(popup:&gtk::PopoverMenu)->gtk::Window {
+        let anchor=gtk::Button::with_label("Anchor");
+        let window=gtk::Window::builder().child(&anchor).build();
+        attach_popover(popup,anchor.upcast_ref());
+        window
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn submenu_is_native_and_empty_submenus_are_skipped() {
+        adw::init().unwrap();
+        let popup=context_menu_with(
+            &[("Open".into(),"open".into())],
+            &[
+                ("Add to Group".into(),vec![("Work".into(),"w".into()),("Family".into(),"f".into())]),
+                ("Empty".into(),vec![]),
+            ],
+            |_|{},
+        );
+        let window=anchored(&popup);
+        let model=popup.menu_model().unwrap();
+        assert_eq!(model.n_items(),2,"flat item plus one non-empty submenu");
+        assert!(model.item_link(0,"submenu").is_none());
+        let label=model.item_attribute_value(1,"label",None).unwrap();
+        assert_eq!(label.str(),Some("Add to Group"));
+        let sub=model.item_link(1,"submenu").expect("second entry is a submenu");
+        assert_eq!(sub.n_items(),2);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn submenu_action_calls_back_once_with_its_key() {
+        adw::init().unwrap();
+        let got=Rc::new(RefCell::new(Vec::<String>::new()));let sink=got.clone();
+        let popup=context_menu_with(
+            &[("Open".into(),"open".into())],
+            &[("Add to Group".into(),vec![("Work".into(),"w".into()),("Family".into(),"f".into())])],
+            move|key|sink.borrow_mut().push(key.to_owned()),
+        );
+        let window=anchored(&popup);
+        assert!(got.borrow().is_empty());
+        popup.activate_action("context.activate",Some(&"f".to_variant())).unwrap();
+        assert_eq!(got.borrow().as_slice(),["f".to_owned()]);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn plain_context_menu_stays_flat() {
+        adw::init().unwrap();
+        let popup=context_menu(&[("Open".into(),"open".into()),("Pin".into(),"pin".into())],|_|{});
+        let window=anchored(&popup);
+        let model=popup.menu_model().unwrap();
+        assert_eq!(model.n_items(),2);
+        for index in 0..2 {assert!(model.item_link(index,"submenu").is_none());}
+        window.destroy();
     }
 }

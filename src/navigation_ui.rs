@@ -18,6 +18,12 @@ impl Ui {
         }
         self.history_window.moving.set(false);
     }
+    /// Rows still being built can move the target, so the jump stays until they are all in.
+    fn finish_jump(&self) {
+        if !self.rendering_messages() {
+            self.history_window.jump.take();
+        }
+    }
     pub(crate) fn animate_reply_scroll(self: &Rc<Self>, value: f64) {
         self.cancel_reply_scroll();
         let adjustment = self.scroll.vadjustment();
@@ -26,6 +32,7 @@ impl Ui {
             (adjustment.upper() - adjustment.page_size()).max(0.),
         );
         if (adjustment.value() - value).abs() < 1. {
+            self.finish_jump();
             self.schedule_history_maintenance();
             return;
         }
@@ -40,6 +47,7 @@ impl Ui {
             if let Some(ui) = weak.upgrade() {
                 ui.reply_scroll.borrow_mut().take();
                 ui.history_window.moving.set(false);
+                ui.finish_jump();
                 ui.schedule_history_maintenance();
             }
         });
@@ -54,6 +62,7 @@ impl Ui {
         controller.connect_scroll(move |_, _, _| {
             if let Some(ui) = weak.upgrade() {
                 ui.cancel_reply_scroll();
+                ui.history_window.jump.take();
             }
             gtk::glib::Propagation::Proceed
         });
@@ -81,6 +90,7 @@ impl Ui {
                 focus = widget.parent();
             }
             ui.cancel_reply_scroll();
+            ui.history_window.jump.take();
             ui.message_scroll.borrow_mut().take();
             if scroll == gtk::ScrollType::End {
                 if ui.history_window.newest() {

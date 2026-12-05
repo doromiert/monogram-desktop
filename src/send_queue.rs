@@ -1274,6 +1274,82 @@ mod tests {
         ui.window.close();
     }
 
+    fn set_room_preference(ui: &Ui, preference: crate::encryption_policy::Preference) {
+        ui.state.borrow_mut().chat_for(ROOM).sending_preference = Some(preference);
+    }
+    fn sends(commands: &[Command]) -> Vec<&Message> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Send { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A reaction in a group room that sends with Legacy OMEMO is refused, however much consent was
+    /// given. A public reaction was tried here, but the room transport (`Rooms::outgoing`) cannot
+    /// carry a reaction at all: it rejects every message with an action or empty text, so the
+    /// reaction was queued, failed, and the user saw "Reaction failed or delivery is uncertain"
+    /// on every try. Until the transport can send it, refusing up front is the honest answer.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_reaction_in_a_legacy_room_is_refused_and_never_queued() {
+        use crate::{encryption_policy::Preference, message_actions::Action};
+        const REFUSAL: &str = "Legacy OMEMO does not support protected message actions here";
+        let (ui, _) = room_with_failed_message("com.negzero.LegacyRoomReactionFixture", "m", false);
+        set_room_preference(&ui, Preference::Legacy);
+        let mut commands = capture(&ui);
+        // Even with public-reaction consent for the conversation.
+        ui.store.set_pref(&format!("plain-reactions:{OWNER}\n{ROOM}"), "true").unwrap();
+        assert!(!ui.public_reaction_consent_required("m"), "a room never asks for public consent");
+        let base = ui.store.action_base(OWNER, ROOM, "m").unwrap();
+        let target = crate::message_actions::reaction_reference(&base).unwrap();
+        let emojis: std::collections::BTreeSet<String> = ["\u{1f44d}".to_owned()].into();
+        assert!(!ui.send_action("m", Action::React { target, emojis }, ""));
+        settle(300);
+        assert!(shows_text(ui.toast.upcast_ref(), REFUSAL), "the user is told it is not supported");
+        assert!(sends(&drain(&mut commands)).is_empty(), "nothing is queued, so nothing can fail later");
+        ui.window.close();
+    }
+
+    /// Deleting in a Legacy room is refused too.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn deleting_in_a_legacy_room_is_still_refused() {
+        use crate::{encryption_policy::Preference, message_actions::Action};
+        const REFUSAL: &str = "Legacy OMEMO does not support protected message actions here";
+        let (ui, _) = room_with_failed_message("com.negzero.LegacyRoomDeleteFixture", "m", false);
+        set_room_preference(&ui, Preference::Legacy);
+        ui.store.set_pref(&format!("plain-reactions:{OWNER}\n{ROOM}"), "true").unwrap();
+        let mut commands = capture(&ui);
+        let base = ui.store.action_base(OWNER, ROOM, "m").unwrap();
+        let target = crate::message_actions::stanza_reference(&base).unwrap();
+        assert!(!ui.send_action("m", Action::Retract { target, legacy: true }, ""));
+        settle(300);
+        assert!(shows_text(ui.toast.upcast_ref(), REFUSAL), "the deletion is refused");
+        assert!(sends(&drain(&mut commands)).is_empty(), "nothing is sent");
+        ui.window.close();
+    }
+
+    /// OMEMO2 and PQ rooms keep protected reactions: no public-reaction consent, no refusal.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_protected_room_is_not_asked_for_public_reaction_consent() {
+        use crate::encryption_policy::Preference;
+        const REFUSAL: &str = "Legacy OMEMO does not support protected message actions here";
+        const CONSENT: &str = "Allow public reactions in this conversation before reacting";
+        let (ui, _) = room_with_failed_message("com.negzero.ProtectedRoomReactionFixture", "m", false);
+        set_room_preference(&ui, Preference::Omemo2);
+        let _commands = capture(&ui);
+        assert!(!ui.public_reaction_consent_required("m"), "a protected room needs no public consent");
+        ui.react("m", "\u{1f44d}");
+        settle(300);
+        assert!(!shows_text(ui.toast.upcast_ref(), REFUSAL));
+        assert!(!shows_text(ui.toast.upcast_ref(), CONSENT));
+        ui.window.close();
+    }
+
     /// Send Anyway keeps applying to the room for a while, so the user is not asked for every
     /// message; it ends, it is per room, and the setting turns it off.
     #[test]

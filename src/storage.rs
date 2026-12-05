@@ -64,6 +64,10 @@ impl Store {
     pub fn init_link_previews(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS link_previews(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,url TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT,PRIMARY KEY(account,url));CREATE INDEX IF NOT EXISTS link_previews_expiry ON link_previews(account,expires);")
     }
+    #[cfg(test)]
+    pub(crate) fn on_disk_under(&self, root: &std::path::Path) -> bool {
+        self.db.path().is_some_and(|path| std::path::Path::new(path).starts_with(root))
+    }
     pub fn open(memory: bool) -> rusqlite::Result<Self> {
         let db = if memory {
             Connection::open_in_memory()?

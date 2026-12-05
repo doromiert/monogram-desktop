@@ -24,6 +24,13 @@ LEFT JOIN ranked AS r ON r.account=legacy.account AND r.peer=legacy.peer AND r.i
 LEFT JOIN chats AS c ON c.account=legacy.account AND c.peer=legacy.peer
 WHERE m.rowid=legacy.rowid AND json_valid(legacy.body) AND json_type(legacy.body,'$.unread') IS NULL;
 ";
+/// The bases that a conversation's actions can change. SQLite must start the room-archive branch
+/// from the actions and seek each alias by its full key (`CROSS JOIN` fixes that order). Left to
+/// itself it compares every alias with every action, which stalls each incoming message.
+const EVENT_BASES: &str = "SELECT b.body FROM message_bases b WHERE b.account=?1 AND b.peer=?2 AND b.id IN(SELECT r.message FROM action_refs r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND e.target=r.value WHERE r.account=?1 AND r.peer=?2 UNION SELECT r.message FROM action_events e CROSS JOIN aliases r ON r.account=e.account AND r.peer=e.peer AND r.own IN(0,1) AND r.alias='room-archive:'||e.target WHERE e.account=?1 AND e.peer=?2 UNION SELECT resolved FROM action_events WHERE account=?1 AND peer=?2)";
+/// Whether any action involves one message: the same links `EVENT_BASES` follows, plus a stored
+/// row that is itself an action.
+const ACTIONS_TOUCH: &str = "SELECT EXISTS(SELECT 1 FROM action_events e WHERE e.account=?1 AND e.peer=?2 AND (e.resolved=?3 OR e.local=?3 OR EXISTS(SELECT 1 FROM action_refs r INDEXED BY action_message WHERE r.account=?1 AND r.peer=?2 AND r.message=?3 AND r.value=e.target) OR EXISTS(SELECT 1 FROM aliases a WHERE a.account=?1 AND a.peer=?2 AND a.own IN(0,1) AND a.alias='room-archive:'||e.target AND a.message=?3)))";
 impl Store {
     pub fn init_actions(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS message_bases(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,peer,id));CREATE TABLE IF NOT EXISTS action_refs(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,own INTEGER NOT NULL,kind TEXT NOT NULL,value TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(account,peer,own,kind,value,message));CREATE INDEX IF NOT EXISTS action_reference ON action_refs(account,peer,value);CREATE TABLE IF NOT EXISTS action_events(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,own INTEGER NOT NULL,identity TEXT NOT NULL,target TEXT NOT NULL,local TEXT NOT NULL,wire TEXT NOT NULL,status TEXT NOT NULL,resolved TEXT,body TEXT NOT NULL,PRIMARY KEY(account,peer,own,identity));CREATE INDEX IF NOT EXISTS action_target ON action_events(account,peer,target);CREATE INDEX IF NOT EXISTS action_local ON action_events(account,peer,local);")?;
@@ -222,6 +229,14 @@ impl Store {
         }
         Ok(())
     }
+    /// Whether saving message `id` can change what `reconcile_actions` produces. Reconciling
+    /// rewrites every action in the conversation, too much to repeat for each message of a
+    /// history sync. Answers yes when in doubt.
+    pub fn actions_touch(&self, a: &str, peer: &str, id: &str) -> bool {
+        self.db
+            .query_row(ACTIONS_TOUCH, params![a, peer, id], |row| row.get(0))
+            .unwrap_or(true)
+    }
     pub fn reconcile_actions(&self, a: &str, peer: &str) -> rusqlite::Result<bool> {
         let mut events = {
             let mut query=self.db.prepare("SELECT rowid,body,status FROM action_events WHERE account=? AND peer=? ORDER BY rowid")?;
@@ -255,8 +270,7 @@ impl Store {
             })
             .collect();
         let bases = {
-            // Both own scopes are eligible; name them so the alias PK can seek each event's target.
-            let mut query=self.db.prepare("SELECT b.body FROM message_bases b WHERE b.account=?1 AND b.peer=?2 AND b.id IN(SELECT r.message FROM action_refs r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND e.target=r.value WHERE r.account=?1 AND r.peer=?2 UNION SELECT r.message FROM action_events e CROSS JOIN aliases r ON e.account=r.account AND e.peer=r.peer AND r.own IN (0,1) AND r.alias='room-archive:'||e.target WHERE r.account=?1 AND r.peer=?2 UNION SELECT resolved FROM action_events WHERE account=?1 AND peer=?2)")?;
+            let mut query=self.db.prepare(EVENT_BASES)?;
             query
                 .query_map(params![a, peer], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1211,3 +1225,86 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod event_bases_plan {
+    use super::*;
+
+    #[test]
+    fn room_archive_aliases_are_looked_up_by_key() {
+        let store = Store::open(true).unwrap();
+        let mut query = store.db.prepare(&format!("EXPLAIN QUERY PLAN {EVENT_BASES}")).unwrap();
+        let plan = query
+            .query_map(params!["a", "p"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("sqlite_autoindex_aliases_1")
+                && step.contains("own=? AND alias=?")),
+            "{plan:#?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod actions_touch_tests {
+    use super::*;
+    use crate::model::{Account, State};
+
+    #[test]
+    fn only_messages_that_actions_refer_to_need_reconciling() {
+        let store = Store::open(true).unwrap();
+        let (owner, peer) = ("alice@example.org", "bob@example.org");
+        store
+            .save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let from_peer = |id: &str| Message {
+            id: id.into(),
+            sender: peer.into(),
+            timestamp: "2026-01-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        // The actions arrive first, as they can in a history sync that runs newest first.
+        let react = |id: &str, target: &str| Message {
+            action: Some(Action::React { target: target.into(), emojis: ["x".to_string()].into() }),
+            wire_id: id.into(),
+            ..from_peer(id)
+        };
+        for event in [react("event-1", "by-wire"), react("event-2", "by-archive")] {
+            store.record_action(owner, peer, &event, "received").unwrap();
+        }
+        let mut state = State::live(owner, vec![]);
+        state.chat_for(peer).messages = vec![
+            Message { wire_id: "by-wire".into(), ..from_peer("wire-target") },
+            Message { aliases: vec!["room-archive:by-archive".into()], ..from_peer("archive-target") },
+            Message { wire_id: "nobody".into(), aliases: vec!["origin:nobody".into()], ..from_peer("unrelated") },
+        ];
+        store.save(&state).unwrap();
+        let mut query = store.db.prepare(EVENT_BASES).unwrap();
+        let selected: Vec<Message> = query
+            .query_map(params![owner, peer], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|body| Message::decode(&body.unwrap()).unwrap())
+            .collect();
+        for (id, expected) in [("wire-target", true), ("archive-target", true), ("unrelated", false)] {
+            assert_eq!(store.actions_touch(owner, peer, id), expected, "{id}");
+            assert_eq!(selected.iter().any(|message| message.id == id), expected, "{id}");
+        }
+        assert!(store.actions_touch(owner, peer, "event-1"), "a row that is itself an action");
+        assert!(!store.actions_touch(owner, "carol@example.org", "wire-target"));
+        // This runs for every incoming message, so each lookup must seek by the message.
+        let plan = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {ACTIONS_TOUCH}"))
+            .unwrap()
+            .query_map(params![owner, peer, "unrelated"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for seek in ["action_message (account=? AND peer=? AND message=?)", "own=? AND alias=?"] {
+            assert!(plan.iter().any(|step| step.contains(seek)), "{plan:#?}");
+        }
+    }
+}
+
