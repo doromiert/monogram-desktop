@@ -611,3 +611,15 @@ restore download observation through their normal binding/update path.
 Read-only process inspection found no active transfer workers or partial files
 despite visible busy rings. Build validation only; no automated/GUI tests or
 live transfer manipulation were performed at the user's request.
+
+
+### 2026-12-07: stable desktop preview and delivery-status geometry
+
+Desktop message height measurement and allocation now start from the same fitted
+bubble width. With unchanged available width, fitting narrows instead of repeatedly
+expanding previews and wrapping their metadata again. Column/window resizing resets
+the fit; child minimum widths and full-width editors remain respected. Android's
+ChatMessageCell already measures preview/time geometry in its native cell layout;
+this change is specific to the desktop GTK allocation feedback loop.
+A video-preview/status resize regression is included but unrun. Build validation
+and user acceptance are separate; automated/GUI tests remain disabled by request.

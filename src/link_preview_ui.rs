@@ -569,6 +569,80 @@ mod tests {
         window.close();
     }
 
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn video_preview_and_delivery_status_converge_after_resize() {
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let path = std::env::temp_dir().join(format!("monogram-preview-fit-{}.png", std::process::id()));
+        gtk::gdk::MemoryTexture::new(
+            640, 360, gtk::gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(vec![160u8; 640 * 360 * 4]), 640 * 4,
+        ).save_to_png(&path).unwrap();
+        let source = "https://video.example/watch?v=example-video";
+        let body = wrap(source, "message-text");
+        body.set_max_width_chars(-1);
+        crate::formatting_ui::FormattedLabel::new(&body, crate::markdown::RichText {
+            text: source.into(),
+            links: vec![crate::markdown::Link {
+                start: 0, end: source.chars().count(), uri: source.into(),
+            }],
+            ..Default::default()
+        });
+        let card = link_preview_card(&Preview {
+            url: source.into(), display_url: source.into(), site_name: "Video".into(),
+            title: "A video preview".into(),
+            description: "A description that wraps when the conversation becomes narrow.".into(),
+            kind: Kind::Video,
+            thumbnail: Some(Thumbnail { path: path.clone(), width: 640, height: 360 }),
+            media: None,
+        });
+        let bubble = crate::components::MessageBubble::new(crate::components::BubbleKind::Text);
+        bubble.set_own(true);
+        bubble.append(&body);
+        bubble.append(&card);
+        let status = label("22:32 ✓✓", "message-meta");
+        status.set_halign(gtk::Align::End);
+        bubble.append(&status);
+        let limit = MessageBubbleLimit::new(&bubble, true);
+        limit.set_valign(gtk::Align::Start);
+        let window = gtk::Window::builder().default_width(900).default_height(700).child(&limit).build();
+        let frames = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let samples = frames.clone();
+        let (b, c, s) = (bubble.clone(), card.clone(), status.clone());
+        let tick = limit.add_tick_callback(move |_, _| {
+            if let Some(bounds) = s.compute_bounds(&b) {
+                samples.borrow_mut().push((b.width(), b.height(), c.width(), c.height(), bounds.y() as i32));
+            }
+            glib::ControlFlow::Continue
+        });
+        window.present();
+        for width in [900, 380, 280, 900] {
+            frames.borrow_mut().clear();
+            window.set_default_size(width, 700);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(650);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let frames = frames.borrow();
+            assert!(frames.len() >= 12, "Missing frame samples at width {width}");
+            let tail = &frames[frames.len() - 8..];
+            assert!(tail.iter().all(|sample| sample == &tail[0]),
+                "Preview/status geometry keeps changing at width {width}: {tail:?}");
+            assert_eq!(limit.height(), limit.measure(gtk::Orientation::Vertical, limit.width()).1,
+                "Allocated height must match the fitted measurement");
+        }
+        tick.remove();
+        window.close();
+        let _ = std::fs::remove_file(path);
+    }
+
     /// Regression for the clipped link-preview bubble: a long link with an article card and a
     /// wide thumbnail in a narrow chat must stay inside its bubble with a usable text column.
     #[test]

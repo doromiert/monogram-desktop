@@ -222,7 +222,14 @@ mod message_bubble_limit_imp {
                 }
             };
             // Content fitting can choose a narrower width than the initial natural request.
-            let child_width=if for_size==self.last_available.get()&&self.measured_width.get()>0 {self.measured_width.get()}else{child_width};
+            let child_width = if for_size == self.last_available.get()
+                && self.measured_width.get() > 0
+                && !child.has_css_class("message-editing")
+            {
+                child_width.min(self.measured_width.get()).max(minimum.min(child_width))
+            } else {
+                child_width
+            };
             let (minimum,natural,base,natural_base)=child.measure(gtk::Orientation::Vertical, child_width);
             // With no width, an aspect-ratio child has no fixed minimum height.
             // GTK otherwise carries its wide natural height into narrow rows.
@@ -235,6 +242,7 @@ mod message_bubble_limit_imp {
             };
             let text = message_text_descendant(&child);
             if self.last_available.replace(width) != width {
+                self.measured_width.set(0);
                 if let Some(text) = text.as_ref() {
                     text.set_compact(false);
                 }
@@ -248,6 +256,16 @@ mod message_bubble_limit_imp {
                 cap.max(1)
             } else {
                 natural.min(cap).max(minimum).min(width).max(1)
+            };
+            // Start at the width used to measure this row's height. Widening first makes
+            // wrapped text/status and preview pictures alternate layouts on every frame.
+            // Fitting only narrows until the available width changes; new minima still fit.
+            let child_width = if self.measured_width.get() > 0
+                && !child.has_css_class("message-editing")
+            {
+                child_width.min(self.measured_width.get()).max(minimum.min(child_width))
+            } else {
+                child_width
             };
             let x = if self.own.get() {
                 width.saturating_sub(child_width)
@@ -271,7 +289,7 @@ mod message_bubble_limit_imp {
                             );
                         }
                     }
-                    let tight = needed.clamp(1, child_width);
+                    let tight = needed.clamp(minimum.min(child_width).max(1), child_width);
                     if tight < child_width {
                         let x = if self.own.get() {
                             width.saturating_sub(tight)
@@ -298,7 +316,8 @@ mod message_bubble_limit_imp {
                                 needed=needed.max(if widget.has_css_class("link-preview"){widget.width()}else{widget.measure(gtk::Orientation::Horizontal,-1).1});
                             }
                         }
-                        let tight=(needed+(child_width-bubble.width()).max(0)).clamp(1,child_width);
+                        let tight=(needed+(child_width-bubble.width()).max(0))
+                            .clamp(minimum.min(child_width).max(1),child_width);
                         if tight<child_width {
                             let x=if self.own.get(){width.saturating_sub(tight)}else{0};
                             child.allocate(tight,height,baseline,Some(gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(x as f32,0.))));
