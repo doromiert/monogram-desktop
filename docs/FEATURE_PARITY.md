@@ -1,6 +1,6 @@
 # Feature parity ledger
 
-Android 0.2.270 moves attachment music-library filtering/transliteration off the
+Android 0.2.270 moves attachment and story/profile music-library filtering off the
 UI thread, cancels stale queries, highlights only bound rows, and uses ordinary
 refreshes for large libraries instead of synchronous animated diffs. The existing
 selection/draft/playback/upload paths remain intact. Desktop uses the native file
