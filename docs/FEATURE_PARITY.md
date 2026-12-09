@@ -1,5 +1,13 @@
 # Feature parity ledger
 
+Android 0.2.270 moves attachment music-library filtering/transliteration off the
+UI thread, cancels stale queries, highlights only bound rows, and uses ordinary
+refreshes for large libraries instead of synchronous animated diffs. The existing
+selection/draft/playback/upload paths remain intact. Desktop uses the native file
+chooser and does not enumerate MediaStore or use this adapter; no matching runtime
+patch is required. Picker-specific latency improvement remains unmeasured under
+the user's no-test instruction; numeric normal-use diagnostics are available.
+
 Mentions-only rooms use muted gray ordinary unread badges and are excluded by
 Exclude Muted Chats unless an unread mention exists. Desktop now persists actual
 mention state through receive/edit/retraction/read paths and restores old unread
