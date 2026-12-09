@@ -349,10 +349,13 @@ runtime and does not share this Linux packaging failure.
 
 Link cards fill the width allocated by the message bubble. An article thumbnail
 keeps its bounded size, and the expanding metadata column receives the remaining
-space. A start-aligned, non-expanding card could shrink during allocation before
-bubble fitting, leaving titles and descriptions wrapped into a few characters.
-Filling the measured card preserves its natural width preference without adding
-a hard minimum or changing the window/bubble maximum. Existing title/description
-line limits, thumbnail sizing, narrow-window behavior and stable fitting remain
-in place. Mobile already lays out metadata against the available preview width;
-this is a desktop presentation correction, with no wire-format change.
+space. Bubble fitting preserves the card's full allocated width, including its
+CSS padding and border. GTK's content-width getter excludes those insets; using
+it here subtracted them on every layout pass until metadata collapsed to a few
+characters and wrapped height no longer matched its allocation.
+
+This adds no hard minimum or change to the window/bubble maximum. Existing
+line limits, thumbnail sizing and stable fitting remain in place. The focused
+`twitch_article_keeps_readable_metadata` fixture checks a short site/title and
+usable description width across wide/narrow/wide sizes. Mobile already lays out
+metadata against the available preview width; no wire format changes.

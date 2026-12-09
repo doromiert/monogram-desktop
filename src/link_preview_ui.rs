@@ -535,6 +535,66 @@ mod tests {
     }
     #[test]
     #[ignore = "requires private GTK display"]
+    fn twitch_article_keeps_readable_metadata() {
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let source = "https://twitch.tv/retroformatdgs";
+        let body = wrap("twitch.tv/retroformatdgs", "message-text");
+        let preview = Preview {
+            url: source.into(), display_url: "twitch.tv/retroformatdgs".into(),
+            site_name: "Twitch".into(), title: "Twitch".into(),
+            description: "Twitch is the world's leading video platform and community for gamers.".into(),
+            kind: Kind::Article,
+            thumbnail: Some(Thumbnail {
+                path: asset("icons/mobile-emoji/emoji_tabs_faves.png"), width: 600, height: 600,
+            }), media: None,
+        };
+        let card = link_preview_card(&preview);
+        let mut metadata = Vec::new();
+        labels(card.upcast_ref(), &mut metadata);
+        let site = metadata.iter().find(|label| label.has_css_class("reply-author")).unwrap();
+        let title = metadata.iter().find(|label| label.has_css_class("heading")).unwrap();
+        let description = metadata.iter().find(|label| label.has_css_class("reply-preview")).unwrap();
+        let bubble = crate::components::MessageBubble::new(crate::components::BubbleKind::Text);
+        bubble.append(&label("cyberia", "message-sender"));
+        bubble.append(&body);
+        bubble.append(&card);
+        let meta = label("01:14", "message-meta");
+        meta.set_halign(gtk::Align::End);
+        bubble.append(&meta);
+        let limit = MessageBubbleLimit::new(&bubble, false);
+        limit.set_valign(gtk::Align::Start);
+        let window = gtk::Window::builder().default_width(1000).default_height(420).child(&limit).build();
+        window.present();
+        let context = glib::MainContext::default();
+        for available in [1000, 420, 280, 1000] {
+            window.set_default_size(available, 420);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < until {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            eprintln!("available={available} limit={} bubble={} card={} metadata={} title_lines={} site_ellipsized={} natural={}",
+                limit.width(), bubble.width(), card.width(), description.width(),
+                title.layout().line_count(), site.layout().is_ellipsized(),
+                card.measure(gtk::Orientation::Horizontal, -1).1);
+            if available >= 420 {
+                assert!(!site.layout().is_ellipsized(), "site name must fit when the row has ample width");
+                assert_eq!(title.layout().line_count(), 1, "a short title must not be split beside the thumbnail");
+                let useful = description.create_pango_layout(Some("Twitch is the")).pixel_size().0;
+                assert!(description.width() >= useful, "metadata must receive a readable text column");
+            }
+        }
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
     fn link_only_bubble_fits_painted_content() {
         gtk::init().unwrap();
         let css=gtk::CssProvider::new();css.load_from_path(asset("style.css"));

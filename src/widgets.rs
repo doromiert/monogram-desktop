@@ -311,9 +311,14 @@ mod message_bubble_limit_imp {
                         while let Some(widget)=sibling {
                             sibling=widget.next_sibling();
                             if widget.is_visible() && widget!=body {
-                                // Wrapped preview labels request more natural width than
-                                // the card actually uses. Preserve its allocated outer edge.
-                                needed=needed.max(if widget.has_css_class("link-preview"){widget.width()}else{widget.measure(gtk::Orientation::Horizontal,-1).1});
+                                // width() omits padding/border, collapsing the card on each fit.
+                                #[allow(deprecated)]
+                                let sibling_width = if widget.has_css_class("link-preview") {
+                                    widget.allocated_width()
+                                } else {
+                                    widget.measure(gtk::Orientation::Horizontal, -1).1
+                                };
+                                needed = needed.max(sibling_width);
                             }
                         }
                         let tight=(needed+(child_width-bubble.width()).max(0))
