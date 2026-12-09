@@ -47,7 +47,7 @@ impl Store {
         let rows: Vec<(i64,String,String,String)> = self.db.prepare("SELECT rowid,peer,id,body FROM messages WHERE account=? AND rowid>? AND json_extract(body,'$.unread')=1 AND json_type(body,'$.mentioned') IS NULL ORDER BY rowid LIMIT 100")?
             .query_map(params![owner,after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
         let Some(last)=rows.last().map(|r|r.0) else {return Ok(None);};
-        let tx=self.db.unchecked_transaction()?;
+        let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Immediate)?;
         let mut peers=std::collections::BTreeSet::new();
         for (_,peer,id,body) in rows {
             let mentioned=match Message::decode(&body) {Ok(m)=>self.message_mentions(owner,&peer,&m)?,Err(_)=>false};
@@ -66,13 +66,16 @@ impl crate::ui::Ui {
         if owner.is_empty() {return;}
         let generation=self.generation.get();let weak=Rc::downgrade(self);
         gtk::glib::MainContext::default().spawn_local(async move {
-            let mut cursor=0;
+            let mut cursor=0;let mut retries=0;
             loop {
                 let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation && ui.state.borrow().account==owner) else{return;};
                 let account=owner.clone();
                 match ui.store.write_snapshot(move |store|store.backfill_mentions(&account,cursor)).await {
-                    Ok(Some(next))=>{cursor=next;continue;},
-                    Err(_)=>{ui.notice("Unread mentions could not be restored.");return;},
+                    Ok(Some(next))=>{cursor=next;retries=0;continue;},
+                    Err(error) if matches!(error.sqlite_error_code(),Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)) && retries<5 => {
+                        retries+=1;gtk::glib::timeout_future(std::time::Duration::from_millis(50)).await;continue;
+                    },
+                    Err(error)=>{eprintln!("Monogram unread-mention restore: {error}");ui.notice("Unread mentions could not be restored.");return;},
                     Ok(None)=>break,
                 }
             }
