@@ -283,6 +283,7 @@ impl Store {
             .map(|m| m.id.clone())
             .collect();
         for mut m in projection.messages {
+            m.mentioned = self.message_mentions(a, peer, &m)?;
             if m.retracted {
                 actions::scrub(&mut m);
                 tx.execute(
@@ -308,6 +309,7 @@ impl Store {
             }
         }
         tx.execute("UPDATE chats SET body=json_set(body,'$.unread',(SELECT count(*) FROM messages m WHERE m.account=chats.account AND m.peer=chats.peer AND json_extract(m.body,'$.unread')=1 AND COALESCE(json_extract(m.body,'$.retracted'),0)=0)) WHERE account=? AND peer=?",params![a,peer])?;
+        self.save_mention_count(a, peer)?;
         tx.commit()?;
         Ok(true)
     }
@@ -356,6 +358,7 @@ impl Store {
             tx.execute(&format!("UPDATE {table} SET body=json_set(body,'$.unread',json('false')) WHERE account=? AND peer=? AND json_extract(body,'$.unread')=1"),params![a,peer])?;
         }
         tx.execute("UPDATE chats SET body=json_set(body,'$.unread',0) WHERE account=? AND peer=? AND COALESCE(json_extract(body,'$.unread'),0)!=0",params![a,peer])?;
+        self.save_mention_count(a, peer)?;
         tx.commit()
     }
     pub fn mark_read_through(&self, owner:&str, peer:&str, time:&str, id:&str) -> rusqlite::Result<()> {
@@ -365,6 +368,7 @@ impl Store {
             tx.execute(&format!("UPDATE {table} SET body=json_set(body,'$.unread',json('false')) WHERE account=? AND peer=? AND {order}<=(?,?) AND json_extract(body,'$.unread')=1"),params![owner,peer,time,id])?;
         }
         tx.execute("UPDATE chats SET body=json_set(body,'$.unread',?,'$.unread_mark',json('false')) WHERE account=? AND peer=?",params![self.unread_count(owner,peer),owner,peer])?;
+        self.save_mention_count(owner, peer)?;
         tx.commit()
     }
     pub fn unread_count(&self, a: &str, peer: &str) -> u32 {

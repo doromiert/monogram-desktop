@@ -70,6 +70,7 @@ mod motion_photo;
 mod motion_photo_ui;
 mod message_actions;
 mod messages;
+mod mentions;
 mod model;
 mod packs;
 mod preview_cache;

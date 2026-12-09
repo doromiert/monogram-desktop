@@ -74,6 +74,7 @@ impl Ui {
             }
         }
         c.unread = self.store.unread_count(owner, peer);
+        c.unread_mentions = self.store.unread_mention_count(owner, peer);
         for m in &mut c.messages {
             if let Some(target) = self
                 .store

@@ -485,6 +485,7 @@ impl Store {
             }
         }
         tx.execute("UPDATE chats SET body=json_set(body,'$.unread',(SELECT count(*) FROM messages WHERE account=?1 AND peer=?2 AND json_extract(body,'$.own')=0 AND json_extract(body,'$.unread')=1 AND COALESCE(json_extract(body,'$.retracted'),0)=0)) WHERE account=?1 AND peer=?2",params![owner,peer])?;
+        self.save_mention_count(owner, peer)?;
         tx.commit()?;
         Ok(changed)
     }

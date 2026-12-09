@@ -1,5 +1,13 @@
 # Feature parity ledger
 
+Mentions-only rooms use muted gray ordinary unread badges and are excluded by
+Exclude Muted Chats unless an unread mention exists. Desktop now persists actual
+mention state through receive/edit/retraction/read paths and restores old unread
+rows in background batches. Android 0.2.269 reuses Telegram's existing muted-room
+badge/folder exception and mention notification handling for its mentions-only
+preference. Explicit folder include/exclude overrides remain unchanged. Live
+notification acceptance remains pending; regression sources are not runtime proof.
+
 Android 0.2.268 disables Legacy automatic 28-day device expiry and the
 400-unanswered-send cutoff; desktop Legacy/Classic/PQ already retain published,
 trusted recipients without these limits. Successful Android Legacy receives also

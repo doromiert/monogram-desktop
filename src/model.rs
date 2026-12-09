@@ -38,6 +38,7 @@ pub struct Message {
     pub edit_history: Vec<String>,
     pub retracted: bool,
     pub unread: bool,
+    pub mentioned: bool,
     pub id: String,
     pub author: String,
     pub text: String,
@@ -93,6 +94,7 @@ impl Default for Message {
             edit_history: vec![],
             retracted: false,
             unread: false,
+            mentioned: false,
             id: new_id(),
             author: String::new(),
             text: String::new(),
@@ -330,6 +332,9 @@ pub struct Chat {
     pub draft_formatting: Option<crate::formatting::Markup>,
 }
 impl Chat {
+    pub fn muted_unread(&self) -> bool {
+        !matches!(self.notifications.as_str(), "all" | "") && self.unread_mentions == 0
+    }
     pub fn display_name(&self) -> &str { if self.local_name.is_empty() { &self.name } else { &self.local_name } }
     pub fn encryption_preference(&self) -> Preference {
         self.sending_preference.unwrap_or(if self.encryption {
@@ -420,7 +425,7 @@ impl Folder {
         }
         if c.unread_mentions == 0
             && ((self.exclude_muted
-                && !matches!(c.notifications.as_str(), "all" | "mentions" | ""))
+                && c.muted_unread())
                 || (self.exclude_read && c.unread == 0 && !c.unread_mark))
         {
             return false;

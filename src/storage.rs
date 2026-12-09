@@ -188,6 +188,7 @@ impl Store {
             for m in &c.messages {
                 self.upsert_message(&s.account, &c.jid, m)?;
             }
+            self.save_mention_count(&s.account, &c.jid)?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO preferences VALUES (?,?)",
@@ -219,6 +220,7 @@ impl Store {
         if let Some(message) = message {
             self.upsert_message(account, &chat.jid, message)?;
         }
+        self.save_mention_count(account, &chat.jid)?;
         tx.commit()
     }
     pub(crate) fn save_outbox_row(
@@ -250,6 +252,9 @@ impl Store {
         transaction.commit()
     }
     fn upsert_message(&self, account: &str, peer: &str, m: &Message) -> rusqlite::Result<()> {
+        let mut tagged = m.clone();
+        tagged.mentioned = self.message_mentions(account, peer, m)?;
+        let m = &tagged;
         let confirmed;
         let m = if m.own && m.delivery != "read" && self.confirmed_read(account, peer, &m.id) {
             confirmed = {

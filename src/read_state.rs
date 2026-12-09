@@ -93,6 +93,7 @@ impl Ui {
                     }
                 }
                 chat.unread = ui.store.unread_count(&owner, &peer);
+                chat.unread_mentions = ui.store.unread_mention_count(&owner, &peer);
                 chat.remember_latest();
             }
             drop(state);
@@ -123,8 +124,8 @@ impl Ui {
         let chat=state.current_mut();
         let Some((time,id))=chat.latest_key().map(|(t,i)|(t.to_owned(),i.to_owned())) else { return; };
         let peer=chat.jid.clone();
-        let changed=chat.unread>0 || chat.unread_mark || chat.messages.iter().any(|m|m.unread);
-        chat.unread=0;chat.unread_mark=false;
+        let changed=chat.unread>0 || chat.unread_mentions>0 || chat.unread_mark || chat.messages.iter().any(|m|m.unread);
+        chat.unread=0;chat.unread_mark=false;chat.unread_mentions=0;
         for message in &mut chat.messages { message.unread=false; }
         drop(state);
         let revision=self.store.read_receipts(&owner).revision;

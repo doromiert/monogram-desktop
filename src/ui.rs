@@ -525,6 +525,7 @@ impl Ui {
         ui.actions();
         ui.rebuild_folders();
         ui.refresh_chats(None);
+        ui.restore_mention_counts();
         ui.refresh_stories();
         ui.load_current();
         ui.update_mode();
@@ -1243,6 +1244,7 @@ impl Ui {
             row.set_preview(preview.as_str());
             row.set_unread(chat.unread);
             row.set_unread_mark(chat.unread_mark);
+            if chat.muted_unread() { row.add_css_class("muted-unread"); }
             row.set_pinned(chat.pinned);
             let actions = vec![
                 ("Open".into(), format!("chat-open:{}", chat.id)),
@@ -2485,6 +2487,7 @@ impl Ui {
             _ => {}
         }
         self.update_mode();
+        self.restore_mention_counts();
         if !self.on_welcome() {
             let _ = self
                 .store
@@ -3134,6 +3137,7 @@ impl Ui {
         historical: bool,
         receipt_to: Option<String>,
     ) -> bool {
+        message.mentioned = self.store.message_mentions(owner, &peer, &message).unwrap_or(false);
         if message.action.is_some() {
             let previous_reaction_target=match &message.action {
                 Some(crate::message_actions::Action::React{target,..})=>self.store.action_target(owner,&peer,target,"react").ok(),
@@ -3226,7 +3230,8 @@ impl Ui {
         let mut message_own = message.own;
         let receipt_id = message.wire_id.clone();
         let notify =
-            known.is_none() && !visible && !message.own && !historical && c.notifications == "all";
+            known.is_none() && !visible && !message.own && !historical
+                && (matches!(c.notifications.as_str(), "all" | "") || c.notifications == "mentions" && message.mentioned);
         let notification_title = c.display_name().to_string();
         let notification_body = message.preview();
         if let Some(known) = known.clone() {
@@ -3346,6 +3351,7 @@ impl Ui {
             .or(known.as_ref())
             .and_then(|id| c.messages.iter().find(|message| &message.id == id));
         let mut saved = self.store.save_chat_message(owner, c, changed).is_ok();
+        if saved { c.unread_mentions = self.store.unread_mention_count(owner, &peer); }
         drop(s);
         if !saved {
             self.notice("Local history could not be saved. Check free space and permissions.");
