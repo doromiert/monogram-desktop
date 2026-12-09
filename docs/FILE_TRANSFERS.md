@@ -343,3 +343,16 @@ Keep temporary profile overrides synchronized with the managed runtime. Remove
 them when the managed source includes the same layout fix; an older override
 can otherwise hide system package upgrades. Mobile uses Android's own decoder
 runtime and does not share this Linux packaging failure.
+
+
+### Link-preview text allocation
+
+Link cards fill the width allocated by the message bubble. An article thumbnail
+keeps its bounded size, and the expanding metadata column receives the remaining
+space. A start-aligned, non-expanding card could shrink during allocation before
+bubble fitting, leaving titles and descriptions wrapped into a few characters.
+Filling the measured card preserves its natural width preference without adding
+a hard minimum or changing the window/bubble maximum. Existing title/description
+line limits, thumbnail sizing, narrow-window behavior and stable fitting remain
+in place. Mobile already lays out metadata against the available preview width;
+this is a desktop presentation correction, with no wire-format change.

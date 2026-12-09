@@ -120,8 +120,9 @@ pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
     button.add_css_class("flat");
     button.add_css_class("message-reply");
     button.add_css_class("link-preview");
-    button.set_halign(gtk::Align::Start);
-    button.set_hexpand(false);
+    // Fill the measured card width before bubble fitting; shrinking twice starves metadata.
+    button.set_halign(gtk::Align::Fill);
+    button.set_hexpand(true);
     button.set_tooltip_text(Some(&preview.display_url));
     let accessible = [preview.site_name.trim(), preview.title.trim()]
         .into_iter()
