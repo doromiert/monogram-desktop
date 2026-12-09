@@ -1,5 +1,12 @@
 # Feature parity ledger
 
+Android 0.2.268 disables Legacy automatic 28-day device expiry and the
+400-unanswered-send cutoff; desktop Legacy/Classic/PQ already retain published,
+trusted recipients without these limits. Successful Android Legacy receives also
+refresh activity metadata in the incoming transaction. Existing inactive entries
+are not blindly restored: each active client republishes its existing ID through
+normal encryption setup. Live post-update cross-device acceptance remains pending.
+
 The [2026-11-30 performance investigation](../PERF.md) preserves existing
 protocol, crypto, media quality and history semantics. Desktop startup uses an
 indexed reference lookup and deferred, incrementally populated media panel;
