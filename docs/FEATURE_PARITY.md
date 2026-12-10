@@ -646,3 +646,12 @@ ChatMessageCell already measures preview/time geometry in its native cell layout
 this change is specific to the desktop GTK allocation feedback loop.
 A video-preview/status resize regression is included but unrun. Build validation
 and user acceptance are separate; automated/GUI tests remain disabled by request.
+
+### Desktop edit cancellation (2026-12-10)
+
+Escape and Cancel in the inline message editor return focus to the composer before
+rebuilding the row, preserving the existing timeline anchor instead of letting GTK
+focus a date separator and scroll to it. Mobile clears edit mode in its composer
+without replacing a focused timeline row; no protocol or mobile change is needed.
+An isolated native regression fixture covers Escape and Cancel with scrollable
+history; it has not been executed under the standing no-runtime-tests constraint.

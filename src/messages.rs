@@ -1886,7 +1886,14 @@ impl Ui {
         actions.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
         let weak=Rc::downgrade(self);let cancel_id=id.to_string();
-        cancel.connect_clicked(move |_|{if let Some(ui)=weak.upgrade(){ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);ui.render_messages(false);}});
+        cancel.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                // Move focus before removing the editor so GTK cannot scroll to a fallback row.
+                ui.composer.grab_focus();
+                ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);
+                ui.render_messages(false);
+            }
+        });
         actions.append(&cancel);
         let save = gtk::Button::with_label("Save");
         save.add_css_class("suggested-action");
@@ -2027,6 +2034,54 @@ mod editor_native_tests {
     fn key(widget:&impl IsA<gtk::Widget>,value:&str){
         assert!(widget.grab_focus());let output=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram"]).output().unwrap();let id=String::from_utf8(output.stdout).unwrap().lines().next().unwrap().to_owned();let value=value.to_owned();let task=std::thread::spawn(move||assert!(std::process::Command::new("xdotool").args(["key","--window",&id,&value]).status().unwrap().success()));wait(||task.is_finished());task.join().unwrap();
     }
+    #[test]
+    #[ignore = "requires isolated native display, xdotool and Secret Service"]
+    fn cancelling_an_edit_keeps_the_timeline_position() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.EditScrollFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.set_default_size(1200, 800);
+        ui.window.present();
+        {
+            let mut state = ui.state.borrow_mut();
+            state.account.clear();
+            state.current_mut().messages = (0..80).map(|i| Message {
+                id: format!("edit-scroll-{i}"), text: format!("Message {i}\nSecond line"),
+                own: true, kind: "text".into(), time: "12:00".into(),
+                ..Default::default()
+            }).collect();
+        }
+        ui.render_messages(true);
+        wait(|| !ui.rendering_messages() && ui.message_scroll.borrow().is_none()
+            && ui.bubbles.borrow().contains_key("edit-scroll-79") && ui.at_message_end());
+        let adjustment = ui.scroll.vadjustment();
+        assert!(adjustment.upper() > adjustment.page_size() * 2.);
+        for escape in [true, false] {
+            adjustment.set_value((adjustment.upper() - adjustment.page_size()) / 2.);
+            let id = ui.timeline.row_at_y((adjustment.value() + 100.) as i32)
+                .unwrap().widget_name().to_string();
+            ui.edit_message(&id);
+            let editor = text_view(&ui.bubbles.borrow()[&id]).unwrap();
+            wait(|| editor.is_mapped());
+            let before = adjustment.value();
+            if escape {
+                key(&editor, "Escape");
+            } else {
+                let bubble = ui.bubbles.borrow()[&id].clone();
+                let actions = bubble.last_child().unwrap();
+                actions.first_child().unwrap().downcast::<gtk::Button>().unwrap().emit_clicked();
+            }
+            wait(|| !ui.rendering_messages() && ui.message_scroll.borrow().is_none()
+                && text_view(&ui.bubbles.borrow()[&id]).is_none());
+            assert_eq!(gtk::prelude::GtkWindowExt::focus(&ui.window), Some(ui.composer.clone().upcast()));
+            assert!((adjustment.value() - before).abs() < 2., "Cancelling moved the timeline: {before} -> {}", adjustment.value());
+            assert!(ui.state.borrow().message(&id).unwrap().text.starts_with("Message "));
+        }
+        ui.window.close();
+    }
+
     #[test]
     #[ignore="requires isolated native display, xdotool and Secret Service"]
     fn editing_uses_composer_completion_and_native_keyboard_rules(){
