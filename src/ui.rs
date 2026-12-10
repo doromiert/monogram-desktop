@@ -166,6 +166,7 @@ pub struct Ui {
     pub folder_serial: Cell<u32>,
     pub active_media: RefCell<Option<Rc<crate::media::MediaViewer>>>,
     pub active_story: RefCell<Option<Rc<crate::media::StoryViewer>>>,
+    pub monero_wallet: RefCell<Option<std::sync::Arc<crate::monero_wallet::Controller>>>,
     pub sidebar_cards: RefCell<Vec<Rc<crate::wallet::WalletCard>>>,
     pub(crate) pack_library: RefCell<Option<crate::packs::Library>>,
     pub(crate) pending_pack_files: RefCell<Vec<gio::File>>,
@@ -499,6 +500,7 @@ impl Ui {
             folder_serial: Cell::new(0),
             active_media: RefCell::new(None),
             active_story: RefCell::new(None),
+            monero_wallet: RefCell::new(None),
             sidebar_cards: RefCell::new(Vec::new()),
             pack_library: RefCell::new(None),
             pack_pages: RefCell::new(Vec::new()),
@@ -705,6 +707,7 @@ impl Ui {
         ui.picker_zoom.install(&ui);
         ui.window.connect_close_request(move |_| {
             if let Some(u) = weak.upgrade() {
+                if let Some(wallet) = u.monero_wallet.borrow_mut().take() { wallet.shutdown(); }
                 u.save_draft();
                 u.stop_uploads();
                 u.images.borrow_mut().clear();

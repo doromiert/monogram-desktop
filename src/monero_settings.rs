@@ -50,3 +50,10 @@ pub fn validate(value: &Settings) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// Node passwords are bound to their HTTPS endpoint, never reused for another server.
+pub fn credential_service(node: &str) -> String {
+    let canonical = reqwest::Url::parse(node).map(|url| url.to_string()).unwrap_or_default();
+    let digest = crate::crypto::lifecycle::hex(&openssl::sha::sha256(canonical.as_bytes()));
+    format!("monero-node-{}", &digest[..24])
+}

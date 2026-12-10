@@ -10,6 +10,7 @@ let
   });
   fontConfig = makeFontsConf { fontDirectories = [ adwaita-fonts ]; };
   mathRenderer = pkgs.callPackage ./native/math { };
+  walletHelper = import ./native/wallet { inherit pkgs; };
   commonArgs = {
     pname = "monogram-desktop";
     version = "0.2.0";
@@ -39,6 +40,7 @@ let
 in craneLib.buildPackage (commonArgs // {
   # Decoder/sink additions do not invalidate the unchanged Rust dependency build.
   buildInputs = commonArgs.buildInputs ++ [ libultrahdr gst_all_1.gst-plugins-rs ];
+  MONOGRAM_WALLET_HELPER = "${walletHelper}/bin/monogram-wallet-helper";
   MONOGRAM_MATH_HELPER = "${mathRenderer}/bin/monogram-math-renderer";
   MONOGRAM_BWRAP = "${bubblewrap}/bin/bwrap";
   inherit cargoArtifacts cargoVendorDir;

@@ -117,15 +117,17 @@ fn content(d: &CardData, width: i32) -> cairo::ImageSurface {
         c.move_to(x, y);
         let _ = c.show_text(value);
     };
-    let balance = if d.precise && d.balance != "—" {
-        format!("{}12345678", d.balance)
-    } else {
-        d.balance.clone()
-    };
+    let balance = if !d.precise {
+        d.balance.split_once('.').map(|(whole, fraction)| {
+            if whole == "0" && fraction.len() > 4 && fraction.starts_with("0000") && fraction.bytes().any(|c| c != b'0') {
+                "<0.0001".into()
+            } else { format!("{whole}.{}", &fraction[..fraction.len().min(4)]) }
+        }).unwrap_or_else(|| d.balance.clone())
+    } else { d.balance.clone() };
     if d.compact {
         txt(24., 45., &d.name, 14., 1., true);
         txt(24., 98., &format!("{balance} XMR"), 26., 1., true);
-        txt(24., 125., if d.balance=="—" {"Balance unavailable"}else{"≈ €248.60"}, 16., 0.85, false)
+        txt(24., 125., if d.balance=="—" {"Balance unavailable"}else{"Monero · XMR"}, 16., 0.85, false)
     } else {
         txt(24., 32., &d.name, 12., 1., true);
         txt(
@@ -136,7 +138,7 @@ fn content(d: &CardData, width: i32) -> cairo::ImageSurface {
             1.,
             true,
         );
-        txt(24., 115., if d.balance=="—" {"Balance unavailable"}else{"≈ €248.60"}, 14., 0.85, false);
+        txt(24., 115., if d.balance=="—" {"Balance unavailable"}else{"Monero · XMR"}, 14., 0.85, false);
         rounded(&c, 32., 135., 272., 30., 15.);
         c.set_source_rgba(1., 1., 1., 0.1);
         let _ = c.fill();
@@ -849,6 +851,12 @@ pub struct WalletCard {
     qr: gtk::Button,
 }
 impl WalletCard {
+    pub fn set_balance(&self, balance: &str) {
+        if self.area.imp().data.borrow().balance == balance { return; }
+        self.area.imp().data.borrow_mut().balance = balance.into();
+        self.precision.set_sensitive(balance != "—");
+        self.area.queue_render();
+    }
     pub fn new(name: &str, balance: &str, compact: bool, on_qr: impl Fn() + 'static) -> Rc<Self> {
         let area: CardArea = glib::Object::new();
         area.set_required_version(3, 3);

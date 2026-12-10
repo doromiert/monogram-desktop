@@ -88,9 +88,9 @@ an in-memory interaction or surface; "planned" means it is still absent.
 | Stories and persistent profile posts | [Live XEP-0501/Atom stories](STORIES.md), confirmed contact-only PEP access, 24-hour expiry, cached metadata/seen state, recoverable progress/cancel/retry upload, image/animation/video viewing, stable-owner ordinary chat replies, own caption edits/retractions and local own history | Real-contact/server publication acceptance, permanent remote profile saves, viewer receipts, reactions and advanced editing |
 | Notifications | Basic live desktop notifications, opt-in message previews, local chat mute and notification preferences | Actions/attention, mention matching, timed-mute expiry and background behavior |
 | Read state and archives | Focused-chat local unread clearing (including older-history views), immediate send acknowledgement, authenticated own-carbon read synchronization, default-on direct public XEP-0333 receipts with durable opt-out and monotonic read status, retained message widgets, bounded adaptive paging, current screen plus two screens cached on each side, reply jumps and paged direct MAM | Broader cross-client read interoperability, account-wide recovery and room readers |
-| Wallet overview / multiple wallets | Source 3D meshes/GLSL rendered in Rust, precision/QR controls, local add/remove/animated switch and activity fixtures | Production 3D card, secure keyring/SDK integration, unlock/lock, durable wallet slots and removal semantics |
-| Wallet recovery and scan | Planned | Polyseed/default recovery, 2×8 words UI, restore/import, node configuration, parallel bounded scanning, checkpoints and useful progress |
-| Send/request and fiat pricing | Local amount/currency/note/request-card forms | Exact atomic amounts, online fiat list/formatting/rates, address reservation, fees, confirmation and transaction history |
+| Wallet overview / multiple wallets | [Money utility panel](MONERO_WALLET.md) based on mobile: one selected 3D card, exact balance/precision, wallet switching, Add funds/Send, activity, account/network-scoped slots and keyring-backed unlock/lock | Removal UI and live funded-wallet acceptance |
+| Wallet recovery and scan | Pinned mobile Monero engine in a sandboxed Linux helper, 16-word Polyseed creation/restore and 25-word restore, encrypted paired capsules, node settings, block progress/Stop and 30-second serialized checkpoints | Dedicated 2×8 recovery presentation; live remote scanning acceptance |
+| Send/request and fiat pricing | Exact twelve-decimal on-chain XMR sends, native fee preparation, expiring immutable review, explicit confirmation, durable broadcast journal, fresh persisted receiving subaddresses and paged native history | Online fiat list/rates, chat requests/payment envelopes, funded on-chain acceptance |
 | Payment/claim links | No real link parsing or wallet material | Compatible formats, protected bearer secrets, external restore path, multi-wallet deposits, readiness/claimed status and independent verification |
 | Background deposits / fee graph | Planned | Explicit fee approval/ASAP, configured-node history, job cancellation/uncertain broadcast safety and desktop background lifecycle |
 | Preferences and appearance | Native live settings for style/emoji, typing, receipts and notification privacy; unsupported switches remain demo-only | Complete settings, themes/icons/layout, accessibility, translation and media/power behavior |
@@ -655,3 +655,12 @@ focus a date separator and scroll to it. Mobile clears edit mode in its composer
 without replacing a focused timeline row; no protocol or mobile change is needed.
 An isolated native regression fixture covers Escape and Cancel with scrollable
 history; it has not been executed under the standing no-runtime-tests constraint.
+
+### Native Monero Money side panel
+
+The current desktop source replaces the synced-address-only panel with the mobile
+Money hierarchy and a real native wallet backend. See [MONERO_WALLET.md](MONERO_WALLET.md)
+for persistence, HTTPS, isolation, exact amounts and remaining verification limits.
+This supersedes historical notes above that describe a missing desktop wallet engine.
+The ordinary Wallet menu opens the panel when Monero is enabled, otherwise its
+settings. No wallet is unlocked or scanned merely by opening the pane.

@@ -2509,7 +2509,9 @@ impl Ui {
     }
     pub fn wallet(self: &Rc<Self>) {
         if !self.state.borrow().account.is_empty() {
-            self.notice("Live wallet integration is not available yet");
+            self.make_media();
+            if self.media_toggles.borrow().contains_key("monero") { self.toggle_media_tab("monero"); }
+            else { crate::monero_panel::preferences(self); }
             return;
         }
         let body = bx(true, 18);
