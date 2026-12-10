@@ -70,6 +70,7 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         select(ui, record);
     }
     let body = bx(true, 16);
+    body.add_css_class("monero-money-pane");
     margins(&body, 12);
     body.set_width_request(0);
     let heading = bx(false, 6);

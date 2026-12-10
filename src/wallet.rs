@@ -887,6 +887,8 @@ impl WalletCard {
             controls.put(b, 0., 0.);
             b.set_visible(!compact)
         }
+        precision.update_property(&[gtk::accessible::Property::Label("Show exact wallet balance")]);
+        qr.update_property(&[gtk::accessible::Property::Label("Show receiving address")]);
         let card = Rc::new(Self {
             root,
             area,
