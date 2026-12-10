@@ -286,28 +286,41 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         .build();
     body.append(&history);
     let history_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    let navigation = bx(false, 8);
+    navigation.set_homogeneous(true);
+    let latest = gtk::Button::with_label("Latest transactions");
+    latest.set_visible(false);
+    navigation.append(&latest);
     let more = gtk::Button::with_label("Older transactions");
     more.set_visible(false);
-    body.append(&more);
+    navigation.append(&more);
+    body.append(&navigation);
     let offset = Rc::new(Cell::new(0usize));
-    let weak = Rc::downgrade(ui);
-    let page_offset = offset.clone();
-    more.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            if let Some(wallet) = current(&ui) {
-                let offset = page_offset.get() + 200;
-                page_offset.set(offset);
-                glib::spawn_future_local(async move {
-                    let _ = wallet
-                        .request(
-                            json!({"op":"snapshot","offset":offset}),
-                            "Loading older transactions…",
-                        )
-                        .await;
-                });
-            }
-        }
-    });
+    for (button, older) in [(&more, true), (&latest, false)] {
+        let weak = Rc::downgrade(ui);
+        let page_offset = offset.clone();
+        button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Some(wallet) = current(&ui) else {
+                return;
+            };
+            let next = if older { page_offset.get() + 200 } else { 0 };
+            let page_offset = page_offset.clone();
+            glib::spawn_future_local(async move {
+                let result = wallet
+                    .request(
+                        json!({"op":"snapshot","offset":next}),
+                        "Loading wallet activity…",
+                    )
+                    .await;
+                if result.is_ok() {
+                    page_offset.set(next);
+                }
+            });
+        });
+    }
     let weak = Rc::downgrade(ui);
     let pane = body.downgrade();
     let mut last = String::new();
@@ -382,6 +395,8 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         ))
         .unwrap_or_default();
         more.set_sensitive(!state.busy);
+        latest.set_sensitive(!state.busy);
+        latest.set_visible(offset.get() > 0);
         if history_key == last_history {
             return glib::ControlFlow::Continue;
         }
@@ -545,14 +560,22 @@ fn transaction(ui: &Rc<Ui>, tx: &Value) {
     margins(&body, 18);
     for (key, title) in [
         ("hash", "Transaction ID"),
-        ("amount", "Amount (atomic XMR)"),
-        ("fee", "Fee (atomic XMR)"),
+        ("amount", "Amount"),
+        ("fee", "Network fee"),
         ("confirmations", "Confirmations"),
     ] {
-        let value = tx[key]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| tx[key].to_string());
+        let value = if matches!(key, "amount" | "fee") {
+            tx[key]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|n| format!("{} XMR", engine::xmr(n)))
+                .unwrap_or_else(|| "Unavailable".into())
+        } else {
+            tx[key]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| tx[key].to_string())
+        };
         let label = wrap(&format!("{title}\n{value}"), "body");
         label.set_selectable(true);
         label.set_width_chars(1);
