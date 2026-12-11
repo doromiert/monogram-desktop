@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -90,6 +91,7 @@ J Engine::run(const J& c){
   close();connected=false;scanned=false;target=0;stopped=false;
   int n=c.at("network");require(n>=0&&n<=2,"Invalid Monero network.");auto network=static_cast<Monero::NetworkType>(n);
   std::string path=c.at("path"),password=c.at("password");
+  require(op=="open"||(!std::filesystem::exists(path)&&!std::filesystem::exists(path+".keys")),"Existing wallet files were retained. Open that wallet instead of restoring over it.");
   try{
    if(op=="open")keep(manager->openWallet(path,password,network));
    else if(op=="restore"){
@@ -98,6 +100,8 @@ J Engine::run(const J& c){
     try{restored=c.value("polyseed",false)?manager->createWalletFromPolyseed(path,password,network,seed,passphrase,false,height):manager->recoveryWallet(path,password,seed,network,height,1,passphrase);}catch(...){wipe(seed);wipe(passphrase);throw;}
     wipe(seed);wipe(passphrase);keep(restored);
     if(height>0)wallet->setRefreshFromBlockHeight(height);
+   }else if(c.value("legacy",false)){
+    keep(manager->createWallet(path,password,"English",network));wallet->setRefreshFromBlockHeight(c.at("restore_height"));
    }else{
     std::string seed,error;require(Monero::Wallet::createPolyseed(seed,error,"English"),"Could not generate recovery words.");
     Monero::Wallet* created=nullptr;try{created=manager->createWalletFromPolyseed(path,password,network,seed,"",true);}catch(...){wipe(seed);throw;}wipe(seed);wipe(error);keep(created);
@@ -131,15 +135,15 @@ J Engine::run(const J& c){
   std::string seed,offset;bool poly=wallet->getPolyseed(seed,offset);wipe(offset);if(!poly){wipe(seed);seed=wallet->seed();}
   require(!seed.empty(),"This wallet has no recoverable seed.");J result={{"seed",seed},{"polyseed",poly}};wipe(seed);return result;
  }
- if(op=="prepare"){
+ if(op=="prepare"||op=="sweep"){
   require(scanned&&connected&&wallet->synchronized(),"Finish scanning this wallet before sending.");require(!quote,"Finish or cancel the current payment review first.");
   std::string destination=c.at("destination");require(Monero::Wallet::addressValid(destination,wallet->nettype()),"The destination is not valid for this Monero network.");
-  std::string amount=c.at("amount");require(!amount.empty()&&amount.size()<=20&&amount.find_first_not_of("0123456789")==std::string::npos,"Invalid atomic amount.");
+  std::string amount=op=="sweep"?"1":c.at("amount").get<std::string>();require(!amount.empty()&&amount.size()<=20&&amount.find_first_not_of("0123456789")==std::string::npos,"Invalid atomic amount.");
   size_t end=0;uint64_t atomic=std::stoull(amount,&end);require(end==amount.size()&&atomic>0,"Enter a positive XMR amount.");
-  auto tx=wallet->createTransaction(destination,"",Monero::optional<uint64_t>(atomic),0,Monero::PendingTransaction::Priority_Default,0);
+  auto tx=wallet->createTransaction(destination,"",(op=="sweep"?Monero::optional<uint64_t>():Monero::optional<uint64_t>(atomic)),0,Monero::PendingTransaction::Priority_Default,0);
   require(tx!=nullptr,"Could not prepare this payment.");
-  if(tx->status()!=Monero::PendingTransaction::Status_Ok||tx->amount()!=atomic||tx->txCount()>128||tx->fee()>UINT64_MAX-atomic||atomic+tx->fee()>wallet->unlockedBalance(0)){wallet->disposeTransaction(tx);throw UserError("Could not prepare the exact payment with available unlocked funds.");}
-  quote=tx;quoteId=nextQuote++;quoted=Clock::now();return {{"quote",quoteId},{"destination",destination},{"amount",std::to_string(atomic)},{"fee",std::to_string(tx->fee())},{"hashes",tx->txid()},{"tx_count",tx->txCount()}};
+  if(tx->status()!=Monero::PendingTransaction::Status_Ok||(op!="sweep"&&tx->amount()!=atomic)||tx->amount()==0||tx->txCount()>128||tx->fee()>UINT64_MAX-tx->amount()||tx->amount()+tx->fee()>wallet->unlockedBalance(0)){wallet->disposeTransaction(tx);throw UserError("Could not prepare the exact payment with available unlocked funds.");}
+  atomic=tx->amount();quote=tx;quoteId=nextQuote++;quoted=Clock::now();return {{"quote",quoteId},{"destination",destination},{"amount",std::to_string(atomic)},{"fee",std::to_string(tx->fee())},{"hashes",tx->txid()},{"tx_count",tx->txCount()}};
  }
  if(op=="commit"){
   if(!quote||quoteId!=c.at("quote").get<uint64_t>())return {{"status","not_sent"},{"reason","invalid_review"}};

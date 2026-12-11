@@ -15,17 +15,28 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
-fn settings(ui: &Ui) -> Settings {
-    serde_json::from_str(&ui.store.pref(
+pub(crate) fn settings(ui: &Ui) -> Settings {
+    let mut config: Settings = serde_json::from_str(&ui.store.pref(
         &format!("monero-settings:{}", ui.state.borrow().account),
         "{}",
     ))
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if config.daemon.is_empty() {
+        if let Some(wallet) = ui.monero_wallet.borrow().as_ref() {
+            let record = wallet.record.lock().unwrap();
+            if record.network == config.network {
+                config.daemon = record.node.clone();
+                config.username.clear();
+            }
+        }
+    }
+    config
 }
-fn current(ui: &Ui) -> Option<Arc<Controller>> {
+
+pub(crate) fn current(ui: &Ui) -> Option<Arc<Controller>> {
     ui.monero_wallet.borrow().clone()
 }
-fn valid(ui: &Ui, wallet: &Controller) -> bool {
+pub(crate) fn valid(ui: &Ui, wallet: &Controller) -> bool {
     ui.state.borrow().account == wallet.owner
         && current(ui).is_some_and(|active| std::ptr::eq(active.as_ref(), wallet))
 }
@@ -92,7 +103,12 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
     let menu = gtk::Popover::new();
     let actions = bx(true, 4);
     margins(&actions, 6);
-    for name in ["Recovery phrase", "Lock wallet", "Monero settings"] {
+    for name in [
+        "Recovery phrase",
+        "Lock wallet",
+        "Payment links",
+        "Monero settings",
+    ] {
         let button = gtk::Button::with_label(name);
         button.add_css_class("flat");
         let weak = Rc::downgrade(ui);
@@ -105,11 +121,12 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
                 match name {
                     "Recovery phrase" => recovery(&ui),
                     "Lock wallet" => {
-                        if let Some(wallet) = ui.monero_wallet.borrow_mut().take() {
+                        if let Some(wallet) = current(&ui) {
                             wallet.shutdown();
                         }
                         ui.refresh_monero_sidebar();
                     }
+                    "Payment links" => crate::monero_chat::retained(&ui),
                     _ => preferences(&ui),
                 }
             }
@@ -134,6 +151,7 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         return scroll(&body).upcast();
     };
     let wallet = current(ui).unwrap();
+    automatic(ui, &wallet);
     let navigation = bx(false, 4);
     let previous = icon_button("go-previous-symbolic", "Previous wallet");
     let next = icon_button("go-next-symbolic", "Next wallet");
@@ -197,13 +215,13 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
             receiving(&ui, &address)
         }
     });
+    card.set_details(&record.name, &record.address, "");
     body.append(&card.root);
+    let (currency_row, fiat_rate) = fiat(ui);
+    body.append(&currency_row);
     ui.sidebar_cards.borrow_mut().clear();
     ui.sidebar_cards.borrow_mut().push(card.clone());
-    let status = wrap(
-        "Unlock to scan this wallet and send Monero.",
-        "caption dim-label",
-    );
+    let status = wrap("Updating your wallet automatically…", "caption dim-label");
     status.set_width_chars(1);
     body.append(&status);
     let progress = gtk::ProgressBar::new();
@@ -219,6 +237,14 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
     send.add_css_class("suggested-action");
     actions.append(&receive);
     actions.append(&send);
+    let request = gtk::Button::with_label("Request");
+    actions.append(&request);
+    let weak = Rc::downgrade(ui);
+    request.connect_clicked(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            crate::monero_chat::compose(&ui, true);
+        }
+    });
     body.append(&actions);
     let scan = gtk::Button::with_label("Unlock wallet");
     body.append(&scan);
@@ -247,7 +273,7 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
     let weak = Rc::downgrade(ui);
     send.connect_clicked(move |_| {
         if let Some(ui) = weak.upgrade() {
-            send_payment(&ui)
+            crate::monero_chat::compose(&ui, false)
         }
     });
     let weak = Rc::downgrade(ui);
@@ -255,24 +281,38 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let Some(wallet) = current(&ui) else {
+        let Some(mut wallet) = current(&ui) else {
             return;
         };
+        if wallet.closed.load(std::sync::atomic::Ordering::Acquire) {
+            let record = wallet.record.lock().unwrap().clone();
+            wallet = Controller::new(&wallet.owner, record);
+            ui.monero_wallet.replace(Some(wallet.clone()));
+        }
         let state = wallet.status();
         if state.scanning {
+            wallet
+                .auto_paused
+                .store(true, std::sync::atomic::Ordering::Release);
             wallet.stop();
             return;
         }
         if state.busy {
             return;
         }
+        wallet
+            .auto_paused
+            .store(false, std::sync::atomic::Ordering::Release);
         let config = settings(&ui);
         let weak = Rc::downgrade(&ui);
         glib::spawn_future_local(async move {
             let result = if wallet.is_open() {
                 wallet.scan(config).await.map(|_| ())
             } else {
-                wallet.open(config).await.map(|_| ())
+                match wallet.open(config.clone()).await {
+                    Ok(_) => wallet.scan(config).await,
+                    Err(e) => Err(e),
+                }
             };
             if let Some(ui) = weak.upgrade().filter(|ui| valid(ui, &wallet)) {
                 match result {
@@ -336,20 +376,24 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         let state = wallet.status();
         let snapshot = state.snapshot.as_ref();
         let key = format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{:?}",
             state.message,
             state.busy,
             state.scanning,
             state.height,
             serde_json::to_string(&(snapshot.map(|s| &s.transactions), &state.pending))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            fiat_rate
+                .borrow()
+                .as_ref()
+                .map(|r| (r.code.clone(), r.updated, r.fresh()))
         );
         if key == last {
             return glib::ControlFlow::Continue;
         }
         last = key;
         status.set_text(if state.message.is_empty() {
-            "Unlock to scan this wallet and send Monero."
+            "Updating your wallet automatically…"
         } else {
             &state.message
         });
@@ -358,11 +402,22 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
         } else if state.busy {
             "Working…"
         } else if snapshot.is_some() {
-            "Scan blockchain"
+            if wallet
+                .auto_paused
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                "Resume automatic scan"
+            } else {
+                "Refresh now"
+            }
         } else {
             "Unlock wallet"
         });
-        scan.set_sensitive(!state.busy || state.scanning);
+        scan.set_sensitive(
+            (!state.busy || state.scanning)
+                && !wallet.review.load(std::sync::atomic::Ordering::Acquire),
+        );
+        request.set_sensitive(snapshot.is_some() && !state.busy);
         receive.set_sensitive(!record.address.is_empty() && !state.busy);
         send.set_sensitive(
             snapshot.is_some_and(|s| s.scanned) && !state.busy && state.pending.is_empty(),
@@ -381,6 +436,11 @@ pub fn sidebar(ui: &Rc<Ui>) -> gtk::Widget {
             .map(engine::xmr)
             .unwrap_or_else(|| "—".into());
         card.set_balance(&amount);
+        let fiat = snapshot
+            .and_then(|s| s.balance.parse::<u64>().ok())
+            .and_then(|n| fiat_rate.borrow().as_ref().map(|r| r.display(n)))
+            .unwrap_or_default();
+        card.set_details(&record.name, &record.address, &fiat);
         unlocked.set_text(
             &snapshot
                 .filter(|s| s.scanned)
@@ -739,113 +799,130 @@ fn recovery(ui: &Rc<Ui>) {
         }
     });
 }
-fn send_payment(ui: &Rc<Ui>) {
-    let Some(wallet) = current(ui).filter(|w| w.status().snapshot.is_some_and(|s| s.scanned))
-    else {
+
+fn automatic(ui: &Rc<Ui>, wallet: &Arc<Controller>) {
+    use std::sync::atomic::Ordering;
+    if wallet.closed.load(Ordering::Acquire) || wallet.auto_running.swap(true, Ordering::AcqRel) {
         return;
-    };
-    let body = bx(true, 12);
-    margins(&body, 18);
-    let group = adw::PreferencesGroup::new();
-    let destination = adw::EntryRow::builder().title("Monero address").build();
-    let amount = adw::EntryRow::builder().title("Amount in XMR").build();
-    group.add(&destination);
-    group.add(&amount);
-    body.append(&group);
-    let feedback = wrap(
-        "Review the exact network fee before sending.",
-        "caption dim-label",
-    );
-    feedback.set_width_chars(1);
-    body.append(&feedback);
-    let review = gtk::Button::with_label("Review payment");
-    review.add_css_class("suggested-action");
-    body.append(&review);
-    let (dialog, _) = ui.dialog("Send Monero", &body, 440, 280);
+    }
     let weak = Rc::downgrade(ui);
-    let dialog = dialog.downgrade();
-    let pending = Rc::new(Cell::new(false));
-    review.connect_clicked(move |button| {
-        let atomic = match engine::atomic(&amount.text()) {
-            Ok(n) => n,
-            Err(error) => {
-                feedback.set_text(&error);
-                return;
+    let wallet = wallet.clone();
+    glib::spawn_future_local(async move {
+        loop {
+            let Some(ui) = weak.upgrade().filter(|u| valid(u, &wallet)) else {
+                break;
+            };
+            if wallet.closed.load(Ordering::Acquire) {
+                break;
             }
-        };
-        let destination = destination.text().trim().to_owned();
-        if destination.len() > 128 || destination.is_empty() {
-            feedback.set_text("Enter a Monero address.");
-            return;
-        }
-        if pending.replace(true) {
-            return;
-        }
-        button.set_sensitive(false);
-        feedback.set_text("Preparing the exact amount and fee…");
-        let wallet = wallet.clone();
-        let weak = weak.clone();
-        let dialog = dialog.clone();
-        let feedback = feedback.clone();
-        let button = button.clone();
-        let pending = pending.clone();
-        glib::spawn_future_local(async move {
-            let result = wallet
-                .request(
-                    json!({"op":"prepare","destination":destination,"amount":atomic.to_string()}),
-                    "Preparing payment…",
-                )
-                .await;
-            pending.set(false);
-            button.set_sensitive(true);
-            let ui = weak.upgrade().filter(|ui| valid(ui, &wallet));
-            if ui.is_none() || dialog.upgrade().is_none_or(|d| !d.is_visible()) {
-                if let Ok(quote) = result {
-                    let _ = wallet
-                        .request(
-                            json!({"op":"cancel","quote":quote["quote"]}),
-                            "Payment cancelled.",
-                        )
-                        .await;
-                }
-                return;
+            let mut config = settings(&ui);
+            if config.daemon.is_empty() {
+                config.daemon = wallet.record.lock().unwrap().node.clone();
+                config.username.clear();
             }
-            let ui = ui.unwrap();
-            match result {
-                Err(error) => feedback.set_text(&error),
-                Ok(quote) => {
-                    if let Some(d) = dialog.upgrade() {
-                        d.close();
-                    }
-                    confirm(&ui, wallet, quote);
+            if !config.enabled || config.network != wallet.record.lock().unwrap().network {
+                break;
+            }
+            let active = !wallet.auto_paused.load(Ordering::Acquire)
+                && !wallet.review.load(Ordering::Acquire)
+                && !wallet.status().busy;
+            drop(ui);
+            if active && !config.daemon.is_empty() {
+                let opened = if !wallet.is_open() {
+                    wallet.open(config.clone()).await.map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if opened.is_ok() && !wallet.auto_paused.load(Ordering::Acquire) {
+                    let _ = wallet.scan(config).await;
                 }
             }
-        });
+            glib::timeout_future(Duration::from_secs(30)).await;
+        }
+        wallet.auto_running.store(false, Ordering::Release);
     });
 }
-fn confirm(ui: &Rc<Ui>, wallet: Arc<Controller>, quote: Value) {
-    let amount = quote["amount"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let fee = quote["fee"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(u64::MAX);
-    let Some(total) = amount.checked_add(fee) else {
-        wallet.shutdown();
-        ui.notice("Invalid payment total. Nothing was sent.");
-        return;
-    };
-    let dialog=adw::AlertDialog::builder().heading("Send Monero?").body(format!("To: {}\n\nAmount: {} XMR\nNetwork fee: {} XMR\nTotal: {} XMR\n\nThis on-chain payment cannot be undone.",quote["destination"].as_str().unwrap_or(""),engine::xmr(amount),engine::xmr(fee),engine::xmr(total))).build();
-    dialog.add_responses(&[("cancel", "Cancel"), ("send", "Send Monero")]);
-    dialog.set_default_response(Some("cancel"));
-    dialog.set_close_response("cancel");
-    dialog.set_response_appearance("send", adw::ResponseAppearance::Suggested);
-    let weak = Rc::downgrade(ui);
-    dialog.connect_response(None,move|_,response|{let wallet=wallet.clone();let quote=quote.clone();let weak=weak.clone();let send=response=="send";
-  glib::spawn_future_local(async move{if send&&weak.upgrade().is_some_and(|u|valid(&u,&wallet)){let result=wallet.commit(quote).await;if let Some(ui)=weak.upgrade().filter(|u|valid(u,&wallet)){match result{Ok(value)=>{ui.notice(if value["status"]=="broadcast"{if value["cache_saved"]==true{"Payment broadcast. Updating activity…"}else{"Payment broadcast, but saving its cache failed. Check activity before sending again."}}else if value["status"]=="not_sent"{"This review expired or is no longer valid. Nothing was sent; review a new fee."}else{"Broadcast status is unknown. Check wallet activity before sending again; do not resend this payment."});let _=wallet.request(json!({"op":"snapshot"}),"Updating wallet activity…").await;},Err(error)=>ui.notice(&format!("{error} Check activity before sending again."))}}}else{let _=wallet.request(json!({"op":"cancel","quote":quote["quote"]}),"Payment cancelled.").await;}});
- });
-    ui.track_dialog(&dialog);
-    dialog.present(Some(&ui.window));
+fn fiat(ui: &Rc<Ui>) -> (gtk::Widget, Rc<RefCell<Option<crate::monero_fiat::Rate>>>) {
+    let owner = ui.state.borrow().account.clone();
+    let key = format!("monero-fiat:{owner}");
+    let code = ui.store.pref(&key, "USD");
+    let row = bx(false, 6);
+    let label = wrap("Fiat value · CoinGecko", "caption dim-label");
+    label.set_hexpand(true);
+    row.append(&label);
+    let picker = gtk::DropDown::from_strings(crate::monero_fiat::CODES);
+    picker.set_enable_search(true);
+    picker.set_selected(
+        crate::monero_fiat::CODES
+            .iter()
+            .position(|c| *c == code)
+            .unwrap_or(42) as u32,
+    );
+    picker.update_property(&[gtk::accessible::Property::Label("Fiat currency")]);
+    row.append(&picker);
+    let refresh = icon_button("view-refresh-symbolic", "Refresh exchange rate");
+    row.append(&refresh);
+    let rate = Rc::new(RefCell::new(None));
+    let serial = Rc::new(Cell::new(0u64));
+    let load: Rc<dyn Fn()> = Rc::new({
+        let weak = Rc::downgrade(ui);
+        let picker = picker.downgrade();
+        let rate = rate.clone();
+        let label = label.downgrade();
+        let owner = owner.clone();
+        let serial = serial.clone();
+        move || {
+            let Some(ui) = weak.upgrade().filter(|u| u.state.borrow().account == owner) else {
+                return;
+            };
+            let Some(picker) = picker.upgrade() else {
+                return;
+            };
+            let code = crate::monero_fiat::CODES[picker.selected() as usize].to_owned();
+            let _ = ui.store.set_pref(&key, &code);
+            rate.borrow_mut().take();
+            let id = serial.get() + 1;
+            serial.set(id);
+            if let Some(label) = label.upgrade() {
+                label.set_text("Updating fiat rate…");
+            }
+            let rate = rate.clone();
+            let serial = serial.clone();
+            let label = label.clone();
+            glib::spawn_future_local(async move {
+                let result = crate::monero_fiat::rate(&code).await;
+                if serial.get() != id {
+                    return;
+                }
+                if let Some(label) = label.upgrade() {
+                    match result {
+                        Ok(value) => {
+                            label.set_text("Fiat value · CoinGecko");
+                            label.set_tooltip_text(Some("Approximate market value; the signed payment amount is always XMR."));
+                            rate.replace(Some(value));
+                        }
+                        Err(error) => {
+                            label.set_text("Fiat rate unavailable");
+                            label.set_tooltip_text(Some(&error));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let f = load.clone();
+    picker.connect_selected_notify(move |_| f());
+    let f = load.clone();
+    refresh.connect_clicked(move |_| f());
+    load();
+    let pane = row.downgrade();
+    glib::timeout_add_local(Duration::from_secs(900), move || {
+        if pane.upgrade().is_none() {
+            glib::ControlFlow::Break
+        } else {
+            load();
+            glib::ControlFlow::Continue
+        }
+    });
+    (row.upcast(), rate)
 }

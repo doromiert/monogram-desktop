@@ -1,10 +1,10 @@
 # Desktop Monero Money panel
 
 The utility pane follows Android `WalletActivity`: wallet selection and a selected
-3D card, balance, Add funds / Send, scan control and transaction activity. It uses
+3D card, balance and selected fiat estimate, Add funds / Send / Request, scan control and transaction activity. It uses
 real wallet data; unknown balances show an em dash. Precision toggles display the
 actual twelve-decimal balance rather than inventing digits. Only the selected
-card is mounted. Accounts and networks have independent wallet registries.
+card is mounted. Accounts and networks have independent wallet registries. Cards show the saved wallet name and actual shortened receiving identity; the preview holder/address artwork is not drawn.
 
 ## Engine and storage
 
@@ -43,7 +43,7 @@ All engine work runs outside GTK. Progress events are throttled to four per seco
 the UI shows immediate feedback, block counts and a Stop control. Native work is
 limited to two CPU threads. Refresh stops at a block boundary roughly every 30
 seconds, returns, then saves on the same actor. Cache serialization never races
-refresh. An incomplete scan cannot enable Send.
+refresh. An incomplete scan cannot enable Send. Opening Money unlocks the selected wallet through Secret Service and starts its configured HTTPS scan automatically. Successful scans refresh every 30 seconds; Stop pauses automatic work and Resume re-enables it. Lock, account/network changes and disable stop the controller. Reviews pause background refresh. A retired session cannot be reused, and an exclusive per-wallet file lock prevents concurrent helpers from touching the same cache.
 
 Amounts use checked integer arithmetic with twelve decimal places. Preparing a
 payment constructs the exact native transaction(s) without broadcasting, verifies
@@ -67,9 +67,65 @@ untrusted local HTTPS certificate before HTTP. Native/desktop packaging and fina
 outcomes are recorded with the private delivery evidence.
 
 A funded transaction and actual remote chain scan have not been performed. UI
-interaction/visual acceptance is also pending. Online fiat estimates, chat payment
-requests/claims/deposits, and wallet removal remain separate tracked parity gaps;
-the panel does not substitute demo data or pretend those operations are available.
+interaction/visual acceptance is also pending. Background authorized deposits,
+fee history charts, wallet removal and cross-device fiat preference sync remain
+tracked parity gaps. No live funds or messages are used by the isolated fixtures.
+
+## Send, Request and deposit in chat
+
+The Money Send action selects a direct chat and an exact XMR amount plus optional
+note. It creates a separate Legacy 25-word claim wallet, durably stores its
+protected keys, and generates a fresh funding subaddress. The source wallet's
+native quote supplies the amount and fee for explicit confirmation. Funding state
+and hashes are retained before broadcast. Only an accepted broadcast queues the
+mobile v1 claim body into encrypted chat. Closing a review does not send anything.
+An uncertain broadcast is retained for inspection and never automatically retried.
+Payment links in the wallet menu can re-share the same funded wallet or open its
+deposit flow; this never funds another link. Scanning an uncertain retained link
+can establish observed funds before re-sharing. Main recovery words are never
+included in a link. Outbox and transport both refuse plaintext bearer bodies,
+including after the chat's encryption setting changes.
+
+Request reserves a fresh, persisted receiving subaddress, then sends the mobile
+`XMR payment request` body and standard `monero:` URI using normal chat policy.
+Native request cards prefill the requested destination/amount for actual native
+fee review. Requests to recorded local addresses have no Pay action.
+
+Claim cards implement the mobile v1 bearer URI and its deterministic Cake/manual
+restore compatibility section. Checksums, networks, duplicate fields, UTF-8,
+amount bounds and the appended restore details are validated before projecting a
+card. Invalid messages remain readable text. Deposit opens a separate wallet,
+checks its expected primary address and scans on its actor. Locked outputs show
+observed and spendable amounts while waiting. The selected Money wallet supplies
+a fresh destination, and a native full-sweep quote requires explicit amount/fee
+confirmation. Closing, locking or changing account stops the scan; payment review
+never authorizes an unattended future broadcast. Empty balance alone does not
+establish that a link was claimed; confirmed outgoing history is required.
+
+These are the existing mobile wire formats documented in `docs/protocols/MONERO.md`
+and its proposed XEPs `xep-monero-payment-messages.xml` and
+`xep-monero-bearer-wallet-links.xml` in the Android repository. No new namespace or
+claim of XMPP standardization is introduced.
+
+## Fiat value
+
+The account-local currency picker shows approximate CoinGecko XMR values using
+the same public simple-price endpoint as mobile. Only the currency code is sent;
+wallet identities, addresses and recovery material never enter price queries.
+Responses are bounded, HTTPS-only with no redirects, timestamp checked and cached
+for 15 minutes. Unavailable/stale rates are labeled; signing still uses exact XMR
+integer amounts, never a floating-point fiat conversion.
+
+## Reproducing isolated protocol checks
+
+`nix build --impure --file tests/wallet/wire.nix` runs the production parser and
+amount functions against public mobile address vectors, exact limits, Unicode
+notes, claim/restore roundtrips and tampered compatibility text. The native script
+`tests/wallet/native.py` additionally checks independent Legacy claim creation,
+restore identity/height, rejection of unscanned sweeps and preservation of existing
+keys. It requires the packaged helper, OpenSSL and an optional Bubblewrap path;
+all fixtures use a temporary private HOME. These checks do not prove funded
+cross-client settlement or visual acceptance.
 
 Sources: [pinned wallet API](https://codeberg.org/Monfluo/monero/src/commit/9c2e01c6599d11b6283cb4789b943eaa6c854e97/src/wallet/api),
 [public Monero recovery vector](https://codeberg.org/Monfluo/monero/src/commit/9c2e01c6599d11b6283cb4789b943eaa6c854e97/tests/functional_tests/wallet.py),

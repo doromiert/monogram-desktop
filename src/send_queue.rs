@@ -413,6 +413,7 @@ impl Ui {
                 }
             }
             for message in messages {
+                if message.requires_confidentiality()&&!mode.encrypted(){ui.fail_queued_selection(&owner,&peer,vec![message],"Claim links require end-to-end encryption. Enable encryption and retry the existing link.");continue;}
                 // A user may remove a queued message while the key check is running.
                 let Some(mut current) =
                     ui.store

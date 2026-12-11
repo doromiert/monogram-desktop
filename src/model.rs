@@ -127,6 +127,7 @@ impl Default for Message {
     }
 }
 impl Message {
+    pub fn requires_confidentiality(&self)->bool { self.text.contains("monogram-xmr:claim?") || self.text.contains("monero-wallet:?seed=") }
     pub fn reply_preview(&self) -> String {
         let preview = self.preview();
         // Leave visible truncation to the width-aware two-line widget.

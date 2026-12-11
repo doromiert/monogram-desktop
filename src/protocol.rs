@@ -1445,6 +1445,7 @@ impl Session {
                             let to=if payload.is("query","http://jabber.org/protocol/disco#info") {contacts.available_resource(&to).unwrap_or(to)} else {to};if let Some(root)=iq.start(to,kind,payload,reply){let id=root.attr("id").unwrap().to_string();if !send(&mut client,root).await{iq.fail(&id)}}
                         },
                         Some(Command::Send{peer,message,quote})=>{
+                            if message.requires_confidentiality()&&!message.mode().encrypted(){emit(BackendEvent::Failed{peer,id:message.wire_id,reason:"Claim links require end-to-end encryption. Nothing was sent.".into()});continue;}
                             if blocking.blocked(&peer){emit(BackendEvent::Failed{peer,id:message.wire_id,reason:"Unblock this address before sending messages".into()});continue}
                             if !online || message.unavailable || message.upload.is_some() || message.attachment.as_ref().is_some_and(|file|!file.valid_outgoing(message.encrypted)||message.poll.is_some()||message.action.is_some()){emit(BackendEvent::Failed{peer,id:message.wire_id,reason:if !online{"you are offline".into()}else if message.unavailable{"the message is unavailable".into()}else if message.upload.is_some(){"the attachment is still uploading".into()}else{"the attachment or message is not valid to send".into()}});continue}
                             if rooms.known(&peer) {

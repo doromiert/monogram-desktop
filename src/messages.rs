@@ -1050,7 +1050,9 @@ impl Ui {
                         "message-text"
                     };
                     let (display,rich,article)=&planned.formatting[index];
-                    if let Some(document)=article {
+                    if let Some(payment)=crate::monero_chat::card(self,&m){
+                        bubble.append(&payment);
+                    } else if let Some(document)=article {
                         bubble.append(&crate::formatting_ui::article_widget(&document,&meta));
                     } else {
                         let preview=self.link_preview_for_message(&m);

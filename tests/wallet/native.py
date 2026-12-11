@@ -73,9 +73,26 @@ with tempfile.TemporaryDirectory(prefix='monogram-wallet-',dir='/tmp') as tmp:
   assert 'error' not in restored,restored
   assert request('seed')['result']['seed']==polyseed
   assert 'error' not in request('close')
+  # Independent Legacy claim wallet: never reuse the main wallet seed or depend on a node.
+  created=request('create',path=str(root/'claim-wallet'),password=password,network=0,legacy=True,restore_height=12345)
+  assert 'error' not in created,created
+  claim_address=created['result']['address'];claim_seed=request('seed')['result']
+  protected=(root/'claim-wallet.keys').read_bytes()
+  assert request('create',path=str(root/'claim-wallet'),password=password,network=0,legacy=True,restore_height=12345).get('error')
+  assert (root/'claim-wallet.keys').read_bytes()==protected
+  assert 'error' not in request('open',path=str(root/'claim-wallet'),password=password,network=0,max_index=0,expected_address=claim_address)
+  assert claim_seed['polyseed'] is False and len(claim_seed['seed'].split())==25
+  assert claim_seed['seed']!=seed and claim_address!=expected
+  deposit=request('receive')['result']['address'];assert deposit!=claim_address
+  assert request('sweep',destination=expected).get('error')
+  assert 'error' not in request('close')
+  recovered=request('restore',path=str(root/'claim-restore'),password=password,network=0,seed=claim_seed['seed'],passphrase='',polyseed=False,restore_height=12345,expected_address=claim_address,max_index=1)
+  assert 'error' not in recovered,recovered
+  assert recovered['result']['address']==claim_address and recovered['result']['restore_height']==12345
+  assert 'error' not in request('close')
   raw=(root/'wallet.keys').read_bytes();assert seed.encode() not in raw and password.encode() not in raw
   assert (root/'wallet.keys').stat().st_mode & 0o077==0
-  print(json.dumps({'public_25_word_vector':True,'public_16_word_polyseed_vector':True,'exact_primary_address':True,'fresh_subaddresses_persist':True,'wrong_password_preserves_keys':True,'unscanned_spend_rejected':True,'commit_without_review_rejected':True,'untrusted_https_rejected_before_http':True,'encrypted_keys_private':True,'broadcasts':0}))
+  print(json.dumps({'public_25_word_vector':True,'public_16_word_polyseed_vector':True,'exact_primary_address':True,'fresh_subaddresses_persist':True,'wrong_password_preserves_keys':True,'unscanned_spend_rejected':True,'commit_without_review_rejected':True,'untrusted_https_rejected_before_http':True,'encrypted_keys_private':True,'existing_claim_keys_not_overwritten':True,'independent_legacy_claim_restore':True,'unscanned_sweep_rejected':True,'broadcasts':0}))
  finally:
   child.stdin.close()
   try:child.wait(timeout=10)

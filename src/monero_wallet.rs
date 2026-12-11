@@ -18,6 +18,15 @@ use std::{
 use zeroize::Zeroizing;
 pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Serialize, Deserialize)]
+pub struct ClaimInfo {
+    pub amount: u64,
+    pub peer: String,
+    pub note: String,
+    pub state: String,
+    #[serde(default)]
+    pub hashes: Vec<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
     pub name: String,
@@ -33,6 +42,8 @@ pub struct Record {
     pub node: String,
     #[serde(default)]
     pub needs_rescan: bool,
+    #[serde(default)]
+    pub claim: Option<ClaimInfo>,
 }
 #[derive(Clone, Default, Deserialize)]
 pub struct Snapshot {
@@ -176,8 +187,10 @@ pub fn records(store: &Store, owner: &str, network: &str) -> Vec<Record> {
             node: value["node"].as_str().unwrap_or("").into(),
             local: false,
             needs_rescan: false,
+            claim: None,
         });
     }
+    records.retain(|r| r.claim.is_none());
     records.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     records
 }
@@ -219,6 +232,7 @@ struct Session {
     output: BufReader<ChildStdout>,
     input: Arc<Mutex<ChildStdin>>,
     serial: u64,
+    _lock: fs::File,
 }
 impl Session {
     fn new(owner: &str, record: &Record) -> Result<Self> {
@@ -227,6 +241,21 @@ impl Session {
             .ok_or("The native Monero engine is not packaged.")?;
         let sandbox = option_env!("MONOGRAM_BWRAP").ok_or("The wallet sandbox is not packaged.")?;
         let directory = directory(owner, record);
+        private_directory(&directory)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(directory.join("session.lock"))
+            .map_err(|_| "Could not lock this wallet.")?;
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(
+                "This wallet is already open in another operation. Close it before reopening."
+                    .into(),
+            );
+        }
         let mut command = Command::new(sandbox);
         command
             .args([
@@ -271,6 +300,7 @@ impl Session {
             input,
             output,
             serial: 0,
+            _lock: lock,
         })
     }
     fn request(&mut self, mut command: Value, state: &Mutex<Status>) -> Result<Value> {
@@ -345,6 +375,10 @@ pub struct Controller {
     session: Mutex<Option<Session>>,
     input: Mutex<Option<Arc<Mutex<ChildStdin>>>>,
     cancelled: AtomicBool,
+    pub closed: AtomicBool,
+    pub auto_paused: AtomicBool,
+    pub review: AtomicBool,
+    pub auto_running: AtomicBool,
 }
 impl Controller {
     pub fn new(owner: &str, record: Record) -> Arc<Self> {
@@ -355,6 +389,10 @@ impl Controller {
             session: Mutex::new(None),
             input: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            auto_paused: AtomicBool::new(false),
+            review: AtomicBool::new(false),
+            auto_running: AtomicBool::new(false),
         })
     }
     pub fn stop(&self) {
@@ -370,6 +408,8 @@ impl Controller {
         }
     }
     pub fn shutdown(self: &Arc<Self>) {
+        self.closed.store(true, Ordering::Release);
+        self.auto_paused.store(true, Ordering::Release);
         self.stop();
         let this = self.clone();
         gio::spawn_blocking(move || {
@@ -383,10 +423,16 @@ impl Controller {
         });
     }
     pub fn status(&self) -> Status {
+        if self.closed.load(Ordering::Acquire) {
+            return Status {
+                message: "Wallet locked.".into(),
+                ..Default::default()
+            };
+        }
         self.status.lock().unwrap().clone()
     }
     pub fn is_open(&self) -> bool {
-        self.status.lock().unwrap().snapshot.is_some()
+        !self.closed.load(Ordering::Acquire) && self.status.lock().unwrap().snapshot.is_some()
     }
     fn start_status(&self, message: &str, scanning: bool) {
         let mut s = self.status.lock().unwrap();
@@ -411,15 +457,21 @@ impl Controller {
                 } else if s.snapshot.as_ref().is_some_and(|s| s.scanned) {
                     "Wallet is up to date.".into()
                 } else {
-                    "Unlocked. Scan to update your balance and enable sending.".into()
+                    "Unlocked. Updating your wallet…".into()
                 };
             }
         }
     }
     pub async fn request(self: &Arc<Self>, command: Value, message: &str) -> Result<Value> {
-        if command["op"] == "prepare" && !self.status.lock().unwrap().pending.is_empty() {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("This wallet was locked. Reopen it before continuing.".into());
+        }
+        if (command["op"] == "prepare" || command["op"] == "sweep")
+            && !self.status.lock().unwrap().pending.is_empty()
+        {
             return Err("A previous broadcast is uncertain. Scan to confirm its transaction before preparing another payment.".into());
         }
+        let operation = command["op"].as_str().unwrap_or("").to_owned();
         self.start_status(message, false);
         let this = self.clone();
         let result=gio::spawn_blocking(move||{
@@ -434,10 +486,21 @@ impl Controller {
             if command["op"]=="commit"&&this.cancelled.load(Ordering::Acquire){return Ok(json!({"status":"not_sent","reason":"wallet_locked"}));}
             guard.as_mut().ok_or("Unlock a wallet first.")?.request(command,&this.status)
         }).await.map_err(|_|"Wallet worker stopped.".to_string()).and_then(|r|r);
+        if matches!(operation.as_str(), "prepare" | "sweep") && result.is_ok() {
+            self.review.store(true, Ordering::Release);
+        }
+        if matches!(operation.as_str(), "commit" | "cancel") {
+            self.review.store(false, Ordering::Release);
+        }
         self.finish(&result);
         result
     }
     pub async fn open(self: &Arc<Self>, settings: Settings) -> Result<Value> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("This wallet session was closed. Unlock a new session.".into());
+        }
+        self.cancelled.store(false, Ordering::Release);
+        self.auto_paused.store(false, Ordering::Release);
         self.start_status("Unlocking wallet…", false);
         let this = self.clone();
         let result=async {
@@ -484,6 +547,18 @@ impl Controller {
         passphrase: Zeroizing<String>,
         height: u64,
     ) -> Result<Arc<Self>> {
+        Self::create_kind(owner, name, settings, seed, passphrase, height, None, None).await
+    }
+    async fn create_kind(
+        owner: &str,
+        name: &str,
+        settings: Settings,
+        seed: Option<Zeroizing<String>>,
+        passphrase: Zeroizing<String>,
+        height: u64,
+        claim: Option<ClaimInfo>,
+        expected: Option<String>,
+    ) -> Result<Arc<Self>> {
         crate::monero_settings::validate(&settings).map_err(String::from)?;
         network(&settings.network)?;
         let name = name.trim();
@@ -496,7 +571,10 @@ impl Controller {
         use zeroize::Zeroize;
         random.zeroize();
         let record = Record {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: expected
+                .as_ref()
+                .map(|a| hash(&format!("{}:{}", settings.network, a)))
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             name: name.into(),
             network: settings.network.clone(),
             address: String::new(),
@@ -505,6 +583,7 @@ impl Controller {
             node: settings.daemon.clone(),
             local: true,
             needs_rescan: false,
+            claim,
         };
         credentials::save_service(owner, &service(&record), password.clone())
             .await
@@ -521,6 +600,8 @@ impl Controller {
         let result=gio::spawn_blocking(move||{
    let mut record=worker.record.lock().unwrap().clone();private_directory(&directory(&worker.owner,&record))?;save_record(&worker.owner,&record)?;
    let mut session=Session::new(&worker.owner,&record)?;let mut command=json!({"op":if seed.is_some(){"restore"}else{"create"},"path":path(&worker.owner,&record),"password":password.as_str(),"network":network(&record.network)?,"node":settings.daemon,"username":settings.username,"node_password":node_password.as_str(),"restore_height":height});
+   if record.claim.is_some(){command["legacy"]=true.into();}
+   if let Some(expected)=expected{command["expected_address"]=expected.into();}
    if let Some(seed)=seed{let count=seed.split_whitespace().count();if count!=16&&count!=25{return Err("Use 16 Polyseed or 25 Monero recovery words.".into());}command["seed"]=seed.as_str().into();command["passphrase"]=passphrase.as_str().into();command["polyseed"]=(count==16).into();}
    let value=session.request(command,&worker.status)?;update_record(&mut record,&value);save_record(&worker.owner,&record)?;*worker.record.lock().unwrap()=record;
    *worker.input.lock().unwrap()=Some(session.input.clone());*worker.session.lock().unwrap()=Some(session);Ok(value)
@@ -531,6 +612,12 @@ impl Controller {
         Ok(this)
     }
     pub async fn scan(self: &Arc<Self>, settings: Settings) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("This wallet was locked.".into());
+        }
+        if self.review.load(Ordering::Acquire) {
+            return Err("Finish the current payment review first.".into());
+        }
         crate::monero_settings::validate(&settings).map_err(String::from)?;
         let password = credentials::load_service(
             &self.owner,
@@ -541,15 +628,12 @@ impl Controller {
         .unwrap_or_else(|| Zeroizing::new(String::new()));
         self.cancelled.store(false, Ordering::Release);
         self.start_status("Connecting to Monero node…", true);
-        if let Some(snapshot) = self.status.lock().unwrap().snapshot.as_mut() {
-            snapshot.scanned = false;
-        }
         let this = self.clone();
         let result=gio::spawn_blocking(move||{
    let mut guard=this.session.lock().unwrap();let session=guard.as_mut().ok_or("Unlock a wallet first.")?;
    session.request(json!({"op":"connect","node":settings.daemon,"username":settings.username,"node_password":password.as_str()}),&this.status)?;
    let mut rescan=this.record.lock().unwrap().needs_rescan;
-   loop{if this.cancelled.load(Ordering::Acquire){return Ok(json!({"stopped":true}));}
+   loop{if this.closed.load(Ordering::Acquire)||this.cancelled.load(Ordering::Acquire){return Ok(json!({"stopped":true}));}
     this.status.lock().unwrap().message="Scanning blockchain…".into();let value=session.request(json!({"op":"scan","rescan":rescan}),&this.status)?;
     if value["rescan_started"]==true{let mut record=this.record.lock().unwrap();record.needs_rescan=false;save_record(&this.owner,&record)?;rescan=false;}
     if let Ok(snapshot)=serde_json::from_value::<Snapshot>(value.clone()){let mut s=this.status.lock().unwrap();s.height=snapshot.height;s.target=snapshot.target;s.snapshot=Some(snapshot);}
@@ -585,10 +669,18 @@ impl Controller {
         let maximum = value["max_index"]
             .as_u64()
             .ok_or("Missing receiving address index.")?;
+        let address_copy = address.clone();
         gio::spawn_blocking(move || {
             let mut record = this.record.lock().unwrap();
             record.max_index = record.max_index.max(maximum);
-            save_record(&this.owner, &record)
+            save_record(&this.owner, &record)?;
+            let store = Store::open(false).map_err(|_| "Could not record receiving address.")?;
+            store
+                .set_pref(
+                    &format!("monero-receiving:{}:{}", this.owner, address_copy),
+                    "true",
+                )
+                .map_err(|_| "Could not record receiving address.".to_owned())
         })
         .await
         .map_err(|_| "Could not save receiving address metadata.")??;
@@ -600,6 +692,9 @@ impl Controller {
             return Ok(());
         };
         let record = self.record.lock().unwrap().clone();
+        if record.claim.is_some() {
+            return Ok(());
+        }
         let owner = self.owner.clone();
         let password = credentials::load_service(&owner, &service(&record))
             .await
@@ -618,6 +713,124 @@ impl Controller {
             let value=json!({"name":record.name,"network":record.network,"address":record.address,"keys":B64.encode(&bytes),"password":password.as_str(),"height":record.restore_height,"max_index":record.max_index,"node":record.node});
             lan_sync::publish_json(&mesh,"wallet",&owner,&record.address,value)
         }).await.map_err(|_|"Wallet sync worker stopped.".to_string())?
+    }
+    pub async fn create_claim(
+        self: &Arc<Self>,
+        config: Settings,
+        amount: u64,
+        peer: String,
+        note: String,
+    ) -> Result<Arc<Self>> {
+        let height = self
+            .status()
+            .snapshot
+            .filter(|s| s.scanned)
+            .ok_or("Unlock and sync your wallet first.")?
+            .height
+            .saturating_sub(20);
+        let info = ClaimInfo {
+            amount,
+            peer,
+            note: crate::monero_payment::note(&note)?,
+            state: "unfunded".into(),
+            hashes: vec![],
+        };
+        Self::create_kind(
+            &self.owner,
+            "Payment link",
+            config,
+            None,
+            Zeroizing::new(String::new()),
+            height,
+            Some(info),
+            None,
+        )
+        .await
+    }
+    pub async fn restore_claim(
+        owner: &str,
+        config: Settings,
+        claim: crate::monero_payment::Claim,
+    ) -> Result<Arc<Self>> {
+        if claim.payment.network != config.network {
+            return Err("This link uses a different Monero network.".into());
+        }
+        let address = claim.payment.address.clone();
+        let claim_id = claim.id();
+        let network = config.network.clone();
+        let owner_copy = owner.to_owned();
+        let existing = gio::spawn_blocking(move || {
+            let store = Store::open(false).map_err(|_| "Could not read payment links.")?;
+            Ok::<_, String>(
+                claim_records(&store, &owner_copy, &network)
+                    .into_iter()
+                    .find(|r| r.address == address || r.id == claim_id),
+            )
+        })
+        .await
+        .map_err(|_| "Payment link worker stopped.")??;
+        if let Some(mut record) = existing {
+            if record.address.is_empty() {
+                record.address = claim.payment.address.clone();
+            }
+            let wallet = Self::new(owner, record);
+            wallet.open(config).await?;
+            return Ok(wallet);
+        }
+        let info = ClaimInfo {
+            amount: claim.payment.amount.ok_or("Link amount missing.")?,
+            peer: String::new(),
+            note: claim.payment.note,
+            state: "received".into(),
+            hashes: vec![],
+        };
+        Self::create_kind(
+            owner,
+            "Received payment link",
+            config,
+            Some(claim.seed),
+            Zeroizing::new(String::new()),
+            claim.height,
+            Some(info),
+            Some(claim.payment.address),
+        )
+        .await
+    }
+    pub async fn claim_state(self: &Arc<Self>, state: &str, hashes: Vec<String>) -> Result<()> {
+        let this = self.clone();
+        let state = state.to_owned();
+        gio::spawn_blocking(move || {
+            let mut record = this.record.lock().unwrap();
+            let info = record.claim.as_mut().ok_or("Not a payment link.")?;
+            info.state = state;
+            info.hashes = hashes;
+            save_record(&this.owner, &record)
+        })
+        .await
+        .map_err(|_| "Could not save payment link status.")?
+    }
+    pub async fn claim_body(self: &Arc<Self>) -> Result<Zeroizing<String>> {
+        let record = self.record.lock().unwrap().clone();
+        let info = record.claim.ok_or("Not a payment link.")?;
+        if info.state != "broadcast" && info.state != "received" {
+            return Err("Funding must be confirmed before sharing this link. Inspect its saved transaction IDs first.".into());
+        }
+        let mut value = self
+            .request(json!({"op":"seed"}), "Opening retained payment link…")
+            .await?;
+        if value["polyseed"] == true {
+            return Err("Claim links require Legacy recovery words.".into());
+        }
+        let seed = match value["seed"].take() {
+            Value::String(s) => Zeroizing::new(s),
+            _ => return Err("Claim recovery words unavailable.".into()),
+        };
+        crate::monero_payment::Claim::new(
+            crate::monero_payment::Payment::new(&record.address, Some(info.amount), "")?,
+            record.restore_height,
+            seed,
+        )?
+        .body(&info.note)
     }
     pub async fn commit(self: &Arc<Self>, quote: Value) -> Result<Value> {
         let record = self.record.lock().unwrap().clone();
@@ -762,4 +975,16 @@ fn durable_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     fs::File::open(path.parent().unwrap())
         .and_then(|d| d.sync_all())
         .map_err(|_| "Could not sync payment journal. Nothing was sent.".into())
+}
+
+pub fn claim_records(store: &Store, owner: &str, network: &str) -> Vec<Record> {
+    let mut out: Vec<Record> = lan_sync::public_records(store, &prefix(owner))
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .filter(|r: &Record| {
+            r.network == network && r.claim.is_some() && validate_record(owner, r).is_ok()
+        })
+        .collect();
+    out.sort_by(|a, b| b.id.cmp(&a.id));
+    out
 }
