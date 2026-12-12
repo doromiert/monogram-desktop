@@ -395,13 +395,65 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private GTK display and D-Bus"]
+    fn resizing_with_media_open_keeps_compact_navigation() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.CompactResizeTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(crate::widgets::asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        let context = glib::MainContext::default();
+        let settle = || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(450) {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        settle();
+        ui.toggle_media();
+        let mira = ui
+            .state
+            .borrow()
+            .chats
+            .iter()
+            .find(|c| c.name == "Mira")
+            .unwrap()
+            .id
+            .clone();
+        ui.select_chat(&mira);
+        let resize = crate::resize_probe::ResizeProbe::new(&ui.window);
+        for width in [1920, 960, 460, 1380] {
+            resize.resize_to(width, 720);
+            settle();
+            assert_eq!(ui.split.is_collapsed(), width < 760);
+            assert_eq!(ui.utility.is_collapsed(), width < 1240);
+            if width == 460 {
+                assert!(ui.toast.measure(gtk::Orientation::Horizontal, -1).0 <= ui.window.width());
+            }
+        }
+        resize.verify(4);
+        ui.window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
     fn archive_burst_keeps_the_main_loop_moving() {
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramDesktop.ArchiveBurstFixture")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
-        let ui = Ui::new(&app, true);
+        let (startup, root) = Startup::disk_fixture();
+        let ui = Ui::from_startup(true, Ui::new_window(&app), startup);
         let owner = "owner@fixture.invalid";
         let peer = "archive@fixture.invalid";
         let active = "reading@fixture.invalid";
@@ -463,13 +515,17 @@ mod tests {
         }
         let mut gap = Duration::ZERO;
         let mut first = None;
+        let resize = crate::resize_probe::ResizeProbe::new(&ui.window);
         let target = format!("archive-{:04}", count - 1);
         loop {
             let before = Instant::now();
             context.iteration(false);
             gap = gap.max(before.elapsed());
             if let Some(latest) = ui.state.borrow().chats[index].latest.as_ref() {
-                first.get_or_insert_with(|| start.elapsed());
+                if first.is_none() {
+                    first = Some(start.elapsed());
+                    resize.resize_to(810, 550);
+                }
                 if latest.id == target {
                     break;
                 }
@@ -481,19 +537,93 @@ mod tests {
             "Archive burst: {count} in {:?}, first={first:?}, longest iteration={gap:?}",
             start.elapsed()
         );
+        resize.verify(1);
         assert!(first.unwrap() < Duration::from_millis(400));
         assert!(gap < Duration::from_millis(400));
         assert_eq!(ui.store.history(owner, peer, None, 1000).len(), count);
         assert!(ui.state.borrow().chats[index].messages.is_empty());
         assert_eq!(ui.state.borrow().current().jid, active);
+        // Keep accepting archive events during an independent write. The
+        // window must still paint, and none of these rows may be lost.
+        let writer = rusqlite::Connection::open(root.join("history.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let blocked = Instant::now();
+        let mut worst = Duration::ZERO;
+        let mut second_requested = false;
+        for n in count..count + 10 {
+            ui.event_tx
+                .send((generation, owner.into(), message(n)))
+                .unwrap();
+        }
+        resize.resize_to(1100, 660);
+        while blocked.elapsed() < Duration::from_millis(750) {
+            let before = Instant::now();
+            context.iteration(false);
+            worst = worst.max(before.elapsed());
+            if !second_requested
+                && resize.painted() == 2
+                && blocked.elapsed() > Duration::from_millis(150)
+            {
+                second_requested = true;
+                resize.resize_to(830, 590);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            ui.deferred_history
+                .borrow()
+                .as_ref()
+                .is_some_and(|held| held.progress.is_some())
+        );
+        assert_eq!(resize.painted(), 3);
+        assert_eq!(ui.store.history(owner, peer, None, 1000).len(), count);
+        let timeout: u32 = ui
+            .store
+            .db
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 250);
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        let target = format!("archive-{:04}", count + 9);
+        while ui.state.borrow().chats[index].latest.as_ref().unwrap().id != target {
+            assert!(blocked.elapsed() < Duration::from_secs(8));
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stored = ui.store.history(owner, peer, None, 1000);
+        eprintln!(
+            "Busy archive: longest iteration={worst:?}, stored={}",
+            stored.len()
+        );
+        resize.verify(3);
+        assert_eq!(stored.len(), count + 10);
+        assert!(ui.deferred_history.borrow().is_none());
+        assert!(worst < Duration::from_millis(400));
+        // A pending event belongs to the old connection even if the next
+        // connection uses the same account. It must not block a new one.
+        let writer = rusqlite::Connection::open(root.join("history.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        ui.event_tx
+            .send((generation, owner.into(), message(count + 10)))
+            .unwrap();
+        assert!(!ui.drain_backend_slice());
+        assert!(ui.deferred_history.borrow().is_some());
+        ui.generation.set(generation + 1);
+        assert!(!ui.drain_backend_slice());
+        assert!(ui.deferred_history.borrow().is_none());
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert_eq!(ui.store.history(owner, peer, None, 1000).len(), count + 10);
         ui.window.close();
+        drop(resize);
+        drop(ui);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     #[ignore = "requires a private GTK display and D-Bus"]
     fn switching_while_a_writer_is_busy_keeps_the_latest_selection_and_draft() {
-        use std::os::unix::fs::DirBuilderExt;
-
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramDesktop.BusyFixture")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -503,30 +633,8 @@ mod tests {
         let a = "first@fixture.invalid";
         let b = "second@fixture.invalid";
         let c = "third@fixture.invalid";
-        // Start from the in-memory fixture, never a user's database.
-        let mut startup = Startup::load(true).unwrap();
-        let root = std::env::temp_dir().join(format!("monogram-busy-{}", crate::model::new_id()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
+        let (mut startup, root) = Startup::disk_fixture();
         let path = root.join("history.sqlite3");
-        startup
-            .store
-            .db
-            .execute("VACUUM INTO ?", [path.to_str().unwrap()])
-            .unwrap();
-        startup.store.db = rusqlite::Connection::open(&path).unwrap();
-        startup
-            .store
-            .db
-            .pragma_update(None, "journal_mode", "WAL")
-            .unwrap();
-        startup
-            .store
-            .db
-            .busy_timeout(Duration::from_millis(250))
-            .unwrap();
         startup
             .store
             .save_account(&Account {
@@ -641,5 +749,124 @@ mod tests {
             .unwrap();
         assert_eq!(row.title().as_str(), "person-1499@fixture.invalid");
         ui.window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn roster_import_repaints_while_contacts_are_arriving() {
+        use crate::contact_access::{Item, RosterUpdate};
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.RosterResizeTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let owner = "owner@fixture.invalid";
+        let (mut startup, root) = Startup::disk_fixture();
+        startup
+            .store
+            .save_account(&Account {
+                jid: owner.into(),
+                host: String::new(),
+                port: 5222,
+                direct_tls: false,
+            })
+            .unwrap();
+        let mut state = State::live(owner, vec![]);
+        let peer = "remember@fixture.invalid";
+        state.chat_for(peer).contact = true;
+        state.active = peer.into();
+        state.current_mut().draft = "Keep this draft".into();
+        startup.store.save(&state).unwrap();
+        startup.state = state;
+        let ui = Ui::from_startup(true, Ui::new_window(&app), startup);
+        ui.window.set_default_size(1100, 720);
+        ui.window.present();
+        let context = glib::MainContext::default();
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(300) {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let resize = crate::resize_probe::ResizeProbe::new(&ui.window);
+        // Simulate a writer whose metadata is newer than the visible chat.
+        let mut newer = ui.state.borrow().current().clone();
+        newer.draft = "Newer draft on disk".into();
+        newer.unread = 27;
+        ui.store.save_chat_metadata(owner, &newer).unwrap();
+        let count = 6000;
+        let update = RosterUpdate {
+            full: true,
+            items: (0..count)
+                .map(|i| Item {
+                    jid: format!("peer{i}@fixture.invalid"),
+                    name: format!("Contact {i}"),
+                    subscription: "both".into(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let start = Instant::now();
+        resize.resize_to(810, 570);
+        ui.backend_event(
+            ui.generation.get(),
+            owner,
+            BackendEvent::Roster(update.clone()),
+        );
+        let initial = start.elapsed();
+        while resize.painted() < 1 && start.elapsed() < Duration::from_secs(8) {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let second = Instant::now();
+        resize.resize_to(1120, 740);
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::Roster(update));
+        let replay = second.elapsed();
+        while resize.painted() < 2 && second.elapsed() < Duration::from_secs(8) {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("Roster {count}: first event={initial:?}, repeated event={replay:?}");
+        resize.verify(2);
+        let state = ui.state.borrow();
+        assert_eq!(state.chats.len(), count + 2);
+        assert!(state.chats.last().unwrap().contact);
+        assert!(!state.current().contact);
+        assert_eq!(state.current().draft, "Keep this draft");
+        let read_back = |chat: &Chat| {
+            let row: String = ui
+                .store
+                .db
+                .query_row(
+                    "SELECT body FROM chats WHERE account=? AND peer=?",
+                    [owner, chat.jid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Chat>(&row).unwrap()
+        };
+        let fresh = state.chats.last().unwrap();
+        assert_eq!(
+            serde_json::to_value(read_back(fresh)).unwrap(),
+            serde_json::to_value(fresh).unwrap(),
+        );
+        let previous = read_back(state.current());
+        assert!(!previous.contact);
+        assert_eq!(previous.draft, newer.draft);
+        assert_eq!(previous.unread, newer.unread);
+        drop(state);
+        let stored: i64 = ui
+            .store
+            .db
+            .query_row(
+                "SELECT count(*) FROM chats WHERE account=? AND json_extract(body, '$.contact')=1",
+                [owner],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, count as i64);
+        ui.window.close();
+        drop(resize);
+        drop(ui);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

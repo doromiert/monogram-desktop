@@ -1,5 +1,50 @@
 # Performance investigations
 
+## Resizing while loading desktop data — 2026-12-12
+
+These are native GTK tests on a private Xvfb display with Cairo, a private
+session bus and synthetic local accounts. The machine had a Ryzen 9 7900.
+The toolchain matches the desktop investigation below. No real account or
+Wayland compositor was used. The tests time a paint at the requested size.
+Changing only the outer window dimensions does not satisfy the check.
+
+- Switch accounts on a worker connection. Show progress immediately and
+  retain the current session until the new history is ready. A cancelled
+  switch or a result from a previous connection cannot replace the view.
+- Index the existing chats once during a full roster import. Save changed
+  contacts in one transaction. For existing rows only update the roster's
+  name and contact flag, preserving newer local drafts and unread counts.
+- Before applying incoming history, check for a SQLite writer without
+  waiting. During contention retain the head event, keep subsequent events
+  in channel order and retry on the existing 30 ms poll. Show progress after
+  150 ms. On reconnect discard events from the previous generation. Another
+  writer can still acquire the lock between this check and the actual
+  transaction, which keeps its normal error handling.
+
+Three runs used the unoptimized native test binary. The same 6,000-contact
+test previously took 235 ms on first import and 224 ms for an identical
+update. It took 23–38 ms and 4–6 ms after the change. The test
+compares a new contact after deserialization with the model and checks that
+an independently saved draft and unread count survive.
+
+| Action during loading | Slowest resize paint across three runs |
+| --- | ---: |
+| Switch account with a writer held for 700 ms, then cancel | 50.0 ms |
+| Import 6,000 contacts and repeat the same update | 73.1 ms |
+| Load 500 archive rows, then receive ten more during a 750 ms lock | 34.3 ms |
+| Scroll and resize four times through a long conversation with 140 unread messages | 111.4 ms |
+
+With the lock held, the previous handler spent 253 ms in one event and
+reported a failed save. The new handler's longest main-loop iteration
+during contention was 9.1 ms. The fixture verified all 510 rows on disk,
+restoration of the normal SQLite timeout and rejection of an old event
+after a connection change.
+
+The native probes are part of the desktop Nix checks. Run each ignored GTK
+test in its own process. `tests/startup_responsiveness.py` additionally
+checks the actual pixels in the loading window at four different sizes
+while another connection owns the database writer lock.
+
 ## Desktop startup, navigation and history — 2026-12-12
 
 Measurements used the desktop release build, private HOME/XDG directories, a

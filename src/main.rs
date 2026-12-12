@@ -88,6 +88,8 @@ mod profile_ui;
 mod pq_security_ui;
 mod read_markers;
 mod read_state;
+#[cfg(test)]
+mod resize_probe;
 mod request_logic;
 #[allow(dead_code)] // Reached from the editor dialog in the next authoring step.
 mod media_author_run;

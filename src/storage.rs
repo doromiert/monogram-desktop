@@ -259,6 +259,45 @@ impl Store {
         self.set_pref(&key, &folders.to_string())
     }
 
+    /// Roster pushes only own two fields. In particular, a more recent draft
+    /// or unread count may already be on disk when the roster arrives.
+    pub(crate) fn save_roster(
+        &self,
+        state: &State,
+        first_new: usize,
+        changed: &[usize],
+    ) -> rusqlite::Result<()> {
+        if state.account.is_empty() || changed.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        {
+            // Fresh roster entries have Chat's serde defaults except for
+            // the fields set by insert_chat and apply_roster. Existing
+            // conversations need their full metadata if their row is missing.
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO chats(account,peer,body) VALUES (
+                    ?1,?2,coalesce(?7,json_object('id',?2,'jid',?2,'name',?3,
+                    'contact',json(?4),'color',?5,'notifications',?6)))
+                 ON CONFLICT(account,peer) DO UPDATE SET
+                    body=json_set(chats.body,'$.name',?3,'$.contact',json(?4))",
+            )?;
+            // A new account starts with a synthetic Saved Messages chat.
+            // Persist it ahead of the first batch, preserving the row order.
+            let saved = (first_new == 1 && state.chats[0].id == "saved"
+                && !changed.contains(&0)).then_some(0);
+            for index in saved.into_iter().chain(changed.iter().copied()) {
+                let chat = &state.chats[index];
+                let existing = (index < first_new).then(|| serde_json::to_string(chat).unwrap());
+                upsert.execute(params![
+                    state.account, chat.jid, chat.name, if chat.contact { "true" } else { "false" },
+                    chat.color, chat.notifications, existing,
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
     pub(crate) fn save_chat_headers(&self, state: &State) -> rusqlite::Result<()> {
         if state.account.is_empty() {
             return Ok(());
@@ -286,13 +325,34 @@ impl Store {
         Ok(())
     }
 
+    fn without_busy_wait<T>(&self, work: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        self.db.busy_timeout(std::time::Duration::ZERO)?;
+        let result = work();
+        self.db.busy_timeout(INTERACTIVE_TIMEOUT)?;
+        result
+    }
+
     /// Avoid spending an interactive timeout for each pending draft while
     /// another connection owns the writer lock. The caller retries on GTK.
     pub(crate) fn try_save_navigation(&self, state: &State) -> rusqlite::Result<()> {
-        self.db.busy_timeout(std::time::Duration::ZERO)?;
-        let result = self.save_active_chat(state);
-        self.db.busy_timeout(INTERACTIVE_TIMEOUT)?;
-        result
+        self.without_busy_wait(|| self.save_active_chat(state))
+    }
+
+    /// Check once per incoming batch, before mutating the in-memory timeline.
+    /// This is a contention hint, not a reservation. The real transactions
+    /// retain their normal timeout and error handling if another writer races.
+    pub(crate) fn history_writer_busy(&self) -> bool {
+        if self.db.path().is_none_or(str::is_empty) {
+            return false;
+        }
+        let probe = self.without_busy_wait(|| {
+            rusqlite::Transaction::new_unchecked(
+                &self.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?.rollback()
+        });
+        matches!(probe.err().and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
     }
 
     /// Switching a viewport never writes the messages it happened to display.

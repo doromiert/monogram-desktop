@@ -585,18 +585,70 @@ impl State {
         out.into_iter().map(|(_, index)| index).collect()
     }
     pub fn chat_for(&mut self, peer: &str) -> &mut Chat {
-        if !self.chats.iter().any(|c| c.jid == peer) {
-            self.chats.push(Chat {
-                id: peer.into(),
-                jid: peer.into(),
-                name: peer.into(),
-                color: "blue".into(),
-                subtitle: String::new(),
-                notifications: "all".into(),
-                ..Default::default()
-            })
+        let index = self.chats.iter().position(|c| c.jid == peer)
+            .unwrap_or_else(|| self.insert_chat(peer));
+        &mut self.chats[index]
+    }
+
+    fn insert_chat(&mut self, peer: &str) -> usize {
+        let index = self.chats.len();
+        self.chats.push(Chat {
+            id: peer.into(),
+            jid: peer.into(),
+            name: peer.into(),
+            color: "blue".into(),
+            notifications: "all".into(),
+            ..Default::default()
+        });
+        index
+    }
+
+    /// Keep server order and avoid scanning every conversation for each
+    /// incoming contact. A full roster also clears contacts it omits.
+    pub(crate) fn apply_roster(
+        &mut self,
+        update: crate::contact_access::RosterUpdate,
+    ) -> (Vec<usize>, Vec<String>) {
+        let before = self.chats.len();
+        let mut positions = (update.items.len() > 1).then(|| {
+            self.chats.iter().enumerate().map(|(i, c)| (c.jid.clone(), i))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let mut listed = update.full.then(|| vec![false; before]);
+        let mut changed = Vec::new();
+        let mut resolved = Vec::new();
+        for item in update.items {
+            let index = if let Some(positions) = &mut positions {
+                *positions.entry(item.jid.clone()).or_insert_with(|| self.insert_chat(&item.jid))
+            } else {
+                self.chats.iter().position(|c| c.jid == item.jid)
+                    .unwrap_or_else(|| self.insert_chat(&item.jid))
+            };
+            if let Some(flag) = listed.as_mut().and_then(|seen| seen.get_mut(index)) {
+                *flag = true;
+            }
+            let chat = &mut self.chats[index];
+            let contact = item.subscription != "remove" && !chat.group && chat.jid != self.account;
+            let rename = !item.name.is_empty() && chat.name != item.name;
+            if index >= before || rename || chat.contact != contact {
+                if rename { chat.name = item.name; }
+                chat.contact = contact;
+                changed.push(index);
+            }
+            if matches!(item.subscription.as_str(), "from" | "both") {
+                resolved.push(item.jid);
+            }
         }
-        self.chats.iter_mut().find(|c| c.jid == peer).unwrap()
+        if let Some(listed) = listed {
+            for (index, present) in listed.into_iter().enumerate() {
+                let chat = &mut self.chats[index];
+                if !present && !chat.group && chat.contact {
+                    chat.contact = false;
+                    changed.push(index);
+                }
+            }
+        }
+        (changed, resolved)
     }
     pub fn message(&self, id: &str) -> Option<&Message> {
         self.current().messages.iter().find(|m| m.id == id)
@@ -678,6 +730,49 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn roster_deltas_keep_contact_order_groups_and_omitted_peers() {
+        use crate::contact_access::{Item, RosterUpdate};
+        let owner = "owner@fixture.invalid";
+        let a = "alice@fixture.invalid";
+        let b = "bob@fixture.invalid";
+        let room = "group@fixture.invalid";
+        let mut state = State::live(owner, vec![]);
+        state.chat_for(a).contact = true;
+        state.chat_for(a).name = "Alice".into();
+        state.chat_for(room).group = true;
+        let item = |jid: &str, name: &str, subscription: &str| Item {
+            jid: jid.into(), name: name.into(), subscription: subscription.into(),
+            ..Default::default()
+        };
+        let update = RosterUpdate {
+            full: false,
+            items: vec![item(b, "Bob", "both"), item(b, "", "to"), item(owner, "", "both")],
+        };
+        let (_, accepted) = state.apply_roster(update.clone());
+        assert_eq!(accepted, [b, owner]);
+        assert_eq!(state.chats.len(), 4);
+        assert!(state.chat_for(a).contact);
+        assert!(state.chat_for(b).contact);
+        assert!(!state.chat_for(owner).contact);
+        assert!(state.apply_roster(update).0.is_empty());
+        let full = RosterUpdate {
+            full: true,
+            items: vec![item(b, "", "both"), item(room, "", "to")],
+        };
+        assert_eq!(state.apply_roster(full.clone()).0, [1]);
+        assert!(state.apply_roster(full).0.is_empty());
+        assert!(!state.chat_for(a).contact);
+        assert_eq!(state.chat_for(a).name, "Alice");
+        assert!(!state.chat_for(room).contact);
+        assert_eq!(state.chat_for(b).name, "Bob");
+        state.apply_roster(RosterUpdate {
+            full: false, items: vec![item(b, "", "remove")],
+        });
+        assert!(!state.chat_for(b).contact);
+        assert_eq!(state.chats.iter().map(|c| c.jid.as_str()).collect::<Vec<_>>(), [owner, a, room, b]);
+    }
+
     #[test]
     fn folder_visible_reordering_preserves_hidden_all_position() {
         let mut state = State::demo();

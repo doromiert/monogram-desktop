@@ -914,6 +914,7 @@ impl Ui {
             let weak = Rc::downgrade(self);
             row.connect_activated(move |_| {
                 if let Some(ui) = weak.upgrade() {
+                    ui.cancel_account_load();
                     ui.save_draft();
                     let owner = ui.state.borrow().account.clone();
                     let _ = ui.store.set_pref(&format!("auto-connect:{owner}"), "false");
@@ -995,13 +996,24 @@ impl Ui {
         let connect = gtk::Button::with_label("Connect");
         connect.add_css_class("suggested-action");
         header.pack_end(&connect);
+        let progress = gtk::Spinner::new();
+        progress.set_visible(false);
+        progress.update_property(&[gtk::accessible::Property::Label("Loading conversations")]);
+        header.pack_end(&progress);
         d.set_default_widget(Some(&connect));
         crate::keepassxc_ui::attach(&page, &d, &jid, &password);
         d.set_focus(Some(&jid));
         jid.set_activates_default(true);
         password.set_activates_default(true);
         let p = password.clone();
-        d.connect_closed(move |_| p.set_text(""));
+        let cancel = gio::Cancellable::new();
+        d.connect_closed({
+            let cancel = cancel.clone();
+            move |_| {
+                cancel.cancel();
+                p.set_text("");
+            }
+        });
         let p = port.clone();
         direct.connect_active_notify(move |row| {
             p.set_text(if row.is_active() { "5223" } else { "5222" })
@@ -1020,7 +1032,7 @@ impl Ui {
         });
         connect.set_sensitive(false);
         let weak = Rc::downgrade(self);
-        connect.connect_clicked(move |_| {
+        connect.connect_clicked(move |button| {
             let Some(ui) = weak.upgrade() else { return };
             let address = match protocol::bare(jid.text().as_str()) {
                 Ok(j) => j,
@@ -1042,17 +1054,35 @@ impl Ui {
                 error.set_text("Port must be between 1 and 65535");
                 return;
             }
+            let config = Account {
+                jid: address,
+                host: server,
+                port,
+                direct_tls: direct.is_active(),
+            };
             let secret = password.text().to_string();
             password.set_text("");
-            ui.connect_account(
-                Account {
-                    jid: address,
-                    host: server,
-                    port,
-                    direct_tls: direct.is_active(),
-                },
-                secret,
-            );
+            error.set_text("");
+            page.set_sensitive(false);
+            button.set_sensitive(false);
+            button.set_label("Loading…");
+            progress.set_visible(true);
+            progress.start();
+            let cancel = cancel.clone();
+            let (page, button, progress, error) =
+                (page.clone(), button.clone(), progress.clone(), error.clone());
+            glib::spawn_future_local(async move {
+                let result = ui.connect_account(config, secret, true, &cancel).await;
+                if !cancel.is_cancelled() && !matches!(result, Ok(true)) {
+                    progress.stop();
+                    progress.set_visible(false);
+                    button.set_label("Connect");
+                    page.set_sensitive(true);
+                    if let Err(message) = result {
+                        error.set_text(message);
+                    }
+                }
+            });
         });
     }
     pub fn remove_account(self: &Rc<Self>, owner: &str) {

@@ -515,9 +515,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         // Repeated wheel bursts while older pages are being prepared and allocated.
+        let resize = crate::resize_probe::ResizeProbe::new(&ui.window);
+        let mut sizes = [(1160, 680), (820, 540), (1080, 680), (900, 520)].into_iter();
+        let mut resize_at = Duration::from_millis(100);
         let scroll_start = Instant::now();
         let mut frames = 0;
         while scroll_start.elapsed() < Duration::from_secs(3) {
+            if scroll_start.elapsed() >= resize_at && let Some((w,h)) = sizes.next() {
+                resize.resize_to(w, h);
+                resize_at += Duration::from_millis(650);
+            }
             let adjustment = ui.scroll.vadjustment();
             adjustment.set_value((adjustment.value() - 180.).max(0.));
             let frame_end = Instant::now() + Duration::from_millis(8);
@@ -528,6 +535,7 @@ mod tests {
             frames += 1;
         }
         wait(&ui, || !ui.history_window.busy() && ui.message_scroll.borrow().is_none());
+        resize.verify(4);
         eprintln!("Rapid upward scroll: {frames} bursts, max GTK gap={:?}", gap.get());
         timer.remove();
         assert!(

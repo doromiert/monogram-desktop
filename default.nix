@@ -86,6 +86,9 @@ in craneLib.buildPackage (commonArgs // {
     # GTK belongs to the thread that initialized it. Run each responsiveness
     # regression in a fresh process with its own local state and session bus.
     for probe in \
+      ui::account_load::tests::resizing_and_cancelling_a_delayed_account_switch \
+      ui::chat_list::tests::resizing_with_media_open_keeps_compact_navigation \
+      ui::chat_list::tests::roster_import_repaints_while_contacts_are_arriving \
       ui::chat_list::tests::large_sidebar_yields_reuses_rows_and_cancels_stale_fills \
       ui::chat_list::tests::archive_burst_keeps_the_main_loop_moving \
       ui::chat_list::tests::switching_while_a_writer_is_busy_keeps_the_latest_selection_and_draft \

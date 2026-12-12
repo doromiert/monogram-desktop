@@ -6,6 +6,8 @@ use crate::{
     widgets::*,
 };
 use adw::prelude::*;
+#[path = "account_load.rs"]
+mod account_load;
 #[path = "chat_list.rs"]
 mod chat_list;
 #[path = "favorite_order.rs"]
@@ -20,6 +22,12 @@ use std::{
     sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc},
     time::{Duration, Instant},
 };
+struct DeferredHistory {
+    event: Box<Envelope>,
+    since: Instant,
+    progress: Option<adw::Toast>,
+}
+
 pub struct Ui {
     pub avatars: RefCell<crate::avatar_ui::Avatars>,
     pub contact_load_serial: Cell<u64>,
@@ -42,6 +50,8 @@ pub struct Ui {
     welcome_register: gtk::LinkButton,
     welcome_account: RefCell<Option<Account>>,
     login_secret: RefCell<Option<zeroize::Zeroizing<String>>>,
+    account_load: RefCell<Option<gio::Cancellable>>,
+    retry_chat_headers: Cell<bool>,
     pub split: adw::OverlaySplitView,
     pub utility: adw::OverlaySplitView,
     pub pages: gtk::Stack,
@@ -143,6 +153,7 @@ pub struct Ui {
     pub status: RefCell<String>,
     pub event_tx: mpsc::Sender<Envelope>,
     pub event_rx: RefCell<mpsc::Receiver<Envelope>>,
+    deferred_history: RefCell<Option<DeferredHistory>>,
     pub loading: Cell<bool>,
     pub draft_timer: RefCell<Option<glib::SourceId>>,
     navigation_retry: RefCell<Option<glib::SourceId>>,
@@ -210,6 +221,7 @@ impl Startup {
 }
 
 impl Ui {
+    #[cfg(test)]
     pub fn new(app: &adw::Application, smoke: bool) -> Rc<Self> {
         Self::from_startup(smoke, Self::new_window(app), Startup::load(smoke).expect("private local history database"))
     }
@@ -333,6 +345,8 @@ impl Ui {
             welcome_register,
             welcome_account: RefCell::new(None),
             login_secret: RefCell::new(None),
+            account_load: RefCell::new(None),
+            retry_chat_headers: Cell::new(false),
             split,
             utility,
             pages: gtk::Stack::builder()
@@ -498,6 +512,7 @@ impl Ui {
             status: RefCell::new("Not connected".into()),
             event_tx: tx,
             event_rx: RefCell::new(rx),
+            deferred_history: RefCell::new(None),
             loading: Cell::new(false),
             draft_timer: RefCell::new(None),
             navigation_retry: RefCell::new(None),
@@ -734,6 +749,7 @@ impl Ui {
         ui.window.connect_close_request(move |_| {
             if let Some(u) = weak.upgrade() {
                 if let Some(wallet) = u.monero_wallet.borrow_mut().take() { wallet.shutdown(); }
+                u.cancel_account_load();
                 u.finish_navigation();
                 u.stop_uploads();
                 u.images.borrow_mut().clear();
@@ -2450,6 +2466,8 @@ impl Ui {
             .set_label(if error { "Try Again" } else { "Sign In" });
     }
     pub fn activate_state(self: &Rc<Self>, mut state: State) {
+        self.cancel_account_load();
+        self.retry_chat_headers.set(false);
         self.invalidate_archive_search();
         // Rosters belong to the previous account's rooms.
         self.room_rosters.borrow_mut().clear();
@@ -2565,54 +2583,6 @@ impl Ui {
                 .set_pref("active_account", &self.state.borrow().account);
         }
     }
-    pub fn connect_account(self: &Rc<Self>, config: Account, password: String) {
-        self.start_account(config, password, true);
-    }
-    fn start_account(self: &Rc<Self>, config: Account, password: String, remember: bool) {
-        self.save_draft();
-        let onboarding = self.on_welcome();
-        if !onboarding && self.store.save_account(&config).is_err() {
-            self.notice("Account storage is unavailable");
-            return;
-        }
-        // Restoring credentials for the initial window must not tear down
-        // the page the user is already reading or an in-progress composition.
-        // Manual reconnects and subsequent sessions still invalidate old work.
-        let initial_restore = !remember && !onboarding && self.generation.get() == 0
-            && self.session.borrow().is_none() && self.state.borrow().account == config.jid;
-        if !initial_restore {
-            let state = if onboarding {
-                State::live(&config.jid, vec![])
-            } else if self.state.borrow().account == config.jid {
-                self.state.borrow().clone()
-            } else {
-                self.store.load_windowed(&config.jid)
-            };
-            self.activate_state(state);
-        }
-        if remember && !self.smoke {
-            self.login_secret
-                .replace(Some(zeroize::Zeroizing::new(password.clone())));
-        }
-        self.status.replace("Connecting…".into());
-        if onboarding {
-            self.welcome_account.replace(Some(config.clone()));
-            self.show_welcome_status("Connecting…", true, false);
-        }
-        let Ok(rooms) = self.store.room_choices(&config.jid) else {
-            self.notice("Saved room settings could not be read");
-            return;
-        };
-        let session = Session::start_with_rooms(
-            config,
-            password,
-            self.generation.get(),
-            self.event_tx.clone(),
-            rooms,
-        );
-        self.session.replace(Some(session));
-        self.update_mode();
-    }
     pub fn reconnect_saved(self: &Rc<Self>) {
         let owner = self.state.borrow().account.clone();
         if owner.is_empty() || self.store.pref(&format!("auto-connect:{owner}"), "true") != "true" {
@@ -2634,12 +2604,19 @@ impl Ui {
             let Some(ui) = weak.upgrade().filter(|ui| {
                 ui.generation.get() == generation
                     && ui.session.borrow().is_none()
+                    && ui.account_load.borrow().is_none()
                     && ui.state.borrow().account == owner
             }) else {
                 return;
             };
             match password {
-                Ok(password) => ui.start_account(config, password.to_string(), false),
+                Ok(password) => {
+                    let cancel = gio::Cancellable::new();
+                    if let Err(message) = ui.connect_account(config, password.to_string(), false, &cancel).await {
+                        ui.status.replace("Disconnected".into());
+                        ui.notice(message);
+                    }
+                }
                 Err(crate::credentials::Error::Missing) => {
                     ui.status
                         .replace("Sign in to reconnect automatically".into());
@@ -2678,13 +2655,48 @@ impl Ui {
             }
         });
     }
-    /// Return true if we exhausted this turn's budget before the queue ran dry.
+    /// Return true for a full slice. A blocked writer instead waits for the
+    /// next 30 ms poll so an idle callback cannot spin while SQLite is busy.
     fn drain_backend_slice(self: &Rc<Self>) -> bool {
         let batch = Instant::now();
+        let mut writer_checked = false;
         while batch.elapsed() < Duration::from_millis(4) {
-            let Ok((generation, owner, event)) = self.event_rx.borrow().try_recv() else {
-                return false;
+            // Hold only the head event. Let the channel retain everything
+            // behind it, including archive end markers, in delivery order.
+            let (next, waiting) = match self.deferred_history.take() {
+                Some(held) => (*held.event, Some((held.since, held.progress))),
+                None => {
+                    let Ok(next) = self.event_rx.borrow().try_recv() else { return false };
+                    (next, None)
+                }
             };
+            if !writer_checked && next.0 == self.generation.get()
+                && next.1 == self.state.borrow().account
+                && matches!(&next.2,
+                    BackendEvent::Message { .. } | BackendEvent::History { .. }
+                    | BackendEvent::EncryptedMessage { .. } | BackendEvent::LegacyEncryptedMessage { .. }
+                    | BackendEvent::PqEncrypted { .. } | BackendEvent::Roster(_)
+                    | BackendEvent::RoomBookmarks(_))
+            {
+                writer_checked = true;
+                if self.store.history_writer_busy() {
+                    let (since, mut progress) = waiting.unwrap_or((batch, None));
+                    if progress.is_none() && since.elapsed() >= Duration::from_millis(150) {
+                        let toast = adw::Toast::new("Waiting for local history…");
+                        toast.set_timeout(0);
+                        self.show_toast(toast.clone());
+                        progress = Some(toast);
+                    }
+                    self.deferred_history.replace(Some(DeferredHistory {
+                        event: Box::new(next), since, progress,
+                    }));
+                    return false;
+                }
+            }
+            if let Some((_, Some(toast))) = waiting {
+                toast.dismiss();
+            }
+            let (generation, owner, event) = next;
             let kind = std::mem::discriminant(&event);
             let started = Instant::now();
             self.backend_event(generation, &owner, event);
@@ -2751,9 +2763,10 @@ impl Ui {
         // Receipts, read markers, uploads, requests and actions perform their
         // own scoped writes. Never replace the entire loaded history after a
         // backend event: a viewport can also lag behind a more recent DB write.
+        let mut roster_changes = None;
         let save_headers = matches!(
             &event,
-            BackendEvent::Roster(_) | BackendEvent::RoomBookmarks(_)
+            BackendEvent::RoomBookmarks(_)
                 | BackendEvent::Status { online: false, .. } | BackendEvent::PqCrypto(_)
         );
         match event {
@@ -2825,26 +2838,9 @@ impl Ui {
                 }
             }
             BackendEvent::Roster(update) => {
-                let mut resolved = Vec::new();
-                let mut s = self.state.borrow_mut();
-                if update.full {
-                    for chat in &mut s.chats {
-                        if !chat.group {
-                            chat.contact = false;
-                        }
-                    }
-                }
-                for item in update.items {
-                    if matches!(item.subscription.as_str(), "from" | "both") {
-                        resolved.push(item.jid.clone());
-                    }
-                    let c = s.chat_for(&item.jid);
-                    if !item.name.is_empty() {
-                        c.name = item.name;
-                    }
-                    c.contact = item.subscription != "remove" && !c.group && c.jid != owner;
-                }
-                drop(s);
+                let first_new = self.state.borrow().chats.len();
+                let (changed, resolved) = self.state.borrow_mut().apply_roster(update);
+                roster_changes = Some((first_new, changed));
                 self.apply_local_contact_names();
                 self.clear_contact_requests(&resolved);
                 self.refresh_contact_access();
@@ -3229,8 +3225,19 @@ impl Ui {
                 self.receive_room_invitation(invitation);
             }
         }
-        if save_headers && self.store.save_chat_headers(&self.state.borrow()).is_err() {
-            self.notice("Could not save chat details");
+        if save_headers || roster_changes.is_some() {
+            let state = self.state.borrow();
+            // A failed transaction must be retried even if the server sends
+            // an identical roster next time. Do not lose edits made meanwhile.
+            let result = match roster_changes {
+                Some((first_new, indices)) if !self.retry_chat_headers.get() => {
+                    self.store.save_roster(&state, first_new, &indices)
+                }
+                _ => self.store.save_chat_headers(&state),
+            };
+            self.retry_chat_headers.set(result.is_err());
+            drop(state);
+            if result.is_err() { self.notice("Could not save chat details"); }
         }
         self.queue_chat_refresh();
     }

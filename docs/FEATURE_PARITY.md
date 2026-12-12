@@ -39,6 +39,11 @@ already-closed portal camera connections before the native plugin can block.
 Native/emulator fixtures verify
 these paths; live workload and physical battery acceptance remain separate.
 
+Desktop keeps the window resizable while it [opens local history, switches
+accounts and imports contacts](../PERF.md). Cancelling a pending sign-in
+leaves the current conversation in place. Native tests measure repaints at
+the requested dimensions, including under a held SQLite writer lock.
+
 Both clients retain per-message failure details across retries, including safe
 transport/encryption causes and server status/conditions. Desktop exposes a
 bounded history with Copy in Message Details; mobile exposes its native full

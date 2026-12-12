@@ -250,6 +250,14 @@ impl Store {
     }
     pub fn remove_contact_requests(&self, owner: &str, peers: &[String]) -> rusqlite::Result<bool> {
         let tx = self.db.unchecked_transaction()?;
+        // A full roster can confirm thousands of subscriptions at once.
+        // An empty request list needs no writes at all.
+        if peers.len() > 1 && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_contacts WHERE account=?)",
+            [owner], |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
         let mut count = 0;
         {
             let mut remove =
