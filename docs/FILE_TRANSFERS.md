@@ -321,3 +321,41 @@ picker starts no transfer. Photos, videos, audio and stickers retain automatic
 media downloads with the configured size limit (15 MB by default). Explicit pack
 attachments retain their native Open Pack flow. The same document policy and
 save-picker-first behavior apply on Android through DocumentsUI.
+
+
+### Linux hardware-decoder runtime compatibility
+
+Inline previews use the original verified local video stream and pause outside
+the chat viewport. Video size in the message does not reduce codec decoding
+resolution. On Linux, VA decoder registration also requires a graphics driver
+that can load into the application's glibc runtime.
+
+The local GTK 4.22 layout hotfix, built against glibc 2.42 and GStreamer 1.26.11,
+remained ahead of the newer managed package after the GNOME 51 update. Its
+VA plugin registered zero decoders: the current Mesa 26.3.1 radeonsi driver
+required GLIBC_2.43 and failed to load. Rebuild the layout fix with the current
+managed package set (GTK 4.24.1 / GStreamer 1.28.9), including the existing
+GTK 4.24 clip-backport guard. Keep the original media, HDR handling, controls,
+viewport pause behavior and full-resolution viewer unchanged. This corrects
+runtime compatibility; it is not a measured playback FPS claim.
+
+Keep temporary profile overrides synchronized with the managed runtime. Remove
+them when the managed source includes the same layout fix; an older override
+can otherwise hide system package upgrades. Mobile uses Android's own decoder
+runtime and does not share this Linux packaging failure.
+
+
+### Link-preview text allocation
+
+Link cards fill the width allocated by the message bubble. An article thumbnail
+keeps its bounded size, and the expanding metadata column receives the remaining
+space. Bubble fitting preserves the card's full allocated width, including its
+CSS padding and border. GTK's content-width getter excludes those insets; using
+it here subtracted them on every layout pass until metadata collapsed to a few
+characters and wrapped height no longer matched its allocation.
+
+This adds no hard minimum or change to the window/bubble maximum. Existing
+line limits, thumbnail sizing and stable fitting remain in place. The focused
+`twitch_article_keeps_readable_metadata` fixture checks a short site/title and
+usable description width across wide/narrow/wide sizes. Mobile already lays out
+metadata against the available preview width; no wire format changes.

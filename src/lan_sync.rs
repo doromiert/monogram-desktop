@@ -157,8 +157,14 @@ pub fn key(kind: &str, owner: &str, id: &str) -> String {
 fn digest(value: &[u8]) -> String {
     crate::crypto::lifecycle::hex(&openssl::sha::sha256(value))
 }
-fn publish_json(mesh: &Mesh, kind: &str, owner: &str, id: &str, value: Value) -> Result<()> {
+pub(crate) fn publish_json(mesh: &Mesh, kind: &str, owner: &str, id: &str, mut value: Value) -> Result<()> {
     let bytes = Zeroizing::new(serde_json::to_vec(&value).map_err(error)?);
+    if kind == "wallet" {
+        use zeroize::Zeroize;
+        for field in ["keys", "password"] {
+            if let Some(Value::String(secret)) = value.get_mut(field) { secret.zeroize(); }
+        }
+    }
     let sig = digest(&bytes);
     let key = key(kind, owner, id);
     let mut store = mesh.store.lock().unwrap();
@@ -466,13 +472,14 @@ async fn apply(store: &Store, meta: &Meta, path: &std::path::Path) -> Result<Opt
         }
         "wallet" => {
             // The encrypted portable capsule remains in the sync vault; never expose keys in preferences.
-            let public = json!({"name":value["name"],"network":value["network"],"address":value["address"],"node":value["node"],"height":value["height"]});
+            let public = json!({"name":value["name"],"network":value["network"],"address":value["address"],"node":value["node"],"height":value["height"],"max_index":value["max_index"]});
             store
                 .set_pref(
                     &format!("synced-wallet:{}:{}", meta.owner, meta.id),
                     &public.to_string(),
                 )
                 .map_err(error)?;
+            crate::monero_wallet::apply_synced_metadata(store, &meta.owner, &value)?;
         }
         _ => return Err("Unsupported synchronized setting.".into()),
     }

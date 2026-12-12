@@ -29,7 +29,11 @@ fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widg
         let height = (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio)
             .round()
             .clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32;
-        picture.set_size_request(LARGE_THUMBNAIL_WIDTH, height);
+        // A width request is a hard GTK minimum. At 320 plus the card
+        // and bubble padding it exceeded the timeline's narrowest width,
+        // triggering invalid allocations when resizing a video message.
+        // Keep the intended height and let the picture shrink horizontally.
+        picture.set_height_request(height);
     } else {
         picture.set_size_request(ARTICLE_THUMBNAIL, ARTICLE_THUMBNAIL);
         // A picture's natural width is its pixel width, and GTK boxes hand out spare room by
@@ -120,8 +124,9 @@ pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
     button.add_css_class("flat");
     button.add_css_class("message-reply");
     button.add_css_class("link-preview");
-    button.set_halign(gtk::Align::Start);
-    button.set_hexpand(false);
+    // Fill the measured card width before bubble fitting; shrinking twice starves metadata.
+    button.set_halign(gtk::Align::Fill);
+    button.set_hexpand(true);
     button.set_tooltip_text(Some(&preview.display_url));
     let accessible = [preview.site_name.trim(), preview.title.trim()]
         .into_iter()
@@ -534,6 +539,66 @@ mod tests {
     }
     #[test]
     #[ignore = "requires private GTK display"]
+    fn twitch_article_keeps_readable_metadata() {
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let source = "https://twitch.tv/retroformatdgs";
+        let body = wrap("twitch.tv/retroformatdgs", "message-text");
+        let preview = Preview {
+            url: source.into(), display_url: "twitch.tv/retroformatdgs".into(),
+            site_name: "Twitch".into(), title: "Twitch".into(),
+            description: "Twitch is the world's leading video platform and community for gamers.".into(),
+            kind: Kind::Article,
+            thumbnail: Some(Thumbnail {
+                path: asset("icons/mobile-emoji/emoji_tabs_faves.png"), width: 600, height: 600,
+            }), media: None,
+        };
+        let card = link_preview_card(&preview);
+        let mut metadata = Vec::new();
+        labels(card.upcast_ref(), &mut metadata);
+        let site = metadata.iter().find(|label| label.has_css_class("reply-author")).unwrap();
+        let title = metadata.iter().find(|label| label.has_css_class("heading")).unwrap();
+        let description = metadata.iter().find(|label| label.has_css_class("reply-preview")).unwrap();
+        let bubble = crate::components::MessageBubble::new(crate::components::BubbleKind::Text);
+        bubble.append(&label("cyberia", "message-sender"));
+        bubble.append(&body);
+        bubble.append(&card);
+        let meta = label("01:14", "message-meta");
+        meta.set_halign(gtk::Align::End);
+        bubble.append(&meta);
+        let limit = MessageBubbleLimit::new(&bubble, false);
+        limit.set_valign(gtk::Align::Start);
+        let window = gtk::Window::builder().default_width(1000).default_height(420).child(&limit).build();
+        window.present();
+        let context = glib::MainContext::default();
+        for available in [1000, 420, 280, 1000] {
+            window.set_default_size(available, 420);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < until {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            eprintln!("available={available} limit={} bubble={} card={} metadata={} title_lines={} site_ellipsized={} natural={}",
+                limit.width(), bubble.width(), card.width(), description.width(),
+                title.layout().line_count(), site.layout().is_ellipsized(),
+                card.measure(gtk::Orientation::Horizontal, -1).1);
+            if available >= 420 {
+                assert!(!site.layout().is_ellipsized(), "site name must fit when the row has ample width");
+                assert_eq!(title.layout().line_count(), 1, "a short title must not be split beside the thumbnail");
+                let useful = description.create_pango_layout(Some("Twitch is the")).pixel_size().0;
+                assert!(description.width() >= useful, "metadata must receive a readable text column");
+            }
+        }
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
     fn link_only_bubble_fits_painted_content() {
         gtk::init().unwrap();
         let css=gtk::CssProvider::new();css.load_from_path(asset("style.css"));
@@ -548,8 +613,15 @@ mod tests {
         let clamp=MessageBubbleLimit::new(&bubble,false);clamp.set_valign(gtk::Align::Start);
         let window=gtk::Window::builder().default_width(1400).default_height(300).child(&clamp).build();window.present();
         let context=glib::MainContext::default();let deadline=std::time::Instant::now()+std::time::Duration::from_millis(200);while std::time::Instant::now()<deadline {context.iteration(false);std::thread::sleep(std::time::Duration::from_millis(1));}
-        let painted=body.layout().pixel_size().0.max(card.width());
-        eprintln!("Link-only bubble content={}, text={}, preview={}, natural={}",bubble.width(),body.layout().pixel_size().0,card.width(),bubble.measure(gtk::Orientation::Horizontal,-1).1);
+        // GtkWidget::width excludes CSS padding and borders. Check the
+        // actual painted rectangle, including its containment in the bubble.
+        let card_extent = |card: &gtk::LinkButton| {
+            let rect = card.compute_bounds(&bubble).unwrap();
+            assert!(rect.x() >= -1. && rect.x() + rect.width() <= bubble.width() as f32 + 1.);
+            rect.width().ceil() as i32
+        };
+        let painted=body.layout().pixel_size().0.max(card_extent(&card));
+        eprintln!("Link-only bubble content={}, text={}, preview={}, natural={}",bubble.width(),body.layout().pixel_size().0,card_extent(&card),bubble.measure(gtk::Orientation::Horizontal,-1).1);
         assert!(bubble.width()<=painted+2,"Unused trailing bubble space: {}px",bubble.width()-painted);
         let source="https://x.com/NyxieonLmao/status/2121897437790945370?a=1cpwWZJOz21HzYAYEQs&s=19";
         let wrapped=wrap(source,"message-text");
@@ -561,12 +633,88 @@ mod tests {
         let settle=||{let until=std::time::Instant::now()+std::time::Duration::from_millis(200);while std::time::Instant::now()<until {context.iteration(false);std::thread::sleep(std::time::Duration::from_millis(1));}};
         settle();
         assert!(wrapped.layout().line_count()>1);
-        let painted=wrapped.layout().pixel_size().0.max(card.width());
-        assert!(bubble.width()<=painted+2,"Wrapped link left unused trailing bubble space: {}px (text {}, card {})",bubble.width()-painted,wrapped.layout().pixel_size().0,card.width());
+        let painted=wrapped.layout().pixel_size().0.max(card_extent(&card));
+        assert!(bubble.width()<=painted+2,"Wrapped link left unused trailing bubble space: {}px (text {}, card {})",bubble.width()-painted,wrapped.layout().pixel_size().0,card_extent(&card));
         assert_eq!(clamp.height(),clamp.measure(gtk::Orientation::Vertical,clamp.width()).1,"wrapped preview height uses its fitted width");
         let stable=(bubble.width(),bubble.height(),wrapped.layout().line_count());settle();assert_eq!(stable,(bubble.width(),bubble.height(),wrapped.layout().line_count()),"fitting converges without width/height oscillation");
         window.set_default_size(280,400);settle();assert!(clamp.width()<=280);assert!(wrapped.layout().pixel_size().0<=wrapped.width());
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn video_preview_and_delivery_status_converge_after_resize() {
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let path = std::env::temp_dir().join(format!("monogram-preview-fit-{}.png", std::process::id()));
+        gtk::gdk::MemoryTexture::new(
+            640, 360, gtk::gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(vec![160u8; 640 * 360 * 4]), 640 * 4,
+        ).save_to_png(&path).unwrap();
+        let source = "https://video.example/watch?v=example-video";
+        let body = wrap(source, "message-text");
+        body.set_max_width_chars(-1);
+        crate::formatting_ui::FormattedLabel::new(&body, crate::markdown::RichText {
+            text: source.into(),
+            links: vec![crate::markdown::Link {
+                start: 0, end: source.chars().count(), uri: source.into(),
+            }],
+            ..Default::default()
+        });
+        let card = link_preview_card(&Preview {
+            url: source.into(), display_url: source.into(), site_name: "Video".into(),
+            title: "A video preview".into(),
+            description: "A description that wraps when the conversation becomes narrow.".into(),
+            kind: Kind::Video,
+            thumbnail: Some(Thumbnail { path: path.clone(), width: 640, height: 360 }),
+            media: None,
+        });
+        let bubble = crate::components::MessageBubble::new(crate::components::BubbleKind::Text);
+        bubble.set_own(true);
+        bubble.append(&body);
+        bubble.append(&card);
+        let status = label("22:32 ✓✓", "message-meta");
+        status.set_halign(gtk::Align::End);
+        bubble.append(&status);
+        let limit = MessageBubbleLimit::new(&bubble, true);
+        limit.set_valign(gtk::Align::Start);
+        let window = gtk::Window::builder().default_width(900).default_height(700).child(&limit).build();
+        let frames = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let samples = frames.clone();
+        let (b, c, s) = (bubble.clone(), card.clone(), status.clone());
+        let tick = limit.add_tick_callback(move |_, _| {
+            if let Some(bounds) = s.compute_bounds(&b) {
+                samples.borrow_mut().push((b.width(), b.height(), c.width(), c.height(), bounds.y() as i32));
+            }
+            glib::ControlFlow::Continue
+        });
+        window.present();
+        for width in [900, 380, 280, 900] {
+            frames.borrow_mut().clear();
+            window.set_default_size(width, 700);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(650);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let frames = frames.borrow();
+            let minimum = bubble.measure(gtk::Orientation::Horizontal, -1).0;
+            assert!(minimum <= limit.width(), "Video minimum {minimum} exceeds {} at {width}", limit.width());
+            assert!(frames.len() >= 12, "Missing frame samples at width {width}");
+            let tail = &frames[frames.len() - 8..];
+            assert!(tail.iter().all(|sample| sample == &tail[0]),
+                "Preview/status geometry keeps changing at width {width}: {tail:?}");
+            assert_eq!(limit.height(), limit.measure(gtk::Orientation::Vertical, limit.width()).1,
+                "Allocated height must match the fitted measurement");
+        }
+        tick.remove();
+        window.close();
+        let _ = std::fs::remove_file(path);
     }
 
     /// Regression for the clipped link-preview bubble: a long link with an article card and a
@@ -617,6 +765,11 @@ mod tests {
         let source="https://x.com/stonetoss/status/2121649346471219227?a=OryBhoQnfblv81EkuT0&s=19";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
+        // A normal link now wraps at URL separators. Exercise both that
+        // production case and a genuinely unbreakable child for the soft cap.
+        assert!(body.measure(gtk::Orientation::Horizontal, -1).0 <= 360);
+        body.set_wrap(false);
+        body.set_max_width_chars(-1);
         assert!(body.measure(gtk::Orientation::Horizontal,-1).0>400,"the link is expected to be unbreakable");
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);
         let column=bx(true,0);column.append(&MessageBubbleLimit::new(&bubble,false));

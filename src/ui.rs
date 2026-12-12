@@ -6,6 +6,10 @@ use crate::{
     widgets::*,
 };
 use adw::prelude::*;
+#[path = "account_load.rs"]
+mod account_load;
+#[path = "chat_list.rs"]
+mod chat_list;
 #[path = "favorite_order.rs"]
 pub(crate) mod favorite_order;
 #[path = "selection_ui.rs"]
@@ -15,9 +19,15 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc},
     time::{Duration, Instant},
 };
+struct DeferredHistory {
+    event: Box<Envelope>,
+    since: Instant,
+    progress: Option<adw::Toast>,
+}
+
 pub struct Ui {
     pub avatars: RefCell<crate::avatar_ui::Avatars>,
     pub contact_load_serial: Cell<u64>,
@@ -40,6 +50,8 @@ pub struct Ui {
     welcome_register: gtk::LinkButton,
     welcome_account: RefCell<Option<Account>>,
     login_secret: RefCell<Option<zeroize::Zeroizing<String>>>,
+    account_load: RefCell<Option<gio::Cancellable>>,
+    retry_chat_headers: Cell<bool>,
     pub split: adw::OverlaySplitView,
     pub utility: adw::OverlaySplitView,
     pub pages: gtk::Stack,
@@ -49,6 +61,7 @@ pub struct Ui {
     pub store: Store,
     pub folder_bar: FolderBar,
     pub chat_stack: gtk::Stack,
+    chat_list: RefCell<Option<chat_list::ChatList>>,
     pub stories: gtk::Box,
     pub sidebar_titles: gtk::Stack,
     pub sidebar_scroll: gtk::ScrolledWindow,
@@ -63,7 +76,7 @@ pub struct Ui {
     pub history: gtk::Spinner,
     pub history_latest: gtk::Button,
     pub history_window: crate::history_window::HistoryWindow,
-    pub search_revision: Cell<u64>,
+    search_revision: Arc<AtomicU64>,
     pub scroll: gtk::ScrolledWindow,
     pub message_scroll: RefCell<Option<crate::messages::ScrollTarget>>,
     pub composer: gtk::TextView,
@@ -140,8 +153,10 @@ pub struct Ui {
     pub status: RefCell<String>,
     pub event_tx: mpsc::Sender<Envelope>,
     pub event_rx: RefCell<mpsc::Receiver<Envelope>>,
+    deferred_history: RefCell<Option<DeferredHistory>>,
     pub loading: Cell<bool>,
     pub draft_timer: RefCell<Option<glib::SourceId>>,
+    navigation_retry: RefCell<Option<glib::SourceId>>,
     pub big_emoji: Cell<bool>,
     pub auto_download_enabled: Cell<bool>,
     pub auto_download_limit: Cell<u64>,
@@ -166,6 +181,7 @@ pub struct Ui {
     pub folder_serial: Cell<u32>,
     pub active_media: RefCell<Option<Rc<crate::media::MediaViewer>>>,
     pub active_story: RefCell<Option<Rc<crate::media::StoryViewer>>>,
+    pub monero_wallet: RefCell<Option<std::sync::Arc<crate::monero_wallet::Controller>>>,
     pub sidebar_cards: RefCell<Vec<Rc<crate::wallet::WalletCard>>>,
     pub(crate) pack_library: RefCell<Option<crate::packs::Library>>,
     pub(crate) pending_pack_files: RefCell<Vec<gio::File>>,
@@ -176,9 +192,38 @@ pub struct Ui {
     pub(crate) favorite_reorder_pending: Cell<bool>,
 }
 
+/// Database migration, interrupted-send recovery and the initial timeline do
+/// not need GTK. Hand the connection back to the main context only once ready.
+pub(crate) struct Startup {
+    store: Store,
+    demo: State,
+    state: State,
+    welcome: bool,
+}
+
+impl Startup {
+    pub(crate) fn load(smoke: bool) -> rusqlite::Result<Self> {
+        let store = Store::open_at_startup(smoke && !std::env::args().any(|s| s == "--crypto-smoke-test"))?;
+        let demo = State::demo();
+        let owner = store.pref("active_account", "");
+        let accounts = store.accounts();
+        let has_owner = accounts.iter().any(|a| a.jid == owner);
+        let live_smoke = std::env::args().any(|arg| arg == "--live-smoke-test");
+        let welcome = (!smoke || live_smoke) && !has_owner && accounts.is_empty();
+        let mut state = match (has_owner, welcome) {
+            (true, _) => store.load_windowed(&owner),
+            (_, true) => State::live("", vec![]),
+            _ => demo.clone(),
+        };
+        Ui::clear_legacy_room_pins(&store, &mut state);
+        Ok(Self { store, demo, state, welcome })
+    }
+}
+
 impl Ui {
+    #[cfg(test)]
     pub fn new(app: &adw::Application, smoke: bool) -> Rc<Self> {
-        Self::new_with_window(app, smoke, Self::new_window(app))
+        Self::from_startup(smoke, Self::new_window(app), Startup::load(smoke).expect("private local history database"))
     }
     pub fn new_window(app: &adw::Application) -> adw::ApplicationWindow {
         adw::ApplicationWindow::builder()
@@ -190,24 +235,12 @@ impl Ui {
             .height_request(480)
             .build()
     }
-    pub fn new_with_window(
-        _app: &adw::Application,
+    pub fn from_startup(
         smoke: bool,
         window: adw::ApplicationWindow,
+        startup: Startup,
     ) -> Rc<Self> {
-        let store = Store::open(smoke && !std::env::args().any(|s| s == "--crypto-smoke-test"))
-            .expect("private local history database");
-        let demo = State::demo();
-        let owner = store.pref("active_account", "");
-        let accounts = store.accounts();
-        let has_owner = accounts.iter().any(|a| a.jid == owner);
-        let live_smoke = std::env::args().any(|arg| arg == "--live-smoke-test");
-        let welcome = (!smoke || live_smoke) && !has_owner && accounts.is_empty();
-        let state = match (has_owner, welcome) {
-            (true, _) => store.load_windowed(&owner),
-            (_, true) => State::live("", vec![]),
-            _ => demo.clone(),
-        };
+        let Startup { store, demo, state, welcome } = startup;
         let toast = adw::ToastOverlay::new();
         let utility = adw::OverlaySplitView::builder()
             .sidebar_position(gtk::PackType::End)
@@ -312,6 +345,8 @@ impl Ui {
             welcome_register,
             welcome_account: RefCell::new(None),
             login_secret: RefCell::new(None),
+            account_load: RefCell::new(None),
+            retry_chat_headers: Cell::new(false),
             split,
             utility,
             pages: gtk::Stack::builder()
@@ -325,6 +360,7 @@ impl Ui {
             demo: RefCell::new(demo),
             store,
             folder_bar: FolderBar::new(),
+            chat_list: RefCell::new(None),
             chat_stack: gtk::Stack::builder()
                 .vexpand(true)
                 .transition_duration(220)
@@ -376,7 +412,7 @@ impl Ui {
                 .visible(false)
                 .build(),
             history_window: Default::default(),
-            search_revision: Cell::new(0),
+            search_revision: Arc::new(AtomicU64::new(0)),
             message_scroll: RefCell::new(None),
             scroll: gtk::ScrolledWindow::builder()
                 .vexpand(true)
@@ -476,8 +512,10 @@ impl Ui {
             status: RefCell::new("Not connected".into()),
             event_tx: tx,
             event_rx: RefCell::new(rx),
+            deferred_history: RefCell::new(None),
             loading: Cell::new(false),
             draft_timer: RefCell::new(None),
+            navigation_retry: RefCell::new(None),
             big_emoji: Cell::new(true),
             auto_download_enabled: Cell::new(true),
             auto_download_limit: Cell::new(crate::downloads::DEFAULT_AUTO_MAX),
@@ -499,6 +537,7 @@ impl Ui {
             folder_serial: Cell::new(0),
             active_media: RefCell::new(None),
             active_story: RefCell::new(None),
+            monero_wallet: RefCell::new(None),
             sidebar_cards: RefCell::new(Vec::new()),
             pack_library: RefCell::new(None),
             pack_pages: RefCell::new(Vec::new()),
@@ -520,11 +559,14 @@ impl Ui {
             ui.show_welcome_status("", false, false);
         });
         ui.make_content();
+        ui.reload_contact_details();
+        ui.load_blocking_cache();
         ui.load_favorite_orders();
         let weak=Rc::downgrade(&ui);welcome_sync.connect_clicked(move|_|{if let Some(ui)=weak.upgrade(){crate::lan_sync_ui::show(&ui);}});
         ui.actions();
         ui.rebuild_folders();
         ui.refresh_chats(None);
+        ui.restore_mention_counts();
         ui.refresh_stories();
         ui.load_current();
         ui.update_mode();
@@ -563,26 +605,27 @@ impl Ui {
             glib::ControlFlow::Continue
         });
         let weak = Rc::downgrade(&ui);
+        let draining = Rc::new(Cell::new(false));
         glib::timeout_add_local(Duration::from_millis(30), move || {
             let Some(ui) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let batch = Instant::now();
-            while batch.elapsed() < Duration::from_millis(4) {
-                let Ok((g, a, e)) = ui.event_rx.borrow().try_recv() else {
-                    break;
-                };
-                let kind = std::mem::discriminant(&e);
-                let started = Instant::now();
-                ui.backend_event(g, &a, e);
-                if started.elapsed() >= Duration::from_millis(250) {
-                    eprintln!(
-                        "Monogram slow backend event {kind:?}: {} ms",
-                        started.elapsed().as_millis()
-                    );
-                }
-            }
             ui.poll_uploads();
+            if !draining.get() && ui.drain_backend_slice() {
+                // A history burst should yield to input and frame updates,
+                // without waiting for another 30 ms poll between slices.
+                draining.set(true);
+                let draining = draining.clone();
+                let weak = weak.clone();
+                glib::idle_add_local(move || {
+                    if weak.upgrade().is_some_and(|ui| ui.drain_backend_slice()) {
+                        glib::ControlFlow::Continue
+                    } else {
+                        draining.set(false);
+                        glib::ControlFlow::Break
+                    }
+                });
+            }
             glib::ControlFlow::Continue
         });
         if !smoke {
@@ -674,6 +717,7 @@ impl Ui {
                         if widget.is::<gtk::Editable>()
                             || widget.is::<gtk::TextView>()
                             || widget.is::<gtk::Popover>()
+                            || widget.has_css_class("monero-money-pane")
                             || key == gdk::Key::space && widget.has_css_class("reaction")
                         {
                             return true;
@@ -704,7 +748,9 @@ impl Ui {
         ui.picker_zoom.install(&ui);
         ui.window.connect_close_request(move |_| {
             if let Some(u) = weak.upgrade() {
-                u.save_draft();
+                if let Some(wallet) = u.monero_wallet.borrow_mut().take() { wallet.shutdown(); }
+                u.cancel_account_load();
+                u.finish_navigation();
                 u.stop_uploads();
                 u.images.borrow_mut().clear();
                 u.avatars.borrow_mut().clear();
@@ -733,20 +779,22 @@ impl Ui {
     /// Earlier versions pinned a room to Legacy OMEMO for a day when the user chose Send Anyway, and
     /// Legacy OMEMO refuses reactions. Forget those cached choices once; the next send simply asks
     /// again, and automatic selection picks the protocol as usual.
-    fn clear_legacy_room_pins(&self, state: &mut State) {
+    fn clear_legacy_room_pins(store: &Store, state: &mut State) {
         let key = format!("legacy_room_pins_cleared:{}", state.account);
-        if state.account.is_empty() || self.store.pref(&key, "false") == "true" {
+        if state.account.is_empty() || store.pref(&key, "false") == "true" {
             return;
         }
+        let mut saved = true;
         for chat in state.chats.iter_mut().filter(|chat| chat.group) {
             if chat
                 .automatic_encryption
                 .is_some_and(|selection| selection.mode == crate::encryption_policy::Mode::Legacy)
             {
                 chat.automatic_encryption = None;
+                saved &= store.clear_legacy_pin(&state.account, &chat.jid).is_ok();
             }
         }
-        let _ = self.store.set_pref(&key, "true");
+        if saved { let _ = store.set_pref(&key, "true"); }
     }
     /// The toast for a message that did not go out. In a group chat, when the cause is one member's
     /// keys that cannot be used, it offers Send Anyway: the same message, still encrypted, for
@@ -885,6 +933,35 @@ impl Ui {
             }
         });
     }
+    pub(crate) fn report_write(&self, result: rusqlite::Result<()>) -> bool {
+        if result.is_err() {
+            self.notice("Local history could not be saved. Check free space and permissions.");
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn persist_folders(&self) -> bool {
+        let state = self.state.borrow();
+        if !self.report_write(self.store.save_folders(&state)) {
+            return false;
+        }
+        self.folder_snapshot.replace(crate::lan_sync_ui::folder_signature(&state));
+        true
+    }
+
+    pub(crate) fn persist_header(&self, chat: &Chat) -> bool {
+        let state = self.state.borrow();
+        state.account.is_empty()
+            || self.report_write(self.store.save_chat_metadata(&state.account, chat))
+    }
+
+    pub(crate) fn persist_message(&self, message: &Message) -> bool {
+        let state = self.state.borrow();
+        state.account.is_empty()
+            || self.report_write(self.store.save_chat_message(&state.account, state.current(), Some(message)))
+    }
+
     pub fn persist(&self) -> bool {
         let signature=crate::lan_sync_ui::folder_signature(&self.state.borrow());
         let changed=*self.folder_snapshot.borrow()!=signature;
@@ -973,7 +1050,7 @@ impl Ui {
                 if let Some(mode) = v.str() {
                     ui.state.borrow_mut().current_mut().notifications = mode.into();
                     a.set_state(v);
-                    ui.persist();
+                    ui.persist_header(ui.state.borrow().current());
                 }
             }
         });
@@ -1093,6 +1170,11 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(self);
+        // Stop the previous scan on editing, before GTK debounces search-changed.
+        self.search.connect_changed(move |_| {
+            if let Some(ui) = weak.upgrade() { ui.invalidate_archive_search(); }
+        });
+        let weak = Rc::downgrade(self);
         self.search.connect_search_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.search_results();
@@ -1201,125 +1283,7 @@ impl Ui {
                 break;
             }
         }
-        if let Some(direction)=changed {self.refresh_chats(Some(direction));self.persist();}
-    }
-    pub fn refresh_chats(self: &Rc<Self>, direction: Option<bool>) {
-        let list = gtk::ListBox::new();
-        list.set_selection_mode(gtk::SelectionMode::Single);
-        list.add_css_class("chat-list");
-        list.set_valign(gtk::Align::Start);
-        list.set_vexpand(false);
-        let pending = self.request_count();
-        if pending > 0 {
-            self.request_badge.set_label(&pending.to_string());
-        } else {
-            self.request_badge.set_label("");
-        }
-        self.request_badge.set_visible(pending > 0);
-        self.request_button.set_visible(pending > 0);
-        let state = self.state.borrow();
-        for chat in state.filtered(self.search.text().as_str()) {
-            let latest = chat.latest_preview();
-            let avatar = self.chat_avatar(&chat, 44);
-            let leading: gtk::Widget = if chat.group {
-                avatar.upcast()
-            } else {
-                let dot = crate::components::PresenceAvatar::new(&avatar);
-                dot.set_presence(self.contact_presence(&chat));
-                dot.set_dot_visible(self.shows_contact_status());
-                self.profile_button(&dot, &chat.jid, chat.display_name()).upcast()
-            };
-            let row = crate::components::ChatRow::new(&chat.id, &leading);
-            row.set_title(chat.display_name());
-            row.set_time(latest.as_ref().map(|m| m.time.as_str()).unwrap_or("Now"));
-            let preview = if !chat.draft.is_empty() {
-                format!("Draft: {}", chat.draft.replace('\n', " "))
-            } else {
-                latest
-                    .as_ref()
-                    .map(|m| format!("{}{}", if m.own { "You: " } else { "" }, m.text.replace('\n', " ")))
-                    .unwrap_or_else(|| "No messages yet".into())
-            };
-            row.set_preview(preview.as_str());
-            row.set_unread(chat.unread);
-            row.set_unread_mark(chat.unread_mark);
-            row.set_pinned(chat.pinned);
-            let actions = vec![
-                ("Open".into(), format!("chat-open:{}", chat.id)),
-                (
-                    (if chat.pinned { "Unpin" } else { "Pin" }).into(),
-                    format!("chat-pin:{}", chat.id),
-                ),
-                (
-                    (if chat.unread > 0 || chat.unread_mark {
-                        "Mark read"
-                    } else {
-                        "Mark unread"
-                    })
-                    .into(),
-                    format!("chat-unread:{}", chat.id),
-                ),
-                (
-                    (if chat.archived {
-                        "Unarchive"
-                    } else {
-                        "Archive"
-                    })
-                    .into(),
-                    format!("chat-archive:{}", chat.id),
-                ),
-                (
-                    (if chat.notifications == "all" {
-                        "Mute"
-                    } else {
-                        "Unmute"
-                    })
-                    .into(),
-                    format!("chat-mute:{}", chat.id),
-                ),
-            ];
-            self.context_actions(&row, actions);
-            list.append(&row);
-            if chat.id == state.active {
-                list.select_row(Some(&row))
-            }
-        }
-        drop(state);
-        let weak = Rc::downgrade(self);
-        list.connect_row_activated(move |_, row| {
-            if let Some(ui) = weak.upgrade() {
-                ui.select_chat(row.widget_name().as_str())
-            }
-        });
-        let page:gtk::Widget=if list.first_child().is_none() {
-            let searching=!self.search.text().trim().is_empty();
-            let empty=adw::StatusPage::builder()
-                .icon_name(if searching {"system-search-symbolic"}else{"folder-symbolic"})
-                .title(if searching {"No Results"}else{"No Conversations"})
-                .description(if searching {"Try a different search."}else{"Conversations in this folder will appear here."})
-                .vexpand(true).build();
-            empty.add_css_class("compact");empty.upcast()
-        }else{list.upcast()};
-        let serial = self.folder_serial.get() + 1;
-        self.folder_serial.set(serial);
-        self.chat_stack.set_transition_type(match direction {
-            Some(true) => gtk::StackTransitionType::SlideLeft,
-            Some(false) => gtk::StackTransitionType::SlideRight,
-            None => gtk::StackTransitionType::None,
-        });
-        self.chat_stack
-            .add_named(&page, Some(&format!("list-{serial}")));
-        self.chat_stack.set_visible_child(&page);
-        if !self.chat_stack.is_transition_running() {
-            let pages = self.chat_stack.pages();
-            for i in (0..pages.n_items()).rev() {
-                if let Some(page) = pages.item(i).and_downcast::<gtk::StackPage>() {
-                    if Some(page.child()) != self.chat_stack.visible_child() {
-                        self.chat_stack.remove(&page.child());
-                    }
-                }
-            }
-        }
+        if let Some(direction)=changed {self.refresh_chats(Some(direction));}
     }
     fn make_content(self: &Rc<Self>) {
         let view = adw::ToolbarView::new();
@@ -1645,7 +1609,7 @@ impl Ui {
             move || {
                 if let Some(s) = weak.upgrade() {
                     s.draft_timer.borrow_mut().take();
-                    s.save_draft();
+                    if s.capture_draft() { s.persist_navigation(0); }
                     s.refresh_chats(None)
                 }
             },
@@ -1663,23 +1627,86 @@ impl Ui {
         }
     }
 
-    pub fn save_draft(&self) {
+    fn capture_draft(&self) -> bool {
         if self.loading.get() || self.on_welcome() {
-            return;
+            return false;
         }
         if let Some(id) = self.draft_timer.borrow_mut().take() {
             id.remove()
         }
         let text = self.composer_text();
         let formatting=self.composer_formatting();
+        let reply = self.replying.borrow().clone().unwrap_or_default();
         let mut state = self.state.borrow_mut();
+        let account_is_demo = state.account.is_empty();
         let chat = state.current_mut();
+        if !chat.draft_write_pending && chat.draft == text && chat.draft_reply == reply
+            && (chat.draft_formatting.as_ref() == Some(&formatting)
+                || (text.is_empty() && chat.draft_formatting.is_none() && !formatting.spoiler))
+        {
+            return false;
+        }
         chat.draft = text;
-        chat.draft_formatting=Some(formatting);
-        chat.draft_reply = self.replying.borrow().clone().unwrap_or_default();
-        drop(state);
-        self.persist();
+        chat.draft_formatting = Some(formatting);
+        chat.draft_reply = reply;
+        chat.draft_write_pending = !account_is_demo;
+        true
     }
+
+    pub fn save_draft(&self) {
+        if !self.capture_draft() {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        let account = state.account.clone();
+        let chat = state.current_mut();
+        let saved = self.store.save_draft(&account, chat);
+        chat.draft_write_pending = saved.is_err();
+        drop(state);
+        if saved.is_err() {
+            self.notice("Draft could not be saved. Check free space and permissions.");
+        }
+    }
+    // Retry from the current model, never a captured draft or an old active
+    // chat. A rapid series of switches needs only one pending timer.
+    fn persist_navigation(self: &Rc<Self>, attempt: u8) {
+        if let Some(timer) = self.navigation_retry.take() { timer.remove(); }
+        let mut state = self.state.borrow_mut();
+        if state.account.is_empty() { return; }
+        match self.store.try_save_navigation(&state) {
+            Ok(()) => {
+                for chat in &mut state.chats { chat.draft_write_pending = false; }
+            }
+            Err(error) if attempt < 14 && matches!(error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) => {
+                let weak = Rc::downgrade(self);
+                let wait = Duration::from_millis(25 << attempt.min(4));
+                self.navigation_retry.replace(Some(glib::timeout_add_local_once(wait, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.navigation_retry.take();
+                        ui.persist_navigation(attempt + 1);
+                    }
+                })));
+            }
+            Err(_) => {
+                drop(state);
+                self.notice("Could not save your drafts and selected conversation.");
+            }
+        }
+    }
+
+    fn finish_navigation(&self) {
+        let pending = self.navigation_retry.take();
+        if let Some(timer) = pending {
+            timer.remove();
+            self.capture_draft();
+            let saved = self.store.save_active_chat(&self.state.borrow());
+            self.report_write(saved);
+        } else {
+            self.save_draft();
+        }
+    }
+
     pub fn select_chat(self: &Rc<Self>, id: &str) {
         if !self.state.borrow().chats.iter().any(|c| c.id == id) {
             return;
@@ -1693,7 +1720,7 @@ impl Ui {
                     .then(|| mode.clone())
             })
             .flatten();
-        self.save_draft();
+        let changed_draft = self.capture_draft();
         let switched = self.state.borrow().active != id;
         if switched {
             // A recording belongs to the conversation it was made in.
@@ -1715,7 +1742,13 @@ impl Ui {
         self.attachments.borrow_mut().clear();
         clear(&self.chips);
         self.chips.set_visible(false);
-        self.load_current();
+        // A cold live chat already has a history read about to start. Avoid
+        // preparing an empty timeline and competing with the real page.
+        let render_now = {
+            let state = self.state.borrow();
+            !switched || state.account.is_empty() || !state.current().messages.is_empty()
+        };
+        self.restore_composer_and_header(render_now);
         let local_avatar=self.local_contacts.borrow().get(&self.state.borrow().current().jid).is_some_and(|contact|contact.avatar.is_some());
         if local_avatar && !self.local_contact_avatars.borrow().contains_key(&self.state.borrow().current().jid) { self.reload_contact_details(); }
         if switched {
@@ -1742,7 +1775,9 @@ impl Ui {
         }
         self.refresh_last_activity_current();
         self.refresh_chats(None);
-        self.persist();
+        if switched || changed_draft {
+            self.persist_navigation(0);
+        }
         if self.split.is_collapsed() {
             self.split.set_show_sidebar(false)
         }
@@ -1773,16 +1808,24 @@ impl Ui {
         }
     }
     pub fn load_current(self: &Rc<Self>) {
-        let chat = self.state.borrow().current().clone();
+        self.restore_composer_and_header(true);
+    }
+    fn restore_composer_and_header(self: &Rc<Self>, render_now: bool) {
+        let (draft, formatting, reply) = {
+            let state = self.state.borrow();
+            let chat = state.current();
+            (chat.draft.clone(), chat.draft_formatting.clone(), chat.draft_reply.clone())
+        };
         self.loading.set(true);
-        self.composer.buffer().set_text(&chat.draft);
-        self.restore_composer_formatting(chat.draft_formatting.as_ref());
-        self.replying
-            .replace((!chat.draft_reply.is_empty()).then_some(chat.draft_reply));
+        self.composer.buffer().set_text(&draft);
+        self.restore_composer_formatting(formatting.as_ref());
+        self.replying.replace((!reply.is_empty()).then_some(reply));
         self.loading.set(false);
         self.update_reply();
         self.update_encryption_check();
-        self.render_messages(true);
+        if render_now {
+            self.render_messages(true);
+        }
         self.show_chat();
     }
     pub fn show_chat(&self) {
@@ -1879,13 +1922,15 @@ impl Ui {
             self.search.set_text("");
         }
     }
+    fn invalidate_archive_search(&self) -> u64 {
+        self.search_revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
     pub fn search_results(self: &Rc<Self>) {
         clear(&self.search_page);
         self.search_result_keys.borrow_mut().clear();
         self.search_history_failed.borrow_mut().clear();
         margins(&self.search_page, 24);
-        let revision = self.search_revision.get().wrapping_add(1);
-        self.search_revision.set(revision);
+        self.invalidate_archive_search();
         let query = self.search.text().to_lowercase();
         if query.trim().is_empty() {
             self.search_page.append(
@@ -1898,22 +1943,15 @@ impl Ui {
         }
         let state = self.state.borrow();
         let owner = state.account.clone();
+        let mut contacts = Vec::new();
         for c in &state.chats {
             if c.display_name().to_lowercase().contains(&query) {
-                let row = adw::ActionRow::builder()
-                    .title(c.display_name())
-                    .subtitle(&c.subtitle)
-                    .use_markup(false)
-                    .activatable(true)
-                    .build();
-                let id = c.id.clone();
-                let weak = Rc::downgrade(self);
-                row.connect_activated(move |_| {
-                    if let Some(s) = weak.upgrade() {
-                        s.select_chat(&id)
-                    }
-                });
-                self.search_page.append(&row);
+                let item = (c.id.clone(), c.display_name().to_owned(), c.subtitle.clone());
+                if owner.is_empty() {
+                    self.search_page.append(&self.contact_match(item));
+                } else {
+                    contacts.push(item);
+                }
             }
             if owner.is_empty() {
                 for m in &c.messages {
@@ -1928,12 +1966,59 @@ impl Ui {
             self.empty_search_status();
             return;
         }
+        self.fill_contact_matches(query, contacts.into_iter(), None);
         self.load_search_matches();
     }
+
+    fn contact_match(self: &Rc<Self>, (id, name, subtitle): (String, String, String)) -> adw::ActionRow {
+        let row = adw::ActionRow::builder()
+            .title(name)
+            .subtitle(subtitle)
+            .use_markup(false)
+            .activatable(true)
+            .build();
+        let weak = Rc::downgrade(self);
+        row.connect_activated(move |_| {
+            if let Some(ui) = weak.upgrade() { ui.select_chat(&id); }
+        });
+        row
+    }
+
+    fn fill_contact_matches(
+        self: &Rc<Self>,
+        query: String,
+        mut contacts: std::vec::IntoIter<(String, String, String)>,
+        mut previous: Option<adw::ActionRow>,
+    ) {
+        let started = Instant::now();
+        while let Some(item) = contacts.next() {
+            let row = self.contact_match(item);
+            // Keep contacts above any archive results delivered between turns.
+            self.search_page.insert_child_after(&row, previous.as_ref());
+            previous = Some(row);
+            if contacts.len() > 0 && started.elapsed() >= Duration::from_millis(4) {
+                let weak = Rc::downgrade(self);
+                let generation = self.generation.get();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade()
+                        && ui.generation.get() == generation
+                        && ui.pages.visible_child_name().as_deref() == Some("search")
+                        && previous.as_ref().is_some_and(|row| row.parent().is_some())
+                        && ui.search.text().to_lowercase() == query
+                    {
+                        ui.fill_contact_matches(query, contacts, previous);
+                    }
+                });
+                break;
+            }
+        }
+    }
+
     fn load_search_matches(self: &Rc<Self>) {
-        let revision=self.search_revision.get();
         let query=self.search.text().to_lowercase();let owner=self.state.borrow().account.clone();
         if query.trim().is_empty() || owner.is_empty() || self.pages.visible_child_name().as_deref()!=Some("search") { return; }
+        let revision = self.invalidate_archive_search();
+        let current = self.search_revision.clone();
         let mut child=self.search_page.first_child();
         while let Some(widget)=child {
             child=widget.next_sibling();
@@ -1953,12 +2038,15 @@ impl Ui {
             let account = owner.clone();
             let matches = ui
                 .store
-                .read_snapshot(move |store| store.search_archive(&account, &query))
+                .read_snapshot(move |store| {
+                    store.search_archive(&account, &query, || current.load(Ordering::Relaxed) != revision)
+                })
                 .await;
             let state = ui.state.borrow();
             if ui.generation.get() != generation
                 || state.account != owner
-                || ui.search_revision.get() != revision
+                || ui.search_revision.load(Ordering::Relaxed) != revision
+                || ui.pages.visible_child_name().as_deref() != Some("search")
             {
                 return;
             }
@@ -2130,7 +2218,7 @@ impl Ui {
             let message = state.message(&id).unwrap().clone();
             let peer = state.current().jid.clone();
             drop(state);
-            if !self.persist() {
+            if !self.persist_appended(1) {
                 self.state
                     .borrow_mut()
                     .current_mut()
@@ -2247,7 +2335,7 @@ impl Ui {
             drop(state);
             if !live && self.attachments.borrow().is_empty(){self.animate_sent_text(&id);}
             if live {
-                if !self.persist() {
+                if !self.persist_appended(1) {
                     self.state
                         .borrow_mut()
                         .current_mut()
@@ -2378,6 +2466,9 @@ impl Ui {
             .set_label(if error { "Try Again" } else { "Sign In" });
     }
     pub fn activate_state(self: &Rc<Self>, mut state: State) {
+        self.cancel_account_load();
+        self.retry_chat_headers.set(false);
+        self.invalidate_archive_search();
         // Rosters belong to the previous account's rooms.
         self.room_rosters.borrow_mut().clear();
         self.contact_status.borrow_mut().clear();
@@ -2405,7 +2496,7 @@ impl Ui {
         self.timeline.set_opacity(0.);
         self.images.borrow_mut().clear();
         self.avatars.borrow_mut().clear();
-        self.clear_legacy_room_pins(&mut state);
+        Self::clear_legacy_room_pins(&self.store, &mut state);
         for chat in &mut state.chats {
             for m in &mut chat.messages {
                 if let Some(draft) = &mut m.upload {
@@ -2417,7 +2508,7 @@ impl Ui {
             }
         }
         self.downloads.borrow_mut().clear();
-        self.save_draft();
+        self.finish_navigation();
         if self.state.borrow().account.is_empty() && !self.on_welcome() {
             self.demo.replace(self.state.borrow().clone());
         }
@@ -2485,52 +2576,12 @@ impl Ui {
             _ => {}
         }
         self.update_mode();
+        self.restore_mention_counts();
         if !self.on_welcome() {
             let _ = self
                 .store
                 .set_pref("active_account", &self.state.borrow().account);
         }
-    }
-    pub fn connect_account(self: &Rc<Self>, config: Account, password: String) {
-        self.start_account(config, password, true);
-    }
-    fn start_account(self: &Rc<Self>, config: Account, password: String, remember: bool) {
-        self.save_draft();
-        let onboarding = self.on_welcome();
-        if !onboarding && self.store.save_account(&config).is_err() {
-            self.notice("Account storage is unavailable");
-            return;
-        }
-        let state = if onboarding {
-            State::live(&config.jid, vec![])
-        } else if self.state.borrow().account == config.jid {
-            self.state.borrow().clone()
-        } else {
-            self.store.load_windowed(&config.jid)
-        };
-        self.activate_state(state);
-        if remember && !self.smoke {
-            self.login_secret
-                .replace(Some(zeroize::Zeroizing::new(password.clone())));
-        }
-        self.status.replace("Connecting…".into());
-        if onboarding {
-            self.welcome_account.replace(Some(config.clone()));
-            self.show_welcome_status("Connecting…", true, false);
-        }
-        let Ok(rooms) = self.store.room_choices(&config.jid) else {
-            self.notice("Saved room settings could not be read");
-            return;
-        };
-        let session = Session::start_with_rooms(
-            config,
-            password,
-            self.generation.get(),
-            self.event_tx.clone(),
-            rooms,
-        );
-        self.session.replace(Some(session));
-        self.update_mode();
     }
     pub fn reconnect_saved(self: &Rc<Self>) {
         let owner = self.state.borrow().account.clone();
@@ -2553,12 +2604,19 @@ impl Ui {
             let Some(ui) = weak.upgrade().filter(|ui| {
                 ui.generation.get() == generation
                     && ui.session.borrow().is_none()
+                    && ui.account_load.borrow().is_none()
                     && ui.state.borrow().account == owner
             }) else {
                 return;
             };
             match password {
-                Ok(password) => ui.start_account(config, password.to_string(), false),
+                Ok(password) => {
+                    let cancel = gio::Cancellable::new();
+                    if let Err(message) = ui.connect_account(config, password.to_string(), false, &cancel).await {
+                        ui.status.replace("Disconnected".into());
+                        ui.notice(message);
+                    }
+                }
                 Err(crate::credentials::Error::Missing) => {
                     ui.status
                         .replace("Sign in to reconnect automatically".into());
@@ -2597,6 +2655,58 @@ impl Ui {
             }
         });
     }
+    /// Return true for a full slice. A blocked writer instead waits for the
+    /// next 30 ms poll so an idle callback cannot spin while SQLite is busy.
+    fn drain_backend_slice(self: &Rc<Self>) -> bool {
+        let batch = Instant::now();
+        let mut writer_checked = false;
+        while batch.elapsed() < Duration::from_millis(4) {
+            // Hold only the head event. Let the channel retain everything
+            // behind it, including archive end markers, in delivery order.
+            let (next, waiting) = match self.deferred_history.take() {
+                Some(held) => (*held.event, Some((held.since, held.progress))),
+                None => {
+                    let Ok(next) = self.event_rx.borrow().try_recv() else { return false };
+                    (next, None)
+                }
+            };
+            if !writer_checked && next.0 == self.generation.get()
+                && next.1 == self.state.borrow().account
+                && matches!(&next.2,
+                    BackendEvent::Message { .. } | BackendEvent::History { .. }
+                    | BackendEvent::EncryptedMessage { .. } | BackendEvent::LegacyEncryptedMessage { .. }
+                    | BackendEvent::PqEncrypted { .. } | BackendEvent::Roster(_)
+                    | BackendEvent::RoomBookmarks(_))
+            {
+                writer_checked = true;
+                if self.store.history_writer_busy() {
+                    let (since, mut progress) = waiting.unwrap_or((batch, None));
+                    if progress.is_none() && since.elapsed() >= Duration::from_millis(150) {
+                        let toast = adw::Toast::new("Waiting for local history…");
+                        toast.set_timeout(0);
+                        self.show_toast(toast.clone());
+                        progress = Some(toast);
+                    }
+                    self.deferred_history.replace(Some(DeferredHistory {
+                        event: Box::new(next), since, progress,
+                    }));
+                    return false;
+                }
+            }
+            if let Some((_, Some(toast))) = waiting {
+                toast.dismiss();
+            }
+            let (generation, owner, event) = next;
+            let kind = std::mem::discriminant(&event);
+            let started = Instant::now();
+            self.backend_event(generation, &owner, event);
+            if started.elapsed() >= Duration::from_millis(250) {
+                eprintln!("Monogram slow backend event {kind:?}: {} ms", started.elapsed().as_millis());
+            }
+        }
+        true
+    }
+
     pub fn backend_event(self: &Rc<Self>, generation: u64, owner: &str, event: BackendEvent) {
         if generation != self.generation.get() || owner != self.state.borrow().account {
             return;
@@ -2650,6 +2760,15 @@ impl Ui {
                 Ok(false) => {}
             }
         }
+        // Receipts, read markers, uploads, requests and actions perform their
+        // own scoped writes. Never replace the entire loaded history after a
+        // backend event: a viewport can also lag behind a more recent DB write.
+        let mut roster_changes = None;
+        let save_headers = matches!(
+            &event,
+            BackendEvent::RoomBookmarks(_)
+                | BackendEvent::Status { online: false, .. } | BackendEvent::PqCrypto(_)
+        );
         match event {
             BackendEvent::Status {
                 online,
@@ -2693,14 +2812,10 @@ impl Ui {
                 if !online {
                     self.update_chat_subtitle();
                     let _ = self.store.interrupt_messages(owner);
-                    let _ = self.store.interrupt_actions(owner);
-                    let peers: Vec<_> = self
-                        .state
-                        .borrow()
-                        .chats
-                        .iter()
-                        .map(|c| c.jid.clone())
-                        .collect();
+                    let peers = self.store.interrupt_actions(owner).unwrap_or_else(|_| {
+                        self.notice("Could not save interrupted message changes");
+                        Vec::new()
+                    });
                     for peer in peers {
                         if self.store.reconcile_actions(owner, &peer).unwrap_or(false) {
                             self.sync_actions(owner, &peer);
@@ -2723,26 +2838,9 @@ impl Ui {
                 }
             }
             BackendEvent::Roster(update) => {
-                let mut resolved = Vec::new();
-                let mut s = self.state.borrow_mut();
-                if update.full {
-                    for chat in &mut s.chats {
-                        if !chat.group {
-                            chat.contact = false;
-                        }
-                    }
-                }
-                for item in update.items {
-                    if matches!(item.subscription.as_str(), "from" | "both") {
-                        resolved.push(item.jid.clone());
-                    }
-                    let c = s.chat_for(&item.jid);
-                    if !item.name.is_empty() {
-                        c.name = item.name;
-                    }
-                    c.contact = item.subscription != "remove" && !c.group && c.jid != owner;
-                }
-                drop(s);
+                let first_new = self.state.borrow().chats.len();
+                let (changed, resolved) = self.state.borrow_mut().apply_roster(update);
+                roster_changes = Some((first_new, changed));
                 self.apply_local_contact_names();
                 self.clear_contact_requests(&resolved);
                 self.refresh_contact_access();
@@ -2793,8 +2891,12 @@ impl Ui {
                 room.room_joined = presence.joined;
                 room.room_can_send = presence.can_send;
                 room.subtitle = presence.detail;
+                let saved = self.store.save_chat_metadata(owner, room).is_ok();
                 let active = state.current().jid == presence.jid;
                 drop(state);
+                if !saved {
+                    self.notice("Could not save the room status");
+                }
                 if active && self.pages.visible_child_name().as_deref() == Some("chat") {
                     self.show_chat();
                     if presence.joined {
@@ -3123,8 +3225,21 @@ impl Ui {
                 self.receive_room_invitation(invitation);
             }
         }
-        self.persist();
-        self.refresh_chats(None);
+        if save_headers || roster_changes.is_some() {
+            let state = self.state.borrow();
+            // A failed transaction must be retried even if the server sends
+            // an identical roster next time. Do not lose edits made meanwhile.
+            let result = match roster_changes {
+                Some((first_new, indices)) if !self.retry_chat_headers.get() => {
+                    self.store.save_roster(&state, first_new, &indices)
+                }
+                _ => self.store.save_chat_headers(&state),
+            };
+            self.retry_chat_headers.set(result.is_err());
+            drop(state);
+            if result.is_err() { self.notice("Could not save chat details"); }
+        }
+        self.queue_chat_refresh();
     }
     pub fn receive_message(
         self: &Rc<Self>,
@@ -3134,6 +3249,7 @@ impl Ui {
         historical: bool,
         receipt_to: Option<String>,
     ) -> bool {
+        message.mentioned = self.store.message_mentions(owner, &peer, &message).unwrap_or(false);
         if message.action.is_some() {
             let previous_reaction_target=match &message.action {
                 Some(crate::message_actions::Action::React{target,..})=>self.store.action_target(owner,&peer,target,"react").ok(),
@@ -3226,7 +3342,8 @@ impl Ui {
         let mut message_own = message.own;
         let receipt_id = message.wire_id.clone();
         let notify =
-            known.is_none() && !visible && !message.own && !historical && c.notifications == "all";
+            known.is_none() && !visible && !message.own && !historical
+                && (matches!(c.notifications.as_str(), "all" | "") || c.notifications == "mentions" && message.mentioned);
         let notification_title = c.display_name().to_string();
         let notification_body = message.preview();
         if let Some(known) = known.clone() {
@@ -3346,6 +3463,7 @@ impl Ui {
             .or(known.as_ref())
             .and_then(|id| c.messages.iter().find(|message| &message.id == id));
         let mut saved = self.store.save_chat_message(owner, c, changed).is_ok();
+        if saved { c.unread_mentions = self.store.unread_mention_count(owner, &peer); }
         drop(s);
         if !saved {
             self.notice("Local history could not be saved. Check free space and permissions.");
@@ -3366,10 +3484,10 @@ impl Ui {
             }
         }
         if saved {
-            if let Some(id) = known {
+            if let Some(id) = known.as_deref() {
                 saved = self
                     .store
-                    .merge_aliases(owner, &peer, message_own, &id, &incoming_aliases)
+                    .merge_aliases(owner, &peer, message_own, id, &incoming_aliases)
                     .is_ok();
             }
         }
@@ -3384,7 +3502,8 @@ impl Ui {
             }
         }
         if saved {
-            match self.store.reconcile_actions(owner, &peer) {
+            let id = known.as_deref().unwrap_or(&incoming_id);
+            match self.store.reconcile_message_actions(owner, &peer, id) {
                 Ok(true) => self.sync_actions(owner, &peer),
                 Ok(false) => {}
                 Err(_) => {

@@ -48,6 +48,20 @@ impl Ui {
             self.store_queued_row(owner, peer, message);
         }
     }
+    // Persist only the appended items, atomically, before any network dispatch.
+    // Re-saving unrelated history here could overwrite a concurrent receipt.
+    pub(crate) fn persist_appended(&self, count: usize) -> bool {
+        let state = self.state.borrow();
+        if state.account.is_empty() {
+            return true;
+        }
+        let chat = state.current();
+        let appended = &chat.messages[chat.messages.len() - count..];
+        let saved = self.store.save_chat_messages(&state.account, chat, appended);
+        drop(state);
+        self.report_write(saved)
+    }
+
     pub fn send_library_file(self: &Rc<Self>, path: &std::path::Path, sticker: bool) -> bool {
         if !sticker {
             return self.stage_attachment_files(vec![gtk::gio::File::for_path(path)]);
@@ -145,7 +159,7 @@ impl Ui {
             ids.push(id);
         }
         drop(state);
-        if !self.persist() {
+        if !self.persist_appended(ids.len()) {
             self.state
                 .borrow_mut()
                 .current_mut()
@@ -241,7 +255,7 @@ impl Ui {
             };
         }
         drop(state);
-        if !self.persist() {
+        if !self.persist_appended(1) {
             self.state
                 .borrow_mut()
                 .current_mut()
@@ -396,16 +410,14 @@ impl Ui {
                 return;
             };
             if selected.is_none() {
-                if let Some(chat) = ui
-                    .state
-                    .borrow_mut()
-                    .chats
-                    .iter_mut()
-                    .find(|chat| chat.jid == peer)
-                {
+                let saved = {
+                    let mut state = ui.state.borrow_mut();
+                    let Some(chat) = state.chats.iter_mut().find(|chat| chat.jid == peer) else { return };
                     chat.remember_selection(mode);
-                }
-                if !ui.persist() {
+                    ui.store.save_chat_message(&owner, chat, None)
+                };
+                if saved.is_err() {
+                    ui.notice("Could not save the encryption choice. Your message is queued.");
                     return;
                 }
                 if mode == Mode::Plain {
@@ -413,6 +425,7 @@ impl Ui {
                 }
             }
             for message in messages {
+                if message.requires_confidentiality()&&!mode.encrypted(){ui.fail_queued_selection(&owner,&peer,vec![message],"Claim links require end-to-end encryption. Enable encryption and retry the existing link.");continue;}
                 // A user may remove a queued message while the key check is running.
                 let Some(mut current) =
                     ui.store
@@ -601,8 +614,10 @@ impl Ui {
             if let Some(row) = self.state.borrow_mut().current_mut().messages.iter_mut().find(|row| row.id == *id) {
                 *row = message.clone();
             }
-            if self.persist() {
+            if self.store.save_outbox_row(&owner, peer, &message).is_ok() {
                 self.command(Command::Send { peer: peer.into(), message, quote: String::new() });
+            } else {
+                self.notice("Could not save this retry. Check free space and permissions.");
             }
         }
     }
@@ -999,6 +1014,10 @@ mod tests {
             "The connection is unavailable".to_owned(),
             "Legacy OMEMO is not ready".to_owned(),
         ] {
+            // Independent failures share the same visible title. A real burst
+            // deliberately suppresses that toast for 30 s, even after dismissal.
+            // Isolate each case so every failure's actions are actually checked.
+            ui.feedback.replace(Default::default());
             ui.fail_queued_selection(OWNER, ROOM, vec![message.clone()], &reason);
             settle(300);
             assert!(shows_text(ui.toast.upcast_ref(), "Message not sent. See Message Details."), "{reason}");

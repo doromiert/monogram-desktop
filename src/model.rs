@@ -38,6 +38,7 @@ pub struct Message {
     pub edit_history: Vec<String>,
     pub retracted: bool,
     pub unread: bool,
+    pub mentioned: bool,
     pub id: String,
     pub author: String,
     pub text: String,
@@ -93,6 +94,7 @@ impl Default for Message {
             edit_history: vec![],
             retracted: false,
             unread: false,
+            mentioned: false,
             id: new_id(),
             author: String::new(),
             text: String::new(),
@@ -125,6 +127,7 @@ impl Default for Message {
     }
 }
 impl Message {
+    pub fn requires_confidentiality(&self)->bool { self.text.contains("monogram-xmr:claim?") || self.text.contains("monero-wallet:?seed=") }
     pub fn reply_preview(&self) -> String {
         let preview = self.preview();
         // Leave visible truncation to the width-aware two-line widget.
@@ -312,6 +315,9 @@ pub struct Chat {
     pub room_can_send: bool,
     pub room_autojoin: Option<bool>,
     pub room_nick: Option<String>,
+    // History lives in the messages table. Fixtures can still supply messages
+    // when deserializing a Chat, but saving metadata never walks the viewport.
+    #[serde(skip_serializing)]
     pub messages: Vec<Message>,
     #[serde(skip)]
     pub latest: Option<MessagePreview>,
@@ -325,11 +331,16 @@ pub struct Chat {
     pub unread_mark: bool,
     pub jid: String,
     pub pinned: bool,
+    #[serde(skip)]
+    pub draft_write_pending: bool,
     pub draft: String,
     pub draft_reply: String,
     pub draft_formatting: Option<crate::formatting::Markup>,
 }
 impl Chat {
+    pub fn muted_unread(&self) -> bool {
+        !matches!(self.notifications.as_str(), "all" | "") && self.unread_mentions == 0
+    }
     pub fn display_name(&self) -> &str { if self.local_name.is_empty() { &self.name } else { &self.local_name } }
     pub fn encryption_preference(&self) -> Preference {
         self.sending_preference.unwrap_or(if self.encryption {
@@ -420,7 +431,7 @@ impl Folder {
         }
         if c.unread_mentions == 0
             && ((self.exclude_muted
-                && !matches!(c.notifications.as_str(), "all" | "mentions" | ""))
+                && c.muted_unread())
                 || (self.exclude_read && c.unread == 0 && !c.unread_mark))
         {
             return false;
@@ -545,46 +556,99 @@ impl State {
             .find(|c| c.id == self.active)
             .expect("active chat")
     }
-    pub fn filtered(&self, query: &str) -> Vec<Chat> {
+    pub fn filtered(&self, query: &str) -> Vec<&Chat> {
+        self.filtered_indices(query).into_iter().map(|i| &self.chats[i]).collect()
+    }
+    pub(crate) fn filtered_indices(&self, query: &str) -> Vec<usize> {
+        use std::cmp::Reverse;
         let q = query.to_lowercase();
-        let mut out: Vec<_> = self
-            .chats
-            .iter()
-            .filter(|c| {
-                self.folders.get(&self.folder).is_none_or(|f| f.matches(c))
-                    && (q.is_empty()
-                        || c.name.to_lowercase().contains(&q)
-                        || c.messages
-                            .iter()
-                            .any(|m| m.text.to_lowercase().contains(&q)))
+        let folder = self.folders.get(&self.folder);
+        let mut pins = std::collections::HashMap::new();
+        if let Some(folder) = folder {
+            for (position, id) in folder.pinned.iter().enumerate() {
+                pins.entry(id).or_insert(position);
+            }
+        }
+        let mut out: Vec<_> = self.chats.iter().enumerate()
+            .filter(|(_, c)| {
+                folder.is_none_or(|f| f.matches(c)) && (q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || c.messages.iter().any(|m| m.text.to_lowercase().contains(&q)))
             })
-            .cloned()
-            .collect();
-        let folder_pins=self.folders.get(&self.folder).map(|f|f.pinned.as_slice()).unwrap_or(&[]);
-        out.sort_by(|a, b| {
-            let ap=folder_pins.iter().position(|id|id==&a.id).unwrap_or(usize::MAX);let bp=folder_pins.iter().position(|id|id==&b.id).unwrap_or(usize::MAX);
-            ap.cmp(&bp).then_with(||b.pinned.cmp(&a.pinned).then_with(|| {
-                if self.account.is_empty() || a.pinned {
-                    return std::cmp::Ordering::Equal;
-                }
-                b.latest_key().cmp(&a.latest_key())
-            }))
-        });
-        out
+            .map(|(index, chat)| {
+                // Inspect the loaded viewport once, not once per sort comparison.
+                let latest = if self.account.is_empty() || chat.pinned { None } else { chat.latest_key() };
+                let rank = pins.get(&chat.id).copied().unwrap_or(usize::MAX);
+                ((rank, !chat.pinned, Reverse(latest)), index)
+            }).collect();
+        out.sort_by_key(|(key, _)| *key);
+        out.into_iter().map(|(_, index)| index).collect()
     }
     pub fn chat_for(&mut self, peer: &str) -> &mut Chat {
-        if !self.chats.iter().any(|c| c.jid == peer) {
-            self.chats.push(Chat {
-                id: peer.into(),
-                jid: peer.into(),
-                name: peer.into(),
-                color: "blue".into(),
-                subtitle: String::new(),
-                notifications: "all".into(),
-                ..Default::default()
-            })
+        let index = self.chats.iter().position(|c| c.jid == peer)
+            .unwrap_or_else(|| self.insert_chat(peer));
+        &mut self.chats[index]
+    }
+
+    fn insert_chat(&mut self, peer: &str) -> usize {
+        let index = self.chats.len();
+        self.chats.push(Chat {
+            id: peer.into(),
+            jid: peer.into(),
+            name: peer.into(),
+            color: "blue".into(),
+            notifications: "all".into(),
+            ..Default::default()
+        });
+        index
+    }
+
+    /// Keep server order and avoid scanning every conversation for each
+    /// incoming contact. A full roster also clears contacts it omits.
+    pub(crate) fn apply_roster(
+        &mut self,
+        update: crate::contact_access::RosterUpdate,
+    ) -> (Vec<usize>, Vec<String>) {
+        let before = self.chats.len();
+        let mut positions = (update.items.len() > 1).then(|| {
+            self.chats.iter().enumerate().map(|(i, c)| (c.jid.clone(), i))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let mut listed = update.full.then(|| vec![false; before]);
+        let mut changed = Vec::new();
+        let mut resolved = Vec::new();
+        for item in update.items {
+            let index = if let Some(positions) = &mut positions {
+                *positions.entry(item.jid.clone()).or_insert_with(|| self.insert_chat(&item.jid))
+            } else {
+                self.chats.iter().position(|c| c.jid == item.jid)
+                    .unwrap_or_else(|| self.insert_chat(&item.jid))
+            };
+            if let Some(flag) = listed.as_mut().and_then(|seen| seen.get_mut(index)) {
+                *flag = true;
+            }
+            let chat = &mut self.chats[index];
+            let contact = item.subscription != "remove" && !chat.group && chat.jid != self.account;
+            let rename = !item.name.is_empty() && chat.name != item.name;
+            if index >= before || rename || chat.contact != contact {
+                if rename { chat.name = item.name; }
+                chat.contact = contact;
+                changed.push(index);
+            }
+            if matches!(item.subscription.as_str(), "from" | "both") {
+                resolved.push(item.jid);
+            }
         }
-        self.chats.iter_mut().find(|c| c.jid == peer).unwrap()
+        if let Some(listed) = listed {
+            for (index, present) in listed.into_iter().enumerate() {
+                let chat = &mut self.chats[index];
+                if !present && !chat.group && chat.contact {
+                    chat.contact = false;
+                    changed.push(index);
+                }
+            }
+        }
+        (changed, resolved)
     }
     pub fn message(&self, id: &str) -> Option<&Message> {
         self.current().messages.iter().find(|m| m.id == id)
@@ -666,6 +730,49 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn roster_deltas_keep_contact_order_groups_and_omitted_peers() {
+        use crate::contact_access::{Item, RosterUpdate};
+        let owner = "owner@fixture.invalid";
+        let a = "alice@fixture.invalid";
+        let b = "bob@fixture.invalid";
+        let room = "group@fixture.invalid";
+        let mut state = State::live(owner, vec![]);
+        state.chat_for(a).contact = true;
+        state.chat_for(a).name = "Alice".into();
+        state.chat_for(room).group = true;
+        let item = |jid: &str, name: &str, subscription: &str| Item {
+            jid: jid.into(), name: name.into(), subscription: subscription.into(),
+            ..Default::default()
+        };
+        let update = RosterUpdate {
+            full: false,
+            items: vec![item(b, "Bob", "both"), item(b, "", "to"), item(owner, "", "both")],
+        };
+        let (_, accepted) = state.apply_roster(update.clone());
+        assert_eq!(accepted, [b, owner]);
+        assert_eq!(state.chats.len(), 4);
+        assert!(state.chat_for(a).contact);
+        assert!(state.chat_for(b).contact);
+        assert!(!state.chat_for(owner).contact);
+        assert!(state.apply_roster(update).0.is_empty());
+        let full = RosterUpdate {
+            full: true,
+            items: vec![item(b, "", "both"), item(room, "", "to")],
+        };
+        assert_eq!(state.apply_roster(full.clone()).0, [1]);
+        assert!(state.apply_roster(full).0.is_empty());
+        assert!(!state.chat_for(a).contact);
+        assert_eq!(state.chat_for(a).name, "Alice");
+        assert!(!state.chat_for(room).contact);
+        assert_eq!(state.chat_for(b).name, "Bob");
+        state.apply_roster(RosterUpdate {
+            full: false, items: vec![item(b, "", "remove")],
+        });
+        assert!(!state.chat_for(b).contact);
+        assert_eq!(state.chats.iter().map(|c| c.jid.as_str()).collect::<Vec<_>>(), [owner, a, room, b]);
+    }
+
     #[test]
     fn folder_visible_reordering_preserves_hidden_all_position() {
         let mut state = State::demo();

@@ -149,7 +149,7 @@ impl Ui {
                 return;
             }
             ui.state.borrow_mut().current_mut().remember_selection(mode);
-            if !ui.persist() {
+            if !ui.persist_header(ui.state.borrow().current()) {
                 ui.state.borrow_mut().current_mut().automatic_encryption = None;
                 return;
             }
@@ -210,7 +210,9 @@ impl Ui {
             chat.encryption = preference.forced().is_some_and(Mode::encrypted);
         }
         drop(state);
-        self.persist();
+        if let Some(chat) = self.state.borrow().chats.iter().find(|chat| chat.jid == peer) {
+            self.persist_header(chat);
+        }
         self.update_mode();
     }
 
@@ -227,6 +229,8 @@ impl Ui {
             chat.encryption = false;
         }
         drop(state);
-        self.persist();
+        if let Some(chat) = self.state.borrow().chats.iter().find(|chat| chat.jid == peer) {
+            self.persist_header(chat);
+        }
     }
 }

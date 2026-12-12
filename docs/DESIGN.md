@@ -106,6 +106,10 @@ does not reserve the full bubble maximum as blank trailing space.
 The bubble height is measured at its final content-fitted width. A changed fitted
 width requests remeasurement after allocation, preventing stale wrapped-message
 heights and extra space when the window narrows.
+Allocation starts at that same fitted width and only narrows it while the row's
+available width stays unchanged. It resets on window/column resizing and respects
+new child minima. This prevents preview pictures and inline delivery status from
+alternating between wide and wrapped layouts across frames.
 
 Empty folders and searches use native compact status pages inside the same expanding
 sidebar stack as populated lists, retaining directional sliding in both directions.

@@ -716,6 +716,16 @@ fn crypto_history_failures(ui: &Rc<Ui>) {
 
 /// Actual account/security widgets and composer, on a private bus, keyring and server.
 pub fn run_crypto(ui: Rc<Ui>) {
+    glib::spawn_future_local(run_crypto_fixture(ui));
+}
+
+async fn connect_fixture(ui: &Rc<Ui>, config: Account) {
+    assert!(ui.connect_account(
+        config, "fixture-password".into(), true, &gtk::gio::Cancellable::new(),
+    ).await.unwrap());
+}
+
+async fn run_crypto_fixture(ui: Rc<Ui>) {
     use crate::{
         crypto::service::Request,
         protocol::{BackendEvent, Command, Session},
@@ -743,7 +753,7 @@ pub fn run_crypto(ui: Rc<Ui>) {
         31,
         tx,
     )));
-    let stage = Cell::new(0);
+    let stage = Rc::new(Cell::new(0));
     let poll_smoke = PollSmoke::default();
     let forward_smoke = ForwardSmoke::default();
     let download_smoke = crate::download_smoke::DownloadSmoke::default();
@@ -755,7 +765,7 @@ pub fn run_crypto(ui: Rc<Ui>) {
     ui.store
         .set_pref("notifications:erin@localhost", "false")
         .unwrap();
-    ui.connect_account(config.clone(), "fixture-password".into());
+    connect_fixture(&ui, config.clone()).await;
     let chat = ui.state.borrow_mut().chat_for("frank@localhost").id.clone();
     ui.select_chat(&chat);
     glib::timeout_add_local(Duration::from_millis(80), move || {
@@ -998,9 +1008,13 @@ pub fn run_crypto(ui: Rc<Ui>) {
             5 => {
                 crypto_history_failures(&ui);
                 ui.activate_state(State::demo());
-                ui.connect_account(config.clone(), "fixture-password".into());
-                ui.select_chat(&chat);
-                stage.set(7);
+                stage.set(102);
+                let (ui, config, chat, stage) = (ui.clone(), config.clone(), chat.clone(), stage.clone());
+                glib::spawn_future_local(async move {
+                    connect_fixture(&ui, config).await;
+                    ui.select_chat(&chat);
+                    stage.set(7);
+                });
             }
             9 => {
                 let m = ui
@@ -1258,22 +1272,23 @@ pub fn run(ui: Rc<Ui>) {
     });
 }
 
-fn sign_in(ui: &Ui, config: &Account, button_label: &str, password: &str) {
-    fn entry(widget: &gtk::Widget, title: &str) -> Option<adw::EntryRow> {
-        if let Some(row) = widget.downcast_ref::<adw::EntryRow>() {
-            if row.title() == title {
-                return Some(row.clone());
-            }
+pub(crate) fn entry(widget: &gtk::Widget, title: &str) -> Option<adw::EntryRow> {
+    if let Some(row) = widget.downcast_ref::<adw::EntryRow>() {
+        if row.title() == title {
+            return Some(row.clone());
         }
-        let mut child = widget.first_child();
-        while let Some(w) = child {
-            if let Some(found) = entry(&w, title) {
-                return Some(found);
-            }
-            child = w.next_sibling();
-        }
-        None
     }
+    let mut child = widget.first_child();
+    while let Some(w) = child {
+        if let Some(found) = entry(&w, title) {
+            return Some(found);
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
+fn sign_in(ui: &Ui, config: &Account, button_label: &str, password: &str) {
     button(&ui.window.clone().upcast(), button_label)
         .expect("welcome sign-in action")
         .emit_clicked();
@@ -1320,7 +1335,7 @@ pub fn run_live(ui: Rc<Ui>) {
     assert!(ui.on_welcome());
     assert!(ui.store.accounts().is_empty());
     sign_in(&ui, &config, "Sign In", "incorrect-fixture-password");
-    let stage = Cell::new(100);
+    let stage = Rc::new(Cell::new(100));
     let poll_smoke = PollSmoke::default();
     let forward_smoke = ForwardSmoke::default();
     let download_smoke = crate::download_smoke::DownloadSmoke::default();
@@ -1526,12 +1541,16 @@ pub fn run_live(ui: Rc<Ui>) {
                             .flat_map(|c| &c.messages)
                             .all(|m| m.text != "Durable draft 🌿")
                     );
-                    ui.connect_account(config.clone(), "fixture-password".into());
-                    let peer = ui.state.borrow_mut().chat_for("bob@localhost").id.clone();
-                    ui.select_chat(&peer);
-                    assert_eq!(ui.composer_text(), "Durable draft 🌿");
-                    assert_eq!(ui.replying.borrow().as_deref(), Some(reply.id.as_str()));
-                    stage.set(3);
+                    stage.set(102);
+                    let (ui, config, stage) = (ui.clone(), config.clone(), stage.clone());
+                    glib::spawn_future_local(async move {
+                        connect_fixture(&ui, config).await;
+                        let peer = ui.state.borrow_mut().chat_for("bob@localhost").id.clone();
+                        ui.select_chat(&peer);
+                        assert_eq!(ui.composer_text(), "Durable draft 🌿");
+                        assert_eq!(ui.replying.borrow().as_deref(), Some(reply.id.as_str()));
+                        stage.set(3);
+                    });
                 }
             }
             6 => {

@@ -7,6 +7,16 @@ use std::{
     time::Instant,
 };
 
+// Keep the full body for final decoding only. A plain message or legacy poll
+// can only match text already present in its body. A structured poll also
+// contributes option labels and the question, so always decode those rows.
+const SEARCH_ARCHIVE: &str = "
+    SELECT peer,body,
+        CASE WHEN COALESCE(json_type(body,'$.poll'),'null')='null'
+             THEN json_extract(body,'$.text') END
+    FROM messages WHERE account=? AND COALESCE(json_extract(body,'$.retracted'),0)=0
+    ORDER BY timestamp DESC,id DESC";
+
 pub const PAGE: u32 = 36;
 pub const SCREENS: f64 = 2.0;
 
@@ -244,13 +254,22 @@ impl Store {
         &self,
         owner: &str,
         query: &str,
+        mut cancelled: impl FnMut() -> bool,
     ) -> rusqlite::Result<Vec<(String, Message)>> {
-        let mut statement = self.db.prepare("SELECT peer,body FROM messages WHERE account=? AND COALESCE(json_extract(body,'$.retracted'),0)=0 ORDER BY timestamp DESC,id DESC")?;
+        let mut statement = self.db.prepare(SEARCH_ARCHIVE)?;
         let mut rows = statement.query([owner])?;
         let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            let body: String = row.get(1)?;
-            let Ok(message) = Message::decode(&body) else {
+        while !cancelled() {
+            let Some(row) = rows.next()? else { break };
+            if let Ok(text) = row.get_ref(2)?.as_str()
+                && !text.to_lowercase().contains(query)
+            {
+                continue;
+            }
+            let Ok(body) = row.get_ref(1)?.as_str() else {
+                continue;
+            };
+            let Ok(message) = Message::decode(body) else {
                 continue;
             };
             if message.content_text().to_lowercase().contains(query) {
@@ -339,5 +358,94 @@ mod bounds_tests {
         assert_eq!(retained(&rows, 4000.0..4500.0), 29..56);
         let kept = retained(&rows, 0.0..500.0);
         assert_eq!(kept, 0..16);
+    }
+}
+
+#[cfg(test)]
+mod archive_search_tests {
+    use super::*;
+    use crate::polls::{OptionValue, Poll, Source};
+
+    #[test]
+    fn search_streams_in_account_order_and_stops_obsolete_queries() {
+        let store = Store::open(true).unwrap();
+        let db = &store.db;
+        let owner = "local@example.invalid";
+        let peer = "friend@example.invalid";
+        db.execute("INSERT INTO accounts VALUES(?, '{}')", [owner])
+            .unwrap();
+        db.execute("INSERT INTO chats VALUES(?,?, '{}')", params![owner, peer])
+            .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        for n in 0..1000 {
+            let id = format!("msg-{n:04}");
+            let m = Message {
+                id: id.clone(),
+                timestamp: id.clone(),
+                text: "Świat".into(),
+                retracted: n == 999,
+                ..Default::default()
+            };
+            tx.execute(
+                "INSERT INTO messages VALUES(?,?,?,?,?)",
+                params![owner, peer, id, id, serde_json::to_string(&m).unwrap()],
+            )
+            .unwrap();
+        }
+        let poll = Message {
+            id: "poll".into(),
+            poll_source: Source::Structured,
+            poll: Some(Poll {
+                question: "Which?".into(),
+                description: String::new(),
+                options: vec![OptionValue {
+                    emoji: "🍐".into(),
+                    label: "Pear".into(),
+                }],
+                multiple: false,
+                closed: false,
+            }),
+            ..Default::default()
+        };
+        tx.execute(
+            "INSERT INTO messages VALUES(?,?,'poll','z',?)",
+            params![owner, peer, serde_json::to_string(&poll).unwrap()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let mut stmt = db.prepare(SEARCH_ARCHIVE).unwrap();
+        assert_eq!(
+            stmt.query_row([owner], |r| r.get::<_, String>(0)).unwrap(),
+            peer
+        );
+        assert!(
+            stmt.get_status(rusqlite::StatementStatus::VmStep) < 1000,
+            "search sorted the archive before yielding its first row"
+        );
+        let matches = store.search_archive(owner, "świat", || false).unwrap();
+        assert_eq!(matches.len(), 100);
+        assert_eq!(matches[0].1.id, "msg-0998");
+        assert_eq!(matches[99].1.id, "msg-0899");
+        assert_eq!(
+            store.search_archive(owner, "pear", || false).unwrap()[0]
+                .1
+                .id,
+            "poll"
+        );
+        assert!(
+            store
+                .search_archive("other@example.invalid", "świat", || false)
+                .unwrap()
+                .is_empty()
+        );
+        let mut visited = 0;
+        let matches = store
+            .search_archive(owner, "świat", || {
+                visited += 1;
+                visited > 5
+            })
+            .unwrap();
+        assert_eq!(visited, 6);
+        assert_eq!(matches.len(), 4); // One poll and four visible texts were visited.
     }
 }

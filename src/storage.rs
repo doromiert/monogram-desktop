@@ -8,6 +8,7 @@ mod request_store;
 #[path = "rooms/store.rs"]
 mod room_store;
 pub use request_store::{ContactRequest, PendingRequests, RoomInvitation};
+const INTERACTIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 pub struct Store {
     pub db: Connection,
 }
@@ -65,6 +66,16 @@ impl Store {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS link_previews(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,url TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT,PRIMARY KEY(account,url));CREATE INDEX IF NOT EXISTS link_previews_expiry ON link_previews(account,expires);")
     }
     pub fn open(memory: bool) -> rusqlite::Result<Self> {
+        Self::open_with_timeout(memory, INTERACTIVE_TIMEOUT)
+    }
+
+    // Only the startup worker can afford to wait through a competing writer.
+    // Always return the connection with the short interactive timeout.
+    pub(crate) fn open_at_startup(memory: bool) -> rusqlite::Result<Self> {
+        Self::open_with_timeout(memory, std::time::Duration::from_secs(5))
+    }
+
+    fn open_with_timeout(memory: bool, wait: std::time::Duration) -> rusqlite::Result<Self> {
         let db = if memory {
             Connection::open_in_memory()?
         } else {
@@ -78,15 +89,38 @@ impl Store {
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
             let path = root.join("history.sqlite3");
             let db = Connection::open(&path)?;
+            db.busy_timeout(wait)?;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
             // Media history readers must not block foreground message writes.
             db.pragma_update(None, "journal_mode", "WAL")?;
             db
         };
         db.execute_batch("PRAGMA foreign_keys=ON;CREATE TABLE IF NOT EXISTS accounts(jid TEXT PRIMARY KEY,config TEXT NOT NULL);CREATE TABLE IF NOT EXISTS chats(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,peer));CREATE TABLE IF NOT EXISTS messages(account TEXT NOT NULL,peer TEXT NOT NULL,id TEXT NOT NULL,timestamp TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,peer,id),FOREIGN KEY(account,peer) REFERENCES chats(account,peer) ON DELETE CASCADE);CREATE INDEX IF NOT EXISTS message_order ON messages(account,peer,timestamp,id);CREATE TABLE IF NOT EXISTS aliases(account TEXT NOT NULL,peer TEXT NOT NULL,own INTEGER NOT NULL,alias TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(account,peer,own,alias));CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-        db.busy_timeout(std::time::Duration::from_millis(250))?;
         let store = Self { db };
         store.init_actions()?;
+        // A cross-chat search needs one recency order for the whole account.
+        // message_order puts peer first and would sort the archive on every keypress.
+        store.db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS account_message_order ON messages(account,timestamp,id);"
+        )?;
+        // These maintenance queries run on every open or incoming message.
+        // Partial indexes keep them proportional to pending work, not archive size.
+        store.db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS unread_rollup ON messages(account,peer,
+                COALESCE(json_extract(body,'$.retracted'),0),json_extract(body,'$.mentioned'),
+                COALESCE(json_extract(body,'$.own'),0),COALESCE(json_extract(body,'$.unavailable'),0))
+                WHERE json_extract(body,'$.unread')=1;
+             CREATE INDEX IF NOT EXISTS unread_bases ON message_bases(account,peer)
+                WHERE json_extract(body,'$.unread')=1;
+             CREATE INDEX IF NOT EXISTS unread_events ON action_events(account,peer)
+                WHERE json_extract(body,'$.unread')=1;
+             CREATE INDEX IF NOT EXISTS sending_messages ON messages(account)
+                WHERE json_extract(body,'$.delivery')='sending';
+             CREATE INDEX IF NOT EXISTS sending_bases ON message_bases(account)
+                WHERE json_extract(body,'$.delivery')='sending';
+             CREATE INDEX IF NOT EXISTS missing_mentions ON messages(account)
+                WHERE json_extract(body,'$.unread')=1 AND json_type(body,'$.mentioned') IS NULL;"
+        )?;
         store.init_selection_actions()?;
         store.init_media()?;
         store.init_rooms()?;
@@ -99,6 +133,7 @@ impl Store {
         for account in store.accounts(){store.migrate_chat_defaults(&account.jid)?;}
         store.db.execute_batch("CREATE INDEX IF NOT EXISTS queued_outbox ON messages(account,timestamp,id) WHERE json_extract(body,'$.outbox_pending')=1;")?;
         store.db.execute_batch("CREATE TABLE IF NOT EXISTS upload_captions(account TEXT NOT NULL,peer TEXT NOT NULL,id TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(account,peer,id),FOREIGN KEY(account,peer,id) REFERENCES messages(account,peer,id) ON DELETE CASCADE);CREATE INDEX IF NOT EXISTS upload_caption_parent ON upload_captions(account,peer,parent);")?;
+        store.db.busy_timeout(INTERACTIVE_TIMEOUT)?;
         Ok(store)
     }
     pub fn accounts(&self) -> Vec<Account> {
@@ -182,45 +217,203 @@ impl Store {
         }
         let tx = self.db.unchecked_transaction()?;
         for c in &s.chats {
-            let mut body = serde_json::to_value(c).unwrap();
-            body.as_object_mut().unwrap().remove("messages");
-            tx.execute("INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET body=excluded.body",params![s.account,c.jid,body.to_string()])?;
+            self.save_chat_metadata(&s.account, c)?;
             for m in &c.messages {
                 self.upsert_message(&s.account, &c.jid, m)?;
             }
+            self.save_mention_count(&s.account, &c.jid)?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO preferences VALUES (?,?)",
             params![format!("active-chat:{}", s.account), s.active],
         )?;
         if folders_changed {
-        let previous:serde_json::Value=serde_json::from_str(&self.pref(&format!("folders:{}",s.account),"{}")).unwrap_or_default();
-        let mut rooms=std::collections::BTreeSet::<String>::new();for value in previous["rooms"].as_array().into_iter().flatten(){if let Some(jid)=value.as_str(){rooms.insert(jid.into());}}
-        rooms.extend(s.chats.iter().filter(|c|c.group).map(|c|c.id.clone()));
-        let folders = serde_json::json!({"rules":s.folders,"order":s.folder_order,"all_hidden":s.all_folder_hidden,"rooms":rooms});
-        tx.execute(
-            "INSERT OR REPLACE INTO preferences VALUES (?,?)",
-            params![format!("folders:{}", s.account), folders.to_string()],
-        )?;
+            self.write_folders(s)?;
         }
         tx.commit()
     }
+
+    pub(crate) fn save_folders(&self, s: &State) -> rusqlite::Result<()> {
+        if s.account.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        self.write_folders(s)?;
+        tx.commit()
+    }
+
+    fn write_folders(&self, s: &State) -> rusqlite::Result<()> {
+        let key = format!("folders:{}", s.account);
+        let previous: serde_json::Value = serde_json::from_str(&self.pref(&key, "{}")).unwrap_or_default();
+        let mut rooms = std::collections::BTreeSet::<String>::new();
+        if let Some(values) = previous["rooms"].as_array() {
+            rooms.extend(values.iter().filter_map(|value| value.as_str().map(str::to_owned)));
+        }
+        rooms.extend(s.chats.iter().filter(|chat| chat.group).map(|chat| chat.id.clone()));
+        let folders = serde_json::json!({
+            "rules": s.folders,
+            "order": s.folder_order,
+            "all_hidden": s.all_folder_hidden,
+            "rooms": rooms,
+        });
+        self.set_pref(&key, &folders.to_string())
+    }
+
+    /// Roster pushes only own two fields. In particular, a more recent draft
+    /// or unread count may already be on disk when the roster arrives.
+    pub(crate) fn save_roster(
+        &self,
+        state: &State,
+        first_new: usize,
+        changed: &[usize],
+    ) -> rusqlite::Result<()> {
+        if state.account.is_empty() || changed.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        {
+            // Fresh roster entries have Chat's serde defaults except for
+            // the fields set by insert_chat and apply_roster. Existing
+            // conversations need their full metadata if their row is missing.
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO chats(account,peer,body) VALUES (
+                    ?1,?2,coalesce(?7,json_object('id',?2,'jid',?2,'name',?3,
+                    'contact',json(?4),'color',?5,'notifications',?6)))
+                 ON CONFLICT(account,peer) DO UPDATE SET
+                    body=json_set(chats.body,'$.name',?3,'$.contact',json(?4))",
+            )?;
+            // A new account starts with a synthetic Saved Messages chat.
+            // Persist it ahead of the first batch, preserving the row order.
+            let saved = (first_new == 1 && state.chats[0].id == "saved"
+                && !changed.contains(&0)).then_some(0);
+            for index in saved.into_iter().chain(changed.iter().copied()) {
+                let chat = &state.chats[index];
+                let existing = (index < first_new).then(|| serde_json::to_string(chat).unwrap());
+                upsert.execute(params![
+                    state.account, chat.jid, chat.name, if chat.contact { "true" } else { "false" },
+                    chat.color, chat.notifications, existing,
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn save_chat_headers(&self, state: &State) -> rusqlite::Result<()> {
+        if state.account.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for chat in &state.chats {
+            self.save_chat_metadata(&state.account, chat)?;
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn save_chat_metadata(&self, account: &str, chat: &Chat) -> rusqlite::Result<()> {
+        self.db.prepare_cached(
+            "INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET body=excluded.body
+             WHERE chats.body IS NOT excluded.body",
+        )?.execute(params![account, chat.jid, serde_json::to_string(chat).unwrap()])?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_legacy_pin(&self, account: &str, peer: &str) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE chats SET body=json_remove(body,'$.automatic_encryption') WHERE account=? AND peer=?",
+            params![account, peer],
+        )?;
+        Ok(())
+    }
+
+    fn without_busy_wait<T>(&self, work: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        self.db.busy_timeout(std::time::Duration::ZERO)?;
+        let result = work();
+        self.db.busy_timeout(INTERACTIVE_TIMEOUT)?;
+        result
+    }
+
+    /// Avoid spending an interactive timeout for each pending draft while
+    /// another connection owns the writer lock. The caller retries on GTK.
+    pub(crate) fn try_save_navigation(&self, state: &State) -> rusqlite::Result<()> {
+        self.without_busy_wait(|| self.save_active_chat(state))
+    }
+
+    /// Check once per incoming batch, before mutating the in-memory timeline.
+    /// This is a contention hint, not a reservation. The real transactions
+    /// retain their normal timeout and error handling if another writer races.
+    pub(crate) fn history_writer_busy(&self) -> bool {
+        if self.db.path().is_none_or(str::is_empty) {
+            return false;
+        }
+        let probe = self.without_busy_wait(|| {
+            rusqlite::Transaction::new_unchecked(
+                &self.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?.rollback()
+        });
+        matches!(probe.err().and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    }
+
+    /// Switching a viewport never writes the messages it happened to display.
+    /// A peer opened from a profile may not yet have a row in local history.
+    pub(crate) fn save_active_chat(&self, state: &State) -> rusqlite::Result<()> {
+        if state.account.is_empty() {
+            return Ok(());
+        }
+        let chat = state.current();
+        let tx = self.db.unchecked_transaction()?;
+        for pending in state.chats.iter().filter(|chat| chat.draft_write_pending) {
+            self.save_draft(&state.account, pending)?;
+        }
+        tx.execute(
+            "INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO NOTHING",
+            params![state.account, chat.jid, serde_json::to_string(chat).unwrap()],
+        )?;
+        self.set_pref(&format!("active-chat:{}", state.account), &state.active)?;
+        tx.commit()
+    }
+
+    /// Keep read/mention counts and delivery updates made by background writers.
+    pub(crate) fn save_draft(&self, account: &str, chat: &Chat) -> rusqlite::Result<()> {
+        if account.is_empty() {
+            return Ok(());
+        }
+        self.db.execute(
+            "INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET
+             body=json_set(chats.body,
+                 '$.draft',json_extract(excluded.body,'$.draft'),
+                 '$.draft_reply',json_extract(excluded.body,'$.draft_reply'),
+                 '$.draft_formatting',json(json_extract(excluded.body,'$.draft_formatting')))",
+            params![account, chat.jid, serde_json::to_string(chat).unwrap()],
+        )?;
+        Ok(())
+    }
+
     pub fn save_chat_message(
         &self,
         account: &str,
         chat: &Chat,
         message: Option<&Message>,
     ) -> rusqlite::Result<()> {
+        self.save_chat_messages(account, chat, message)
+    }
+
+    pub(crate) fn save_chat_messages<'a>(
+        &self,
+        account: &str,
+        chat: &Chat,
+        messages: impl IntoIterator<Item = &'a Message>,
+    ) -> rusqlite::Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        let mut metadata = serde_json::to_value(chat).unwrap();
-        metadata.as_object_mut().unwrap().remove("messages");
-        tx.execute("INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET body=excluded.body",
-            params![account, chat.jid, metadata.to_string()])?;
-        if let Some(message) = message {
+        self.save_chat_metadata(account, chat)?;
+        for message in messages {
             self.upsert_message(account, &chat.jid, message)?;
         }
+        self.save_mention_count(account, &chat.jid)?;
         tx.commit()
     }
+
     pub(crate) fn save_outbox_row(
         &self,
         account: &str,
@@ -250,6 +443,9 @@ impl Store {
         transaction.commit()
     }
     fn upsert_message(&self, account: &str, peer: &str, m: &Message) -> rusqlite::Result<()> {
+        let mut tagged = m.clone();
+        tagged.mentioned = self.message_mentions(account, peer, m)?;
+        let m = &tagged;
         let confirmed;
         let m = if m.own && m.delivery != "read" && self.confirmed_read(account, peer, &m.id) {
             confirmed = {
@@ -663,7 +859,7 @@ impl Store {
         limit: u32,
     ) -> rusqlite::Result<Vec<Message>> {
         let (time, id) = before.unwrap_or(("~", "~"));
-        let mut stmt=self.db.prepare("SELECT body FROM messages WHERE account=? AND peer=? AND (timestamp,id)<(?,?) AND COALESCE(json_extract(body,'$.retracted'),0)=0 ORDER BY timestamp DESC,id DESC LIMIT ?")?;
+        let mut stmt=self.db.prepare_cached("SELECT body FROM messages WHERE account=? AND peer=? AND (timestamp,id)<(?,?) AND COALESCE(json_extract(body,'$.retracted'),0)=0 ORDER BY timestamp DESC,id DESC LIMIT ?")?;
         let mut rows: Vec<_> = stmt
             .query_map(params![a, peer, time, id, limit], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -886,6 +1082,60 @@ pub fn same_source(old: &Message, new: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn navigation_drafts_and_outbox_do_not_rewrite_unrelated_history() {
+        let store = Store::open(true).unwrap();
+        let owner = "me@fixture.invalid";
+        let peer = "friend@fixture.invalid";
+        store.save_account(&Account {
+            jid: owner.into(), host: String::new(), port: 5222, direct_tls: false,
+        }).unwrap();
+        let mut state = State::live(owner, vec![]);
+        state.active = state.chat_for(peer).id.clone();
+        let chat = state.current_mut();
+        chat.messages.push(Message {
+            id: "original".into(), wire_id: "original".into(), text: "original text".into(),
+            kind: "text".into(), ..Default::default()
+        });
+        state.chat_for("other@fixture.invalid");
+        store.save(&state).unwrap();
+        store.db.execute_batch("
+            CREATE TEMP TRIGGER no_updates BEFORE UPDATE ON messages
+              BEGIN SELECT RAISE(FAIL,'rewrote an existing message'); END;
+            CREATE TEMP TRIGGER no_replacement BEFORE INSERT ON messages WHEN NEW.id='original'
+              BEGIN SELECT RAISE(FAIL,'reinserted an existing message'); END;
+            CREATE TEMP TRIGGER no_unrelated_chats BEFORE UPDATE ON chats WHEN NEW.peer='other@fixture.invalid'
+              BEGIN SELECT RAISE(FAIL,'rewrote a different chat'); END;
+        ").unwrap();
+        // Simulate fresh metadata from a background receipt while the draft is still open.
+        store.db.execute("UPDATE chats SET body=json_set(body,'$.unread',42) WHERE peer=?", [peer]).unwrap();
+        store.save_active_chat(&state).unwrap();
+        state.all_folder_hidden = true;
+        store.save_folders(&state).unwrap();
+        assert!(store.load_windowed(owner).all_folder_hidden);
+        let chat = state.current_mut();
+        chat.draft = "draft 🦀".into();
+        chat.draft_reply = "original".into();
+        chat.draft_formatting = Some(crate::formatting::Markup { body: chat.draft.clone(), ..Default::default() });
+        store.save_draft(owner, chat).unwrap();
+        let restored = store.load_windowed(owner);
+        assert_eq!(restored.current().jid, peer);
+        assert_eq!(restored.current().draft, chat.draft);
+        assert_eq!(restored.current().draft_reply, "original");
+        assert_eq!(restored.current().draft_formatting, chat.draft_formatting);
+        assert_eq!(restored.current().unread, 42);
+        assert_eq!(restored.current().messages.len(), 1);
+        let outgoing = Message {
+            id: "outgoing".into(), wire_id: "outgoing".into(), own: true,
+            text: "fresh".into(), kind: "text".into(), ..Default::default()
+        };
+        store.save_chat_messages(owner, chat, [&outgoing]).unwrap();
+        assert_eq!(store.history(owner, peer, None, 100).len(), 2);
+        let metadata: String = store.db.query_row("SELECT body FROM chats WHERE peer=?", [peer], |r| r.get(0)).unwrap();
+        assert!(!metadata.contains("original text"));
+        assert!(!metadata.contains("draft_write_pending"));
+    }
+
     #[test]
     fn sent_encrypted_only_counts_own_encrypted_messages_to_that_peer() {
         let store = Store::open(true).unwrap();
@@ -1197,6 +1447,6 @@ impl Store {
         Ok(true)
     }
     pub fn interrupt_uploads(&self, owner: &str) -> rusqlite::Result<usize> {
-        self.db.execute("UPDATE messages SET body=json_set(body,'$.delivery','failed','$.upload.error','Upload interrupted. Retry to send.') WHERE account=? AND json_type(body,'$.upload')='object' AND COALESCE(json_extract(body,'$.delivery'),'')='sending'",[owner])
+        self.db.execute("UPDATE messages SET body=json_set(body,'$.delivery','failed','$.upload.error','Upload interrupted. Retry to send.') WHERE account=? AND json_type(body,'$.upload')='object' AND json_extract(body,'$.delivery')='sending'",[owner])
     }
 }

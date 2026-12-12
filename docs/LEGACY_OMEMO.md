@@ -6,6 +6,15 @@ Monogram Android’s Smack backend. It is the legacy profile from
 libomemo-c supplies the upstream Signal v3 ratchet. Legacy identities, sessions,
 trust decisions and Secret Service keys are separate from OMEMO 2.
 
+Published, trusted devices do not expire because they are quiet or have not sent
+replies. Android 0.2.268 disables Smack's 28-day expiry and 400-send cutoff to
+match this behavior, and records successful authenticated receives transactionally.
+Desktop already keeps these devices without age/count limits. Normal desktop
+encryption setup republishes its existing ID if another client aged it out;
+existing keys and ratchets are retained. The fix does not resurrect every inactive
+entry or override explicit rejection/removal. Previously omitted recipient keys
+cannot be reconstructed from ciphertext by refreshing a public bundle.
+
 **Conversation Security → Sending Encryption** controls outgoing packets.
 Automatic runs local encryption preparation with OMEMO 2 first and Legacy
 OMEMO second. The checks discard their ciphertext. A failed connection, timeout

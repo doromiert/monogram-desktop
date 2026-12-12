@@ -30,9 +30,8 @@ pub(crate) struct CachedTimeline {
 struct PreparedMessages {
     messages: Vec<Message>,
     days: Vec<String>,
-    links: Vec<Vec<crate::link_previews::ClickableUrl>>,
     emoji_only: Vec<bool>,
-    formatting:Vec<(crate::formatting::Display,crate::markdown::RichText,Option<crate::markdown::Document>)>,
+    formatting: Vec<crate::formatting_ui::PreparedText>,
     scope: (String, String),
     group: bool,
     serial: u64,
@@ -420,7 +419,7 @@ impl Ui {
         };
         let mut rendered = self.rendered_rows.borrow_mut();
         let mut previous_index = -1;
-        if messages.len() != rendered.rows.len()
+        if messages.is_empty() || messages.len() > rendered.rows.len()
             || messages.iter().any(|message| {
                 let Some(row) = rendered.rows.get(&message.id) else {
                     return true;
@@ -438,7 +437,32 @@ impl Ui {
         {
             return false;
         }
-        let position = self.capture_scroll_position();
+        // A newly positioned viewport often sheds rows outside its buffer. All
+        // surviving rows are already ordered and validated above. Keep them
+        // attached and preserve the anchor instead of planning a second render.
+        let position = if messages.len() < rendered.rows.len() {
+            let ids: HashSet<_> = messages.iter().map(|message| message.id.as_str()).collect();
+            let days: HashSet<_> = messages.iter().map(local_day).collect();
+            let removed: Vec<_> = rendered.rows.keys()
+                .filter(|id| !ids.contains(id.as_str())).cloned().collect();
+            let target = self.deletion_scroll_target(&removed);
+            for id in removed {
+                if let Some(row) = rendered.rows.remove(&id) {
+                    self.bubbles.borrow_mut().remove(&id);
+                    self.timeline.remove(&row.row);
+                }
+            }
+            rendered.dates.retain(|day, row| {
+                if days.contains(day) {
+                    return true;
+                }
+                self.timeline.remove(row);
+                false
+            });
+            target
+        } else {
+            self.capture_scroll_position()
+        };
         for (index, message) in messages.iter().enumerate() {
             let previous = index > 0 && clustered(&messages[index - 1], message, group);
             let next = messages
@@ -591,20 +615,10 @@ impl Ui {
                             && crate::emoji_completion::only_emojis(&message.text)
                     })
                     .collect();
-                let formatting:Vec<_>=messages.iter().map(|m|{let(d,r)=crate::formatting_ui::display(m);(d,r,crate::formatting_ui::article(m))}).collect();
-                let links = messages
-                    .iter()
-                    .map(|message| {
-                        crate::link_previews::clickable_urls(
-                            &message.text,
-                            message.preview_spoilers.as_ref(),
-                        )
-                    })
-                    .collect();
+                let formatting = messages.iter().map(crate::formatting_ui::prepare).collect();
                 PreparedMessages {
                     messages,
                     days,
-                    links,
                     emoji_only,
                     formatting,
                     scope,
@@ -697,7 +711,9 @@ impl Ui {
                 order.push(row.row.clone());
                 continue;
             }
-            if created >= 2 || created > 0 && started.elapsed() >= Duration::from_millis(4) {
+            // Charge rows by time. A fixed two-row quota held a 36-row text
+            // page back for 18 frames even when most of each frame was idle.
+            if created > 0 && started.elapsed() >= Duration::from_millis(4) {
                 pending = true;
                 if let Some(row) = rendered.rows.get(&m.id) {
                     order.push(row.row.clone());
@@ -959,7 +975,7 @@ impl Ui {
                         bubble.append(&content);
                         let body=wrap(&m.text,"message-text");
                         body.set_max_width_chars(1);
-                        let caption=MessageText::with_rich(&body,&meta,planned.formatting[index].1.clone());
+                        let caption=MessageText::with_rich(&body,&meta,planned.formatting[index].rich.clone());
                         caption.add_css_class("media-caption");
                         caption.set_orientation(gtk::Orientation::Vertical);
                         caption.set_margin_start(11); caption.set_margin_end(11);
@@ -984,7 +1000,7 @@ impl Ui {
                             // Let the media set the bubble width; wrap to its allocation.
                             body.set_max_width_chars(1);
                         }
-                        let caption = MessageText::with_rich(&body, &meta,planned.formatting[index].1.clone());
+                        let caption = MessageText::with_rich(&body, &meta,planned.formatting[index].rich.clone());
                         if let (Some(button),Some(state))=(spoiler_button.as_ref(),caption.formatted_state()){
                             let weak=Rc::downgrade(&state);button.connect_clicked(move|_|{if let Some(state)=weak.upgrade(){state.reveal_all();}});
                             let button=button.downgrade();state.on_reveal(move||{if let Some(button)=button.upgrade(){if button.is_visible(){button.emit_clicked();}}});
@@ -1049,8 +1065,10 @@ impl Ui {
                     } else {
                         "message-text"
                     };
-                    let (display,rich,article)=&planned.formatting[index];
-                    if let Some(document)=article {
+                    let crate::formatting_ui::PreparedText { display, rich, article, links } = &planned.formatting[index];
+                    if let Some(payment)=crate::monero_chat::card(self,&m){
+                        bubble.append(&payment);
+                    } else if let Some(document)=article {
                         bubble.append(&crate::formatting_ui::article_widget(&document,&meta));
                     } else {
                         let preview=self.link_preview_for_message(&m);
@@ -1068,8 +1086,7 @@ impl Ui {
                         if let Some(animation)=animation {
                             bubble.append(&crate::animated_emoji_ui::widget(display.body.trim(),animation));
                         } else {
-                        let links=crate::link_previews::clickable_urls(&display.body,None);
-                        let inline=m.inline_emoji.as_ref().and_then(|emoji|emoji.without(&display.removed).ok()).filter(|emoji|emoji.body==display.body).map(|emoji|self.inline_message_text_formatted(&display.body,&emoji,preview.is_none().then_some(&meta),&links,Some(&rich)));
+                        let inline=m.inline_emoji.as_ref().and_then(|emoji|emoji.without(&display.removed).ok()).filter(|emoji|emoji.body==display.body).map(|emoji|self.inline_message_text_formatted(&display.body,&emoji,preview.is_none().then_some(&meta),links,Some(rich)));
                         let l=wrap(&display.body,css);
                         l.set_max_width_chars(-1);
                         if let Some(preview)=preview {
@@ -1191,6 +1208,20 @@ impl Ui {
                     m.text.len()
                 );
             }
+        }
+        // The cold viewport is deliberately hidden until its anchor is ready.
+        // Keep new rows detached until then, and yield to input/paint between
+        // slices without imposing one vsync of latency on each slice.
+        if pending && self.timeline.opacity() == 0. {
+            rendered.rendering = true;
+            drop(rendered);
+            let weak = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.apply_message_batch(planned, position);
+                }
+            });
+            return;
         }
         rendered.dates.retain(|day, _| days.contains(day));
         let retained: HashSet<gtk::Widget> = order.iter().map(|row| row.clone().upcast()).collect();
@@ -1817,7 +1848,9 @@ impl Ui {
                             m.pinned = !m.pinned
                         }
                         drop(s);
-                        ui.persist();
+                        if let Some(message) = ui.state.borrow().current().messages.iter().find(|m| m.id == id) {
+                            ui.persist_message(message);
+                        }
                         ui.render_messages(false)
                     }
                     "copy" if m.attachment.is_some() => ui.copy_attachment(&id),
@@ -1861,7 +1894,20 @@ impl Ui {
         else {
             return;
         };
-        clear(&bubble);bubble.add_css_class("message-editing");bubble.remove_css_class("emoji-only");
+        if bubble.has_css_class("message-editing") {
+            return;
+        }
+        // Keep the original contents of this one row while the editor is
+        // open. Rebuilding the timeline to undo a purely visual change can
+        // move GTK's focus and scroll anchor, especially on long histories.
+        let was_emoji = bubble.has_css_class("emoji-only");
+        let mut original_children = Vec::new();
+        while let Some(child) = bubble.first_child() {
+            bubble.remove(&child);
+            original_children.push(child);
+        }
+        bubble.add_css_class("message-editing");
+        bubble.remove_css_class("emoji-only");
         let editor = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
             .build();
@@ -1885,8 +1931,27 @@ impl Ui {
         let actions = bx(false, 6);
         actions.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
-        let weak=Rc::downgrade(self);let cancel_id=id.to_string();
-        cancel.connect_clicked(move |_|{if let Some(ui)=weak.upgrade(){ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);ui.render_messages(false);}});
+        let weak = Rc::downgrade(self);
+        let editing = bubble.downgrade();
+        let cancel_id = id.to_owned();
+        cancel.connect_clicked(move |_| {
+            let (Some(ui), Some(bubble)) = (weak.upgrade(), editing.upgrade()) else { return };
+            if !ui.bubbles.borrow().get(&cancel_id).is_some_and(|row| row == &bubble) {
+                return;
+            }
+            let target = ui.capture_scroll_position();
+            ui.composer.grab_focus();
+            clear(&bubble);
+            bubble.remove_css_class("message-editing");
+            if was_emoji {
+                bubble.add_css_class("emoji-only");
+            }
+            for child in &original_children {
+                bubble.append(child);
+            }
+            bubble.queue_resize();
+            ui.queue_message_scroll(target);
+        });
         actions.append(&cancel);
         let save = gtk::Button::with_label("Save");
         save.add_css_class("suggested-action");
@@ -1948,7 +2013,22 @@ impl Ui {
             if key==gdk::Key::Escape {if let Some(cancel)=dismiss.upgrade(){cancel.emit_clicked();}return glib::Propagation::Stop;}
             glib::Propagation::Proceed
         });editor.add_controller(keys);
-        let b=editor.buffer();b.place_cursor(&b.end_iter());editor.grab_focus();bubble.queue_resize();
+        let buffer = editor.buffer();
+        buffer.place_cursor(&buffer.end_iter());
+        // Before allocation the new text view has its origin at (0,0).
+        // Focusing it would animate the outer viewport to the top of the
+        // history. Only suppress that first focus adjustment, preserving
+        // native focus-following for keyboard navigation everywhere else.
+        let viewport = self.scroll.child().and_downcast::<gtk::Viewport>()
+            .filter(|view| view.is_scroll_to_focus());
+        if let Some(view) = &viewport {
+            view.set_scroll_to_focus(false);
+        }
+        editor.grab_focus();
+        if let Some(view) = viewport {
+            view.set_scroll_to_focus(true);
+        }
+        bubble.queue_resize();
     }
 }
 
@@ -2027,6 +2107,54 @@ mod editor_native_tests {
     fn key(widget:&impl IsA<gtk::Widget>,value:&str){
         assert!(widget.grab_focus());let output=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram"]).output().unwrap();let id=String::from_utf8(output.stdout).unwrap().lines().next().unwrap().to_owned();let value=value.to_owned();let task=std::thread::spawn(move||assert!(std::process::Command::new("xdotool").args(["key","--window",&id,&value]).status().unwrap().success()));wait(||task.is_finished());task.join().unwrap();
     }
+    #[test]
+    #[ignore = "requires isolated native display, xdotool and Secret Service"]
+    fn cancelling_an_edit_keeps_the_timeline_position() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.EditScrollFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.set_default_size(1200, 800);
+        ui.window.present();
+        {
+            let mut state = ui.state.borrow_mut();
+            state.account.clear();
+            state.current_mut().messages = (0..80).map(|i| Message {
+                id: format!("edit-scroll-{i}"), text: format!("Message {i}\nSecond line"),
+                own: true, kind: "text".into(), time: "12:00".into(),
+                ..Default::default()
+            }).collect();
+        }
+        ui.render_messages(true);
+        wait(|| !ui.rendering_messages() && ui.message_scroll.borrow().is_none()
+            && ui.bubbles.borrow().contains_key("edit-scroll-79") && ui.at_message_end());
+        let adjustment = ui.scroll.vadjustment();
+        assert!(adjustment.upper() > adjustment.page_size() * 2.);
+        for escape in [true, false] {
+            adjustment.set_value((adjustment.upper() - adjustment.page_size()) / 2.);
+            let id = ui.timeline.row_at_y((adjustment.value() + 100.) as i32)
+                .unwrap().widget_name().to_string();
+            ui.edit_message(&id);
+            let editor = text_view(&ui.bubbles.borrow()[&id]).unwrap();
+            wait(|| editor.is_mapped());
+            let before = adjustment.value();
+            if escape {
+                key(&editor, "Escape");
+            } else {
+                let bubble = ui.bubbles.borrow()[&id].clone();
+                let actions = bubble.last_child().unwrap();
+                actions.first_child().unwrap().downcast::<gtk::Button>().unwrap().emit_clicked();
+            }
+            wait(|| !ui.rendering_messages() && ui.message_scroll.borrow().is_none()
+                && text_view(&ui.bubbles.borrow()[&id]).is_none());
+            assert_eq!(gtk::prelude::GtkWindowExt::focus(&ui.window), Some(ui.composer.clone().upcast()));
+            assert!((adjustment.value() - before).abs() < 2., "Cancelling moved the timeline: {before} -> {}", adjustment.value());
+            assert!(ui.state.borrow().message(&id).unwrap().text.starts_with("Message "));
+        }
+        ui.window.close();
+    }
+
     #[test]
     #[ignore="requires isolated native display, xdotool and Secret Service"]
     fn editing_uses_composer_completion_and_native_keyboard_rules(){

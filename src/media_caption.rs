@@ -427,6 +427,7 @@ mod tests {
     fn waiting_legacy_caption_uses_upload_bubble_without_changing_wire_or_hiding_failures() {
         let mut messages = pair();
         messages[0].upload = Some(crate::model::UploadDraft {
+            voice: false,
             uri: "file:///private/photo.jpg".into(), name: "photo.jpg".into(),
             error: None, sticker: false, local_sticker: None,
         });

@@ -1,0 +1,14 @@
+{
+  "polyseed": {
+    "url": "https://codeload.github.com/tevador/polyseed/tar.gz/dfb05d8edb682b0e8f743b1b70c9131712ff4157",
+    "hash": "sha256-K6RKGmtSF8sN7AmdhFxxda3srZksO02Yl0wW97V8xAc="
+  },
+  "utf8proc": {
+    "url": "https://codeload.github.com/JuliaStrings/utf8proc/tar.gz/1cb28a66ca79a0845e99433fd1056257456cef8b",
+    "hash": "sha256-CXz0NhtDy1HmYgZajT6TOan9V+xZruOWXXRtBY3YIhc="
+  },
+  "monero": {
+    "url": "https://codeberg.org/Monfluo/monero/archive/9c2e01c6599d11b6283cb4789b943eaa6c854e97.tar.gz",
+    "hash": "sha256-o6pjissRjBKZDGEvge4FxMQmWB2/65rltiYWYs3NDAY="
+  }
+}

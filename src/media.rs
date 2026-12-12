@@ -127,6 +127,10 @@ impl Ui {
         let owner=self.state.borrow().account.clone();
         let settings:crate::monero_settings::Settings=serde_json::from_str(&self.store.pref(&format!("monero-settings:{owner}"),"{}")).unwrap_or_default();
         let visible=!owner.is_empty()&&settings.enabled;
+        if self.monero_wallet.borrow().as_ref().is_some_and(|wallet|
+            !visible || wallet.owner != owner || wallet.record.lock().unwrap().network != settings.network) {
+            if let Some(wallet) = self.monero_wallet.borrow_mut().take() { wallet.shutdown(); }
+        }
         let selected=self.media_stack.visible_child_name().as_deref()==Some("monero");
         let old=self.media_toggles.borrow_mut().remove("monero");
         if let Some(old)=old{self.media_tabs.remove(&old);}
@@ -134,7 +138,7 @@ impl Ui {
         self.sidebar_cards.borrow_mut().clear();
         if visible {
             let tab=adw::Toggle::builder().name("monero").label("Monero").build();
-            self.media_stack.add_named(&crate::monero_settings_ui::wallet_sidebar(self),Some("monero"));
+            self.media_stack.add_named(&crate::monero_panel::sidebar(self),Some("monero"));
             self.media_tabs.add(tab.clone());self.media_toggles.borrow_mut().insert("monero".into(),tab);
             if selected { self.media_stack.set_visible_child_name("monero"); }
         }

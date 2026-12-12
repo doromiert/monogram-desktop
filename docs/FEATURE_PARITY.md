@@ -1,5 +1,35 @@
 # Feature parity ledger
 
+Desktop now opens local storage in a worker and shows the most recent messages
+while older history loads. It reuses conversation rows and message widgets and
+persists drafts, settings and outgoing messages separately. These changes are
+local to the desktop client and preserve the existing wire format and trust
+rules. See [desktop measurements](../PERF.md) for scope and limits. Server
+latency and Android performance are outside this desktop verification.
+
+Android 0.2.270 moves attachment and story/profile music-library filtering off the
+UI thread, cancels stale queries, highlights only bound rows, and uses ordinary
+refreshes for large libraries instead of synchronous animated diffs. The existing
+selection/draft/playback/upload paths remain intact. Desktop uses the native file
+chooser and does not enumerate MediaStore or use this adapter; no matching runtime
+patch is required. Picker-specific latency improvement remains unmeasured under
+the user's no-test instruction; numeric normal-use diagnostics are available.
+
+Mentions-only rooms use muted gray ordinary unread badges and are excluded by
+Exclude Muted Chats unless an unread mention exists. Desktop now persists actual
+mention state through receive/edit/retraction/read paths and restores old unread
+rows in background batches. Android 0.2.269 reuses Telegram's existing muted-room
+badge/folder exception and mention notification handling for its mentions-only
+preference. Explicit folder include/exclude overrides remain unchanged. Live
+notification acceptance remains pending; regression sources are not runtime proof.
+
+Android 0.2.268 disables Legacy automatic 28-day device expiry and the
+400-unanswered-send cutoff; desktop Legacy/Classic/PQ already retain published,
+trusted recipients without these limits. Successful Android Legacy receives also
+refresh activity metadata in the incoming transaction. Existing inactive entries
+are not blindly restored: each active client republishes its existing ID through
+normal encryption setup. Live post-update cross-device acceptance remains pending.
+
 The [2026-11-30 performance investigation](../PERF.md) preserves existing
 protocol, crypto, media quality and history semantics. Desktop startup uses an
 indexed reference lookup and deferred, incrementally populated media panel;
@@ -8,6 +38,11 @@ the existing timeline index's timestamp range. Desktop rejects invalid or
 already-closed portal camera connections before the native plugin can block.
 Native/emulator fixtures verify
 these paths; live workload and physical battery acceptance remain separate.
+
+Desktop keeps the window resizable while it [opens local history, switches
+accounts and imports contacts](../PERF.md). Cancelling a pending sign-in
+leaves the current conversation in place. Native tests measure repaints at
+the requested dimensions, including under a held SQLite writer lock.
 
 Both clients retain per-message failure details across retries, including safe
 transport/encryption causes and server status/conditions. Desktop exposes a
@@ -65,10 +100,10 @@ an in-memory interaction or surface; "planned" means it is still absent.
 | Stories and persistent profile posts | [Live XEP-0501/Atom stories](STORIES.md), confirmed contact-only PEP access, 24-hour expiry, cached metadata/seen state, recoverable progress/cancel/retry upload, image/animation/video viewing, stable-owner ordinary chat replies, own caption edits/retractions and local own history | Real-contact/server publication acceptance, permanent remote profile saves, viewer receipts, reactions and advanced editing |
 | Notifications | Basic live desktop notifications, opt-in message previews, local chat mute and notification preferences | Actions/attention, mention matching, timed-mute expiry and background behavior |
 | Read state and archives | Focused-chat local unread clearing (including older-history views), immediate send acknowledgement, authenticated own-carbon read synchronization, default-on direct public XEP-0333 receipts with durable opt-out and monotonic read status, retained message widgets, bounded adaptive paging, current screen plus two screens cached on each side, reply jumps and paged direct MAM | Broader cross-client read interoperability, account-wide recovery and room readers |
-| Wallet overview / multiple wallets | Source 3D meshes/GLSL rendered in Rust, precision/QR controls, local add/remove/animated switch and activity fixtures | Production 3D card, secure keyring/SDK integration, unlock/lock, durable wallet slots and removal semantics |
-| Wallet recovery and scan | Planned | Polyseed/default recovery, 2×8 words UI, restore/import, node configuration, parallel bounded scanning, checkpoints and useful progress |
-| Send/request and fiat pricing | Local amount/currency/note/request-card forms | Exact atomic amounts, online fiat list/formatting/rates, address reservation, fees, confirmation and transaction history |
-| Payment/claim links | No real link parsing or wallet material | Compatible formats, protected bearer secrets, external restore path, multi-wallet deposits, readiness/claimed status and independent verification |
+| Wallet overview / multiple wallets | [Money utility panel](MONERO_WALLET.md) based on mobile: one selected 3D card, exact balance/precision, wallet switching, Add funds/Send, activity, account/network-scoped slots and keyring-backed unlock/lock | Removal UI and live funded-wallet acceptance |
+| Wallet recovery and scan | Pinned mobile Monero engine in a sandboxed Linux helper, 16-word Polyseed creation/restore and 25-word restore, encrypted paired capsules, node settings, block progress/Stop and 30-second serialized checkpoints | Dedicated 2×8 recovery presentation; live remote scanning acceptance |
+| Send/request and fiat pricing | Mobile-compatible in-chat claim funding and fresh-address requests, exact twelve-decimal native fee review, explicit confirmation and durable broadcast journal; account-local fiat selector with bounded/cached CoinGecko estimates; automatic selected-wallet scanning and paged history | Funded cross-client acceptance, fiat-denominated amount entry, portable currency preference sync and complete provider fiat list |
+| Payment/claim links | Mobile v1 request/claim formats, protected separate Legacy wallet keys, Cake/manual restore fallback validation, native request/claim cards, confirmation waiting and reviewed sweep to selected local wallet, retained funding status/hashes and re-share; outbox/transport plaintext-bearer rejection | Funded cross-client acceptance, continuously cached status outside open sheets, destination picker inside deposit sheet and background status notifications |
 | Background deposits / fee graph | Planned | Explicit fee approval/ASAP, configured-node history, job cancellation/uncertain broadcast safety and desktop background lifecycle |
 | Preferences and appearance | Native live settings for style/emoji, typing, receipts and notification privacy; unsupported switches remain demo-only | Complete settings, themes/icons/layout, accessibility, translation and media/power behavior |
 | Privacy/storage/history | Encrypted OMEMO 2 state; plaintext local chat/draft history; other switches remain previews | Honest cache/history clearing, retention, local encryption and backups as actually supported by Android |
@@ -611,3 +646,33 @@ restore download observation through their normal binding/update path.
 Read-only process inspection found no active transfer workers or partial files
 despite visible busy rings. Build validation only; no automated/GUI tests or
 live transfer manipulation were performed at the user's request.
+
+
+### 2026-12-07: stable desktop preview and delivery-status geometry
+
+Desktop message height measurement and allocation now start from the same fitted
+bubble width. With unchanged available width, fitting narrows instead of repeatedly
+expanding previews and wrapping their metadata again. Column/window resizing resets
+the fit; child minimum widths and full-width editors remain respected. Android's
+ChatMessageCell already measures preview/time geometry in its native cell layout;
+this change is specific to the desktop GTK allocation feedback loop.
+A video-preview/status resize regression is included but unrun. Build validation
+and user acceptance are separate; automated/GUI tests remain disabled by request.
+
+### Desktop edit cancellation (2026-12-10)
+
+Escape and Cancel in the inline message editor return focus to the composer before
+rebuilding the row, preserving the existing timeline anchor instead of letting GTK
+focus a date separator and scroll to it. Mobile clears edit mode in its composer
+without replacing a focused timeline row; no protocol or mobile change is needed.
+An isolated native regression fixture covers Escape and Cancel with scrollable
+history; it has not been executed under the standing no-runtime-tests constraint.
+
+### Native Monero Money side panel
+
+The current desktop source replaces the synced-address-only panel with the mobile
+Money hierarchy and a real native wallet backend. See [MONERO_WALLET.md](MONERO_WALLET.md)
+for persistence, HTTPS, isolation, exact amounts and remaining verification limits.
+This supersedes historical notes above that describe a missing desktop wallet engine.
+The ordinary Wallet menu opens the panel when Monero is enabled, otherwise its
+settings. No wallet is unlocked or scanned merely by opening the pane.

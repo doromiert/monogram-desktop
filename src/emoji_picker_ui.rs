@@ -318,8 +318,15 @@ impl EmojiSurface {
             root.append(&category_row);
             let emoji_label = text("Favorites", "caption dim-label");
             root.append(&emoji_label);
+            // A virtual row can report the width of a whole fallback glyph
+            // sequence while binding. Keep the sidebar's width independent
+            // of those transient requests, including during a live resize.
             let scrolling = gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
+                .hscrollbar_policy(if height.is_none() {
+                    gtk::PolicyType::External
+                } else {
+                    gtk::PolicyType::Never
+                })
                 .vscrollbar_policy(gtk::PolicyType::Automatic)
                 .child(&list)
                 .vexpand(height.is_none())
@@ -665,6 +672,10 @@ impl EmojiSurface {
             .build();
         button.add_css_class("flat");
         button.add_css_class("emoji-picker-item");
+        if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+            // One long fallback sequence must not widen all eight equal cells.
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        }
         button.update_property(&[gtk::accessible::Property::Label(&format!(
             "{name}, {display}"
         ))]);

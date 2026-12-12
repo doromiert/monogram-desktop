@@ -293,7 +293,7 @@ impl Ui {
             .current_mut()
             .messages
             .push(message.clone());
-        if !self.persist() {
+        if !self.persist_appended(1) {
             self.state
                 .borrow_mut()
                 .current_mut()
