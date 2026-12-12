@@ -315,6 +315,9 @@ pub struct Chat {
     pub room_can_send: bool,
     pub room_autojoin: Option<bool>,
     pub room_nick: Option<String>,
+    // History lives in the messages table. Fixtures can still supply messages
+    // when deserializing a Chat, but saving metadata never walks the viewport.
+    #[serde(skip_serializing)]
     pub messages: Vec<Message>,
     #[serde(skip)]
     pub latest: Option<MessagePreview>,
@@ -328,6 +331,8 @@ pub struct Chat {
     pub unread_mark: bool,
     pub jid: String,
     pub pinned: bool,
+    #[serde(skip)]
+    pub draft_write_pending: bool,
     pub draft: String,
     pub draft_reply: String,
     pub draft_formatting: Option<crate::formatting::Markup>,
@@ -551,32 +556,33 @@ impl State {
             .find(|c| c.id == self.active)
             .expect("active chat")
     }
-    pub fn filtered(&self, query: &str) -> Vec<Chat> {
+    pub fn filtered(&self, query: &str) -> Vec<&Chat> {
+        self.filtered_indices(query).into_iter().map(|i| &self.chats[i]).collect()
+    }
+    pub(crate) fn filtered_indices(&self, query: &str) -> Vec<usize> {
+        use std::cmp::Reverse;
         let q = query.to_lowercase();
-        let mut out: Vec<_> = self
-            .chats
-            .iter()
-            .filter(|c| {
-                self.folders.get(&self.folder).is_none_or(|f| f.matches(c))
-                    && (q.is_empty()
-                        || c.name.to_lowercase().contains(&q)
-                        || c.messages
-                            .iter()
-                            .any(|m| m.text.to_lowercase().contains(&q)))
+        let folder = self.folders.get(&self.folder);
+        let mut pins = std::collections::HashMap::new();
+        if let Some(folder) = folder {
+            for (position, id) in folder.pinned.iter().enumerate() {
+                pins.entry(id).or_insert(position);
+            }
+        }
+        let mut out: Vec<_> = self.chats.iter().enumerate()
+            .filter(|(_, c)| {
+                folder.is_none_or(|f| f.matches(c)) && (q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || c.messages.iter().any(|m| m.text.to_lowercase().contains(&q)))
             })
-            .cloned()
-            .collect();
-        let folder_pins=self.folders.get(&self.folder).map(|f|f.pinned.as_slice()).unwrap_or(&[]);
-        out.sort_by(|a, b| {
-            let ap=folder_pins.iter().position(|id|id==&a.id).unwrap_or(usize::MAX);let bp=folder_pins.iter().position(|id|id==&b.id).unwrap_or(usize::MAX);
-            ap.cmp(&bp).then_with(||b.pinned.cmp(&a.pinned).then_with(|| {
-                if self.account.is_empty() || a.pinned {
-                    return std::cmp::Ordering::Equal;
-                }
-                b.latest_key().cmp(&a.latest_key())
-            }))
-        });
-        out
+            .map(|(index, chat)| {
+                // Inspect the loaded viewport once, not once per sort comparison.
+                let latest = if self.account.is_empty() || chat.pinned { None } else { chat.latest_key() };
+                let rank = pins.get(&chat.id).copied().unwrap_or(usize::MAX);
+                ((rank, !chat.pinned, Reverse(latest)), index)
+            }).collect();
+        out.sort_by_key(|(key, _)| *key);
+        out.into_iter().map(|(_, index)| index).collect()
     }
     pub fn chat_for(&mut self, peer: &str) -> &mut Chat {
         if !self.chats.iter().any(|c| c.jid == peer) {

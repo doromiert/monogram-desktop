@@ -610,7 +610,7 @@ impl Ui {
             self.state.borrow_mut().current_mut().messages.push(message);
             ids.push(id);
         }
-        if !self.persist() {
+        if !self.persist_appended(ids.len()) {
             self.state
                 .borrow_mut()
                 .current_mut()

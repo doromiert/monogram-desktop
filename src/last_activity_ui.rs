@@ -103,8 +103,11 @@ impl Ui {
     /// The colour of the status circle for a contact. Anything but a known online contact is
     /// grey: offline, presence not shared with us, or not heard from yet.
     pub(crate) fn contact_presence(&self, chat: &crate::model::Chat) -> crate::components::Presence {
+        self.contact_presence_with_visibility(chat, self.shows_contact_status())
+    }
+    pub(crate) fn contact_presence_with_visibility(&self, chat: &crate::model::Chat, visible: bool) -> crate::components::Presence {
         use crate::{components::Presence, contact_status};
-        if chat.group || chat.subtitle != "Online" || !self.shows_contact_status() {
+        if chat.group || chat.subtitle != "Online" || !visible {
             return Presence::Unknown;
         }
         let detail = self.contact_status.borrow().get(&chat.jid).copied();

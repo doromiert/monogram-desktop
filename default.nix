@@ -46,7 +46,7 @@ in craneLib.buildPackage (commonArgs // {
   inherit cargoArtifacts cargoVendorDir;
   cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview";
   passthru = { inherit cargoArtifacts gtk4Fixed mathRenderer; };
-  nativeCheckInputs = [ xorg-server pkgs.xdotool dbus prosody openssl python3 gnome-keyring ];
+  nativeCheckInputs = [ xorg-server pkgs.xdotool pkgs.xwd dbus prosody openssl python3 gnome-keyring ];
   preCheck = ''
     export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state XDG_RUNTIME_DIR=$TMPDIR/runtime
     mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
@@ -83,6 +83,22 @@ in craneLib.buildPackage (commonArgs // {
     bash tests/keyring_fixture.sh "$crypto_test" ${dbus}/share/dbus-1/session.conf
     bash tests/keyring_fixture.sh "$crypto_test" ${dbus}/share/dbus-1/session.conf crypto::lifecycle::tests::isolated_identity_lifecycle
     bash tests/keyring_fixture.sh "$crypto_test" ${dbus}/share/dbus-1/session.conf history_window_ui::tests::live_viewport_keeps_archive_reply_and_incoming_updates
+    # GTK belongs to the thread that initialized it. Run each responsiveness
+    # regression in a fresh process with its own local state and session bus.
+    for probe in \
+      ui::chat_list::tests::large_sidebar_yields_reuses_rows_and_cancels_stale_fills \
+      ui::chat_list::tests::archive_burst_keeps_the_main_loop_moving \
+      ui::chat_list::tests::switching_while_a_writer_is_busy_keeps_the_latest_selection_and_draft \
+      ui::chat_list::tests::broad_contact_search_yields_and_discards_obsolete_results \
+      formatting_ui::native_tests::long_article_resumes_binding_without_losing_its_tail \
+      history_window_ui::tests::switching_into_140_unread_keeps_five_screen_bound_and_input_responsive \
+      messages::chat_switch_tests::switching_chats_reuses_bounded_views_and_never_exposes_partial_cold_rows
+    do
+      "$crypto_test" --list | grep -Fx "$probe: test" >/dev/null
+      XDG_STATE_HOME=$(mktemp -d) GSETTINGS_BACKEND=memory \
+        dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- "$crypto_test" --ignored --exact "$probe"
+    done
+    dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- ${python3}/bin/python tests/startup_responsiveness.py target/${stdenv.hostPlatform.rust.rustcTarget}/release/monogram-desktop
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- target/${stdenv.hostPlatform.rust.rustcTarget}/release/monogram-desktop --smoke-test --show-media
     transport_test=$(find target -path '*/release/deps/transport-*' -type f -executable | head -n 1)
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- ${python3}/bin/python tests/xmpp_fixture.py --test-binary "$transport_test" --crypto-test-binary "$crypto_test" --bus-config ${dbus}/share/dbus-1/session.conf --app-binary target/${stdenv.hostPlatform.rust.rustcTarget}/release/monogram-desktop

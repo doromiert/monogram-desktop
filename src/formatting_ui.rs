@@ -31,8 +31,26 @@ pub fn model(message: &Message) -> Markup {
     }
     model
 }
-pub fn display(message: &Message) -> (Display, RichText) {
+pub struct PreparedText {
+    pub display: Display,
+    pub rich: RichText,
+    pub article: Option<Document>,
+    pub links: Vec<crate::link_previews::ClickableUrl>,
+}
+
+pub fn prepare(message: &Message) -> PreparedText {
     let model = model(message);
+    let (display, rich, links) = formatted_text(&model);
+    let article = article_for(message, &model, &rich);
+    PreparedText { display, rich, article, links }
+}
+
+pub fn display(message: &Message) -> (Display, RichText) {
+    let (display, rich, _) = formatted_text(&model(message));
+    (display, rich)
+}
+
+fn formatted_text(model: &Markup) -> (Display, RichText, Vec<crate::link_previews::ClickableUrl>) {
     let display = model.display();
     let mut rich = RichText {
         text: display.body.clone(),
@@ -43,31 +61,39 @@ pub fn display(message: &Message) -> (Display, RichText) {
         rich.ranges
             .push(Range::new(0, rich.text.chars().count(), Style::Spoiler));
     }
-    rich.links = crate::link_previews::clickable_urls(&rich.text, None)
-        .into_iter()
-        .map(|link| Link {
-            start: rich.text[..link.range.start].chars().count(),
-            end: rich.text[..link.range.end].chars().count(),
-            uri: link.uri,
-        })
-        .collect();
+    let links = crate::link_previews::clickable_urls(&rich.text, None);
+    // Matches are ordered and disjoint. Walk the UTF-8 once even if a long
+    // message contains hundreds of URLs with non-ASCII text between them.
+    let mut byte_offset = 0;
+    let mut char_offset = 0;
+    for link in &links {
+        let start = char_offset + rich.text[byte_offset..link.range.start].chars().count();
+        let end = start + rich.text[link.range.clone()].chars().count();
+        rich.links.push(Link { start, end, uri: link.uri.clone() });
+        byte_offset = link.range.end;
+        char_offset = end;
+    }
     rich.links.extend(display.mentions.iter().map(|m| Link {
         start: m.start,
         end: m.end,
         uri: format!("xmpp:{}", m.address),
     }));
-    (display, rich)
+    (display, rich, links)
 }
-pub fn article(message: &Message) -> Option<Document> {
-    let model = model(message);
-    let (_, rich) = display(message);
+
+#[cfg(test)]
+fn article(message: &Message) -> Option<Document> {
+    prepare(message).article
+}
+
+fn article_for(message: &Message, model: &Markup, rich: &RichText) -> Option<Document> {
     if rich
         .ranges
         .iter()
         .any(|r| r.styles.iter().any(|s| s.block()))
     {
         return Some(Document {
-            blocks: styled_blocks(&rich, 0, rich.text.chars().count(), &[], 0),
+            blocks: styled_blocks(rich, 0, rich.text.chars().count(), &[], 0),
             rich: true,
         });
     }
@@ -78,7 +104,7 @@ pub fn article(message: &Message) -> Option<Document> {
     {
         return None;
     }
-    if !model.markdown && (!model.ranges.is_empty() || model.display().body != model.body) {
+    if !model.markdown && (!model.ranges.is_empty() || rich.text != model.body) {
         return None;
     }
     let doc = crate::markdown::parse(&model.body)?;
@@ -253,11 +279,17 @@ impl FormattedLabel {
         };
         let attrs = text_attributes(&label);
         let revealed = self.revealed.borrow();
-        label.set_markup(&markup_for_label(&self.rich, &revealed, &self.suffix.borrow(),Some(&label)));
+        let markup = markup_for_label(&self.rich, &revealed, &self.suffix.borrow(), Some(&label));
+        if label.uses_markup() && label.label() == markup { return; }
+        label.set_markup(&markup);
         label.set_attributes(attrs.as_ref());
-        label.update_property(&[gtk::accessible::Property::Label(
-            &self.copy_text(0, self.rich.text.chars().count()),
-        )]);
+        if self.rich.math.is_empty() && !self.rich.ranges.iter().any(|r| r.has(Style::Spoiler)) {
+            label.update_property(&[gtk::accessible::Property::Label(&self.rich.text)]);
+        } else {
+            label.update_property(&[gtk::accessible::Property::Label(
+                &self.copy_text(0, self.rich.text.chars().count()),
+            )]);
+        }
     }
 }
 #[cfg(test)]
@@ -474,9 +506,7 @@ fn block_widget(block: &Block) -> gtk::Widget {
             // A single list is one top-level block, but may contain thousands of
             // native labels. Recycle its rows just like a long article.
             if items.len() > 16 {
-                let rows: Vec<_> = items.iter().enumerate().map(|(i, item)|
-                    Block::List(start.as_ref().map(|n| vec![n.get(i).cloned().unwrap_or_default()]), vec![item.clone()])
-                ).collect();
+                let rows = list_rows(start.as_deref(), items);
                 return virtual_blocks(&rows, 520);
             }
             let root = bx(true, 4);
@@ -949,10 +979,116 @@ fn styled_blocks(
     }
     out
 }
+// GTK's recycling list eagerly binds a large buffer of rows. A single
+// Markdown list can otherwise allocate hundreds of boxes, labels and link
+// controllers during one frame. Group short, flat items into selectable
+// text runs. Nested blocks, math and spoilers retain their individual
+// widgets and reveal state. Offsets in RichText count Unicode characters.
+fn list_rows(start: Option<&[String]>, items: &[Vec<Block>]) -> Vec<Block> {
+    let mut rows = Vec::new();
+    let mut run = RichText::default();
+    let mut lines = 0;
+    for (i, item) in items.iter().enumerate() {
+        let simple = match item.as_slice() {
+            [Block::Paragraph(rich)] if rich.math.is_empty()
+                && !rich.text.contains('\n') && rich.text.len() <= 512
+                && !rich.ranges.iter().any(|r| r.has(Style::Spoiler)) => Some(rich),
+            _ => None,
+        };
+        if lines > 0 && (simple.is_none() || lines == 12 || run.text.len() >= 2048) {
+            rows.push(Block::Paragraph(std::mem::take(&mut run)));
+            lines = 0;
+        }
+        let number = start.and_then(|numbers| numbers.get(i));
+        let Some(rich) = simple else {
+            rows.push(Block::List(number.map(|n| vec![n.clone()]), vec![item.clone()]));
+            continue;
+        };
+        if lines > 0 {
+            run.text.push('\n');
+        }
+        if let Some(number) = number {
+            run.text.push_str(number);
+            run.text.push('.');
+        } else {
+            run.text.push('•');
+        }
+        run.text.push('\u{a0}');
+        let offset = run.text.chars().count();
+        run.text.push_str(&rich.text);
+        run.ranges.extend(rich.ranges.iter().map(|r| Range {
+            start: r.start + offset,
+            end: r.end + offset,
+            ..r.clone()
+        }));
+        run.links.extend(rich.links.iter().map(|link| Link {
+            start: link.start + offset,
+            end: link.end + offset,
+            ..link.clone()
+        }));
+        lines += 1;
+    }
+    if lines > 0 {
+        rows.push(Block::Paragraph(run));
+    }
+    rows
+}
+
+#[cfg(test)]
+#[test]
+fn long_list_keeps_order_emoji_links_styles_and_nested_blocks() {
+    let mut item = RichText::plain("😀 go");
+    item.ranges.push(Range::new(0, 1, Style::Strong));
+    item.links.push(Link { start: 2, end: 4, uri: "https://example.invalid/".into() });
+    let mut items = vec![vec![Block::Paragraph(item)]; 350];
+    items[100] = vec![Block::Quote(vec![Block::Paragraph(RichText::plain("quote"))])];
+    let numbers: Vec<_> = (29..379).map(|i| i.to_string()).collect();
+    let rows = list_rows(Some(&numbers), &items);
+    assert!(rows.len() <= 32);
+    let mut seen = 0;
+    for row in rows {
+        match row {
+            Block::Paragraph(rich) => {
+                for line in rich.text.lines() {
+                    assert_eq!(line, format!("{}.\u{a0}😀 go", 29 + seen));
+                    seen += 1;
+                }
+                assert_eq!(rich.links.len(), rich.text.lines().count());
+                assert_eq!(rich.ranges.len(), rich.links.len());
+                for link in &rich.links {
+                    assert_eq!(rich.slice(link.start, link.end).text, "go");
+                }
+                for range in &rich.ranges {
+                    assert_eq!(rich.slice(range.start, range.end).text, "😀");
+                }
+            }
+            Block::List(Some(numbers), items) => {
+                assert_eq!(numbers, ["129"]);
+                assert_eq!(seen, 100);
+                assert!(matches!(items[0][0], Block::Quote(_)));
+                seen += 1;
+            }
+            _ => panic!("unexpected list block"),
+        }
+    }
+    assert_eq!(seen, 350);
+}
+
 fn virtual_blocks(blocks: &[Block], height: i32) -> gtk::Widget {
     let model = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
-    for block in blocks {
-        model.append(&glib::BoxedAnyObject::new(block.clone()));
+    // GTK eagerly binds a large buffer, even for an article ten screens
+    // below the user. Fill the visible height first, then let each mapped
+    // view bind more between frames. Unmapping pauses work automatically.
+    let mut remaining = blocks.iter().cloned()
+        .map(glib::BoxedAnyObject::new).collect::<Vec<_>>().into_iter();
+    let mut lines = 0;
+    for block in remaining.by_ref() {
+        lines += match &*block.borrow::<Block>() {
+            Block::Paragraph(rich) => rich.text.lines().count().max(1),
+            _ => 1,
+        };
+        model.append(&block);
+        if lines >= (height / 13).max(1) as usize { break; }
     }
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_bind(|_, object| {
@@ -968,7 +1104,24 @@ fn virtual_blocks(blocks: &[Block], height: i32) -> gtk::Widget {
             .unwrap()
             .set_child(gtk::Widget::NONE)
     });
-    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(model))), Some(factory));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(model.clone()))), Some(factory));
+    if remaining.len() > 0 {
+        // A flat list run can be twelve lines long. Ordinary single-line
+        // paragraph rows can be bound in larger batches. After GTK's initial
+        // prefetch window, adding unseen items no longer builds more labels.
+        let batch_size = if model.n_items() < 12 { 3 } else { 12 };
+        let queue = RefCell::new(remaining);
+        list.add_tick_callback(move |_, _| {
+            let count = if model.n_items() >= 240 { usize::MAX } else { batch_size };
+            let batch: Vec<_> = queue.borrow_mut().by_ref().take(count).collect();
+            model.splice(model.n_items(), 0, &batch);
+            if queue.borrow().len() == 0 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
     list.add_css_class("article-block-list");
     list.set_single_click_activate(false);
     list.set_enable_rubberband(false);
@@ -987,6 +1140,45 @@ fn virtual_blocks(blocks: &[Block], height: i32) -> gtk::Widget {
 mod native_tests {
     use super::*;
     use std::time::{Duration, Instant};
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn long_article_resumes_binding_without_losing_its_tail() {
+        gtk::init().unwrap();
+        let items: Vec<_> = (0..350)
+            .map(|i| vec![Block::Paragraph(RichText::plain(&format!("row {i}")))])
+            .collect();
+        let rows = list_rows(None, &items);
+        let widget = virtual_blocks(&rows, 520);
+        let list = descendants(&widget).into_iter()
+            .find_map(|widget| widget.downcast::<gtk::ListView>().ok()).unwrap();
+        let model = list.model().unwrap();
+        let first = model.n_items();
+        assert!(first > 0 && first < rows.len() as u32);
+        let window = gtk::Window::builder().default_width(420).default_height(520)
+            .child(&widget).build();
+        let wait = |condition: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !condition() && start.elapsed() < Duration::from_secs(3) {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(condition());
+        };
+        window.present();
+        wait(&|| model.n_items() > first);
+        window.set_child(gtk::Widget::NONE);
+        assert!(!list.is_mapped());
+        window.set_child(Some(&widget));
+        wait(&|| model.n_items() == rows.len() as u32);
+        for (i, expected) in rows.iter().enumerate() {
+            let item = model.item(i as u32).unwrap().downcast::<glib::BoxedAnyObject>().unwrap();
+            let block = item.borrow::<Block>();
+            let (Block::Paragraph(a), Block::Paragraph(b)) = (&*block, expected) else { panic!("text run"); };
+            assert_eq!(a.text, b.text);
+        }
+        window.close();
+    }
+
     fn descendants(root: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
         let mut pending = vec![root.clone().upcast::<gtk::Widget>()];
         let mut result = vec![];

@@ -238,6 +238,14 @@ impl Ui {
         if owner.is_empty() {
             return;
         }
+        // Fill a viewport before prefetching adjacent screens. Mounting a
+        // fixed 36 rows can synchronously realize several large rich articles
+        // which will be pruned as soon as the first frame is allocated.
+        let height = match self.scroll.height() {
+            0 | -1 => self.window.height(),
+            h => h,
+        };
+        let initial_limit = ((height.max(0) as u32).div_ceil(32) + 2).clamp(12, PAGE);
         let was_newest = self.history_window.newest();
         self.history_window.reset(target.is_none());
         let revision = self.history_window.begin().unwrap();
@@ -254,7 +262,7 @@ impl Ui {
                     if let Some(id) = id {
                         store.history_around(&account, &chat, &id)
                     } else {
-                        store.try_history(&account, &chat, None, PAGE)
+                        store.try_history(&account, &chat, None, initial_limit)
                     }
                 })
                 .await;
@@ -287,6 +295,9 @@ impl Ui {
                 }
                 Err(_) => {
                     ui.history_window.end(Side::Newer, was_newest);
+                    if ui.timeline.opacity() == 0. {
+                        ui.render_messages_at(ScrollTarget::Bottom);
+                    }
                     ui.notice("Local history could not be loaded");
                 }
             }

@@ -617,7 +617,7 @@ impl Ui {
                     };
                     self.state.borrow_mut().reorder(id, target);
                     self.rebuild_folders();
-                    self.persist();
+                    self.persist_folders();
                 }
             }
             "chat-open" => self.select_chat(id),
@@ -643,7 +643,9 @@ impl Ui {
                     }
                 }
                 drop(s);
-                self.persist();
+                if let Some(chat) = self.state.borrow().chats.iter().find(|chat| chat.id == id) {
+                    self.persist_header(chat);
+                }
                 self.refresh_chats(None)
             }
             _ => {}
@@ -656,7 +658,7 @@ impl Ui {
             c.archived = !c.archived;
         }
         drop(s);
-        self.persist();
+        self.persist_header(self.state.borrow().current());
         self.refresh_chats(None);
     }
     pub fn edit_folder(self: &Rc<Self>, name: &str) {
@@ -817,7 +819,7 @@ impl Ui {
                 drop(s);
                 ui.rebuild_folders();
                 ui.refresh_chats(Some(true));
-                ui.persist();
+                ui.persist_folders();
                 d.close();
             }
         });
@@ -1228,7 +1230,6 @@ impl Ui {
                         Ok(peer) => {
                             let id = ui.state.borrow_mut().chat_for(&peer).id.clone();
                             ui.select_chat(&id);
-                            ui.persist();
                             dialog.close();
                         }
                         Err(e) => ui.notice(&e),
@@ -1361,7 +1362,9 @@ impl Ui {
                 if let Some(c) = s.state.borrow_mut().chats.iter_mut().find(|c| c.id == id) {
                     c.archived = false;
                 }
-                s.persist();
+                if let Some(chat) = s.state.borrow().chats.iter().find(|chat| chat.id == id) {
+                    s.persist_header(chat);
+                }
                 s.refresh_chats(None);
                 s.archives();
             });
@@ -2243,7 +2246,7 @@ impl Ui {
                         m.failure_reason.clear();
                         let message = m.clone();
                         drop(s);
-                        if ui.persist() {
+                        if ui.persist_message(&message) {
                             ui.command(protocol::Command::Send {
                                 peer,
                                 message,

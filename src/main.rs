@@ -225,126 +225,10 @@ fn main() -> gtk::glib::ExitCode {
                 window.set_resizable(false);
             }
         }
-        window.set_content(Some(&startup_page()));
-        let app = app.clone();
-        let ready_window = window.clone();
-        after_first_paint(&window, move || {
-            let loading_paint = std::time::Instant::now();
-            eprintln!(
-                "Monogram loading feedback: {} ms",
-                started.elapsed().as_millis()
-            );
-            let ui = ui::Ui::new_with_window(&app, smoke, ready_window);
-            #[cfg(debug_assertions)]
-            {
-                let probe = gtk::gio::SimpleAction::new("diagnose-encryption", None);
-                let weak = std::rc::Rc::downgrade(&ui);
-                probe.connect_activate(move |_, _| {
-                    let Some(ui) = weak.upgrade() else { return };
-                    let peer = ui.state.borrow().current().jid.clone();
-                    let (reply, receive) = tokio::sync::oneshot::channel();
-                    if ui.command(protocol::Command::ChooseEncryption { peer, reply, skip_unreachable: false }) {
-                        gtk::glib::MainContext::default().spawn_local(async move {
-                            match receive.await {
-                                Ok(Ok(mode)) => eprintln!("Monogram diagnostic encryption choice: {mode:?}"),
-                                Ok(Err(error)) => eprintln!("Monogram diagnostic encryption choice: {}", error.diagnostic()),
-                                Err(_) => eprintln!("Monogram diagnostic encryption choice interrupted"),
-                            }
-                        });
-                    }
-                });
-                app.add_action(&probe);
-            }
-            let reconnect = ui.clone();
-            after_next_paint(&ui.window, move || {
-                eprintln!(
-                    "Monogram interface ready: {} ms (frame gap {} ms)",
-                    started.elapsed().as_millis(),
-                    loading_paint.elapsed().as_millis()
-                );
-
-                if std::env::args().any(|s|s=="--show-media") {
-                    let ui=reconnect.clone();
-                    gtk::glib::idle_add_local_once(move || ui.toggle_media());
-                }
-                if !reconnect.smoke {
-                    // Let the interface paint before restoring the account and transport.
-                    gtk::glib::idle_add_local_once(move || reconnect.reconnect_saved());
-                }
-            });
-            if std::env::args().any(|s| s == "--crypto-smoke-test") {
-                smoke::run_crypto(ui.clone());
-            } else if std::env::args().any(|s| s == "--live-smoke-test") {
-                smoke::run_live(ui.clone());
-            } else if ui.smoke {
-                smoke::run(ui.clone());
-            }
-            if let Ok(peer) = std::env::var("MONOGRAM_CAPTURE_PEER") {
-                let weak = std::rc::Rc::downgrade(&ui);
-                gtk::glib::idle_add_local_once(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        let id = ui
-                            .state
-                            .borrow()
-                            .chats
-                            .iter()
-                            .find(|chat| chat.jid == peer)
-                            .map(|chat| chat.id.clone());
-                        if let Some(id) = id {
-                            ui.select_chat(&id);
-                            if let Ok(video) = std::env::var("MONOGRAM_CAPTURE_VIDEO") {
-                                ui.load_timeline(Some(video));
-                            }
-                        }
-                    }
-                });
-            }
-            if let Ok(id) = std::env::var("MONOGRAM_CAPTURE_VIDEO") {
-                let weak = std::rc::Rc::downgrade(&ui);
-                gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    ui.window.unfullscreen();
-                    ui.window.unmaximize();
-                    ui.window.set_default_size(1120, 760);
-                    fn tile(widget: &gtk::Widget, id: &str) -> Option<gtk::Widget> {
-                        if widget.widget_name() == id && widget.has_css_class("message-media-tile")
-                        {
-                            return Some(widget.clone());
-                        }
-                        let mut next = widget.first_child();
-                        while let Some(child) = next {
-                            next = child.next_sibling();
-                            if let Some(found) = tile(&child, id) {
-                                return Some(found);
-                            }
-                        }
-                        None
-                    }
-                    if let Some(tile) = tile(ui.timeline.upcast_ref(), &id) {
-                        ui.media_viewer(Some(tile));
-                    }
-                });
-            }
-            if let Some(path) = std::env::var_os("MONOGRAM_CAPTURE_PATH") {
-                let paintable = gtk::WidgetPaintable::new(Some(&ui.window));
-                let window = ui.window.downgrade();
-                let capture = gtk::gio::SimpleAction::new("capture", None);
-                capture.connect_activate(move |_, _| {
-                    if let Some(window) = window.upgrade().filter(|window| window.is_mapped()) {
-                        capture_window(&window, &paintable, std::path::PathBuf::from(&path));
-                    }
-                });
-                ui.window.add_action(&capture);
-                gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(6), move || {
-                    capture.activate(None);
-                });
-            }
-            ROOT.with(|root| root.replace(Some(ui.clone())));
-            for file in OPEN_FILES.with(|pending|pending.take()){ui.open_pack_file(file);}
-
-        });
+        open_local_history(app, &window, smoke, started);
         present_window(&window, monitor.as_deref(), started);
     });
+
     let result = app.run_with_args(&args);
     let display = gtk::gdk::Display::default();
     for window in app.windows() {
@@ -362,6 +246,180 @@ fn main() -> gtk::glib::ExitCode {
     result
 }
 
+fn finish_startup(
+    _app: adw::Application,
+    ui: std::rc::Rc<ui::Ui>,
+    started: std::time::Instant,
+    loading_paint: std::time::Instant,
+) {
+    #[cfg(debug_assertions)]
+    {
+        let probe = gtk::gio::SimpleAction::new("diagnose-encryption", None);
+        let weak = std::rc::Rc::downgrade(&ui);
+        probe.connect_activate(move |_, _| {
+            let Some(ui) = weak.upgrade() else { return };
+            let peer = ui.state.borrow().current().jid.clone();
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            if ui.command(protocol::Command::ChooseEncryption { peer, reply, skip_unreachable: false }) {
+                gtk::glib::MainContext::default().spawn_local(async move {
+                    match receive.await {
+                        Ok(Ok(mode)) => eprintln!("Monogram diagnostic encryption choice: {mode:?}"),
+                        Ok(Err(error)) => eprintln!("Monogram diagnostic encryption choice: {}", error.diagnostic()),
+                        Err(_) => eprintln!("Monogram diagnostic encryption choice interrupted"),
+                    }
+                });
+            }
+        });
+        _app.add_action(&probe);
+    }
+    let reconnect = ui.clone();
+    after_next_paint(&ui.window, move || {
+        eprintln!(
+            "Monogram interface ready: {} ms (frame gap {} ms)",
+            started.elapsed().as_millis(),
+            loading_paint.elapsed().as_millis()
+        );
+
+        if std::env::args().any(|s|s=="--show-media") {
+            let ui=reconnect.clone();
+            gtk::glib::idle_add_local_once(move || ui.toggle_media());
+        }
+        if !reconnect.smoke {
+            // Let the interface paint before restoring the account and transport.
+            gtk::glib::idle_add_local_once(move || reconnect.reconnect_saved());
+        }
+    });
+    if std::env::args().any(|s| s == "--crypto-smoke-test") {
+        smoke::run_crypto(ui.clone());
+    } else if std::env::args().any(|s| s == "--live-smoke-test") {
+        smoke::run_live(ui.clone());
+    } else if ui.smoke {
+        smoke::run(ui.clone());
+    }
+    if let Ok(peer) = std::env::var("MONOGRAM_CAPTURE_PEER") {
+        let weak = std::rc::Rc::downgrade(&ui);
+        gtk::glib::idle_add_local_once(move || {
+            if let Some(ui) = weak.upgrade() {
+                let id = ui
+                    .state
+                    .borrow()
+                    .chats
+                    .iter()
+                    .find(|chat| chat.jid == peer)
+                    .map(|chat| chat.id.clone());
+                if let Some(id) = id {
+                    ui.select_chat(&id);
+                    if let Ok(video) = std::env::var("MONOGRAM_CAPTURE_VIDEO") {
+                        ui.load_timeline(Some(video));
+                    }
+                }
+            }
+        });
+    }
+    if let Ok(id) = std::env::var("MONOGRAM_CAPTURE_VIDEO") {
+        let weak = std::rc::Rc::downgrade(&ui);
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.window.unfullscreen();
+            ui.window.unmaximize();
+            ui.window.set_default_size(1120, 760);
+            fn tile(widget: &gtk::Widget, id: &str) -> Option<gtk::Widget> {
+                if widget.widget_name() == id && widget.has_css_class("message-media-tile")
+                {
+                    return Some(widget.clone());
+                }
+                let mut next = widget.first_child();
+                while let Some(child) = next {
+                    next = child.next_sibling();
+                    if let Some(found) = tile(&child, id) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            if let Some(tile) = tile(ui.timeline.upcast_ref(), &id) {
+                ui.media_viewer(Some(tile));
+            }
+        });
+    }
+    if let Some(path) = std::env::var_os("MONOGRAM_CAPTURE_PATH") {
+        let paintable = gtk::WidgetPaintable::new(Some(&ui.window));
+        let window = ui.window.downgrade();
+        let capture = gtk::gio::SimpleAction::new("capture", None);
+        capture.connect_activate(move |_, _| {
+            if let Some(window) = window.upgrade().filter(|window| window.is_mapped()) {
+                capture_window(&window, &paintable, std::path::PathBuf::from(&path));
+            }
+        });
+        ui.window.add_action(&capture);
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(6), move || {
+            capture.activate(None);
+        });
+    }
+    ROOT.with(|root| root.replace(Some(ui.clone())));
+    for file in OPEN_FILES.with(|pending|pending.take()){ui.open_pack_file(file);}
+}
+
+fn open_local_history(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    smoke: bool,
+    started: std::time::Instant,
+) {
+    let startup = gtk::gio::spawn_blocking(move || ui::Startup::load(smoke));
+    window.set_content(Some(&startup_page()));
+    let app = app.clone();
+    let ready_window = window.clone();
+    after_first_paint(window, move || {
+        let loading_paint = std::time::Instant::now();
+        eprintln!("Monogram loading feedback: {} ms", started.elapsed().as_millis());
+        gtk::glib::spawn_future_local(async move {
+            let loaded = startup.await;
+            if ready_window.application().is_none() {
+                return;
+            }
+            match loaded {
+                Ok(Ok(startup)) => {
+                    let ui = ui::Ui::from_startup(smoke, ready_window, startup);
+                    finish_startup(app, ui, started, loading_paint);
+                }
+                failed => {
+                    let mut description = "Check your disk space and file permissions, then try again.";
+                    if let Ok(Err(error)) = failed {
+                        if matches!(error.sqlite_error_code(), Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )) {
+                            description = "Another operation is using your local history. Try again in a moment.";
+                        }
+                        eprintln!("Monogram history open failed: {error}");
+                    }
+                    let retry = gtk::Button::with_label("Try Again");
+                    retry.set_halign(gtk::Align::Center);
+                    retry.add_css_class("pill");
+                    retry.add_css_class("suggested-action");
+                    let weak = ready_window.downgrade();
+                    retry.connect_clicked(move |button| {
+                        if let Some(window) = weak.upgrade() {
+                            button.set_sensitive(false);
+                            open_local_history(&app, &window, smoke, std::time::Instant::now());
+                        }
+                    });
+                    let error = adw::StatusPage::builder()
+                        .icon_name("dialog-error-symbolic")
+                        .title("Could Not Open Local History")
+                        .description(description)
+                        .child(&retry)
+                        .build();
+                    let page = components::titled_page();
+                    page.set_content(Some(&error));
+                    ready_window.set_content(Some(&page));
+                    retry.grab_focus();
+                }
+            }
+        });
+    });
+}
+
 fn startup_page() -> adw::ToolbarView {
     let view = components::titled_page();
     let spinner = gtk::Spinner::builder().spinning(true).build();
@@ -376,6 +434,10 @@ fn startup_page() -> adw::ToolbarView {
 }
 
 fn after_first_paint(window: &adw::ApplicationWindow, callback: impl FnOnce() + 'static) {
+    if window.is_mapped() {
+        after_next_paint(window, move || { gtk::glib::idle_add_local_once(callback); });
+        return;
+    }
     let callback = std::rc::Rc::new(std::cell::RefCell::new(Some(callback)));
     window.connect_map(move |window| {
         after_next_paint(window, {
@@ -395,11 +457,17 @@ fn after_next_paint(window: &adw::ApplicationWindow, callback: impl FnOnce() + '
         return;
     };
     let callback = std::rc::Rc::new(std::cell::RefCell::new(Some(callback)));
-    clock.connect_after_paint(move |_| {
+    let handler = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let saved = handler.clone();
+    let id = clock.connect_after_paint(move |clock| {
+        if let Some(id) = saved.borrow_mut().take() {
+            clock.disconnect(id);
+        }
         if let Some(callback) = callback.borrow_mut().take() {
             callback();
         }
     });
+    handler.replace(Some(id));
 }
 
 fn capture_window(

@@ -31,10 +31,13 @@ pub fn addressed(message: &Message, owner: &str, nick: Option<&str>) -> bool {
 
 impl Store {
     pub(crate) fn message_mentions(&self, owner: &str, peer: &str, message: &Message) -> rusqlite::Result<bool> {
-        let chat: Option<(bool, Option<String>)> = self.db.query_row(
+        let (group, nick) = self.mention_context(owner, peer)?;
+        Ok(group && addressed(message, owner, nick.as_deref()))
+    }
+    pub(crate) fn mention_context(&self, owner: &str, peer: &str) -> rusqlite::Result<(bool, Option<String>)> {
+        Ok(self.db.prepare_cached(
             "SELECT COALESCE(json_extract(body,'$.group'),0),json_extract(body,'$.room_nick') FROM chats WHERE account=? AND peer=?",
-            params![owner,peer], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        Ok(chat.is_some_and(|(group,nick)| group && addressed(message,owner,nick.as_deref())))
+        )?.query_row(params![owner,peer], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or_default())
     }
     pub(crate) fn unread_mention_count(&self, owner: &str, peer: &str) -> u32 {
         self.db.query_row("SELECT count(*) FROM messages WHERE account=? AND peer=? AND json_extract(body,'$.unread')=1 AND json_extract(body,'$.mentioned')=1 AND COALESCE(json_extract(body,'$.own'),0)=0 AND COALESCE(json_extract(body,'$.retracted'),0)=0 AND COALESCE(json_extract(body,'$.unavailable'),0)=0",params![owner,peer],|r|r.get(0)).unwrap_or(0)
@@ -80,9 +83,15 @@ impl crate::ui::Ui {
                 }
             }
             let Some(ui)=weak.upgrade().filter(|ui|ui.generation.get()==generation && ui.state.borrow().account==owner) else{return;};
-            let counts:Vec<(String,u32)>=ui.store.db.prepare("SELECT peer,COALESCE(json_extract(body,'$.unread_mentions'),0) FROM chats WHERE account=?").and_then(|mut q|q.query_map([&owner],|r|Ok((r.get(0)?,r.get(1)?)))?.collect()).unwrap_or_default();
-            for (peer,count) in counts {if let Some(chat)=ui.state.borrow_mut().chats.iter_mut().find(|c|c.jid==peer){chat.unread_mentions=count;}}
-            ui.refresh_chats(None);
+            let counts:std::collections::HashMap<String,u32>=ui.store.db.prepare("SELECT peer,COALESCE(json_extract(body,'$.unread_mentions'),0) FROM chats WHERE account=?").and_then(|mut q|q.query_map([&owner],|r|Ok((r.get(0)?,r.get(1)?)))?.collect()).unwrap_or_default();
+            let mut changed = false;
+            for chat in &mut ui.state.borrow_mut().chats {
+                if let Some(&count) = counts.get(&chat.jid).filter(|&&count| count != chat.unread_mentions) {
+                    chat.unread_mentions = count;
+                    changed = true;
+                }
+            }
+            if changed { ui.refresh_chats(None); }
         });
     }
 }

@@ -29,7 +29,11 @@ fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widg
         let height = (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio)
             .round()
             .clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32;
-        picture.set_size_request(LARGE_THUMBNAIL_WIDTH, height);
+        // A width request is a hard GTK minimum. At 320 plus the card
+        // and bubble padding it exceeded the timeline's narrowest width,
+        // triggering invalid allocations when resizing a video message.
+        // Keep the intended height and let the picture shrink horizontally.
+        picture.set_height_request(height);
     } else {
         picture.set_size_request(ARTICLE_THUMBNAIL, ARTICLE_THUMBNAIL);
         // A picture's natural width is its pixel width, and GTK boxes hand out spare room by
@@ -609,8 +613,15 @@ mod tests {
         let clamp=MessageBubbleLimit::new(&bubble,false);clamp.set_valign(gtk::Align::Start);
         let window=gtk::Window::builder().default_width(1400).default_height(300).child(&clamp).build();window.present();
         let context=glib::MainContext::default();let deadline=std::time::Instant::now()+std::time::Duration::from_millis(200);while std::time::Instant::now()<deadline {context.iteration(false);std::thread::sleep(std::time::Duration::from_millis(1));}
-        let painted=body.layout().pixel_size().0.max(card.width());
-        eprintln!("Link-only bubble content={}, text={}, preview={}, natural={}",bubble.width(),body.layout().pixel_size().0,card.width(),bubble.measure(gtk::Orientation::Horizontal,-1).1);
+        // GtkWidget::width excludes CSS padding and borders. Check the
+        // actual painted rectangle, including its containment in the bubble.
+        let card_extent = |card: &gtk::LinkButton| {
+            let rect = card.compute_bounds(&bubble).unwrap();
+            assert!(rect.x() >= -1. && rect.x() + rect.width() <= bubble.width() as f32 + 1.);
+            rect.width().ceil() as i32
+        };
+        let painted=body.layout().pixel_size().0.max(card_extent(&card));
+        eprintln!("Link-only bubble content={}, text={}, preview={}, natural={}",bubble.width(),body.layout().pixel_size().0,card_extent(&card),bubble.measure(gtk::Orientation::Horizontal,-1).1);
         assert!(bubble.width()<=painted+2,"Unused trailing bubble space: {}px",bubble.width()-painted);
         let source="https://x.com/NyxieonLmao/status/2121897437790945370?a=1cpwWZJOz21HzYAYEQs&s=19";
         let wrapped=wrap(source,"message-text");
@@ -622,8 +633,8 @@ mod tests {
         let settle=||{let until=std::time::Instant::now()+std::time::Duration::from_millis(200);while std::time::Instant::now()<until {context.iteration(false);std::thread::sleep(std::time::Duration::from_millis(1));}};
         settle();
         assert!(wrapped.layout().line_count()>1);
-        let painted=wrapped.layout().pixel_size().0.max(card.width());
-        assert!(bubble.width()<=painted+2,"Wrapped link left unused trailing bubble space: {}px (text {}, card {})",bubble.width()-painted,wrapped.layout().pixel_size().0,card.width());
+        let painted=wrapped.layout().pixel_size().0.max(card_extent(&card));
+        assert!(bubble.width()<=painted+2,"Wrapped link left unused trailing bubble space: {}px (text {}, card {})",bubble.width()-painted,wrapped.layout().pixel_size().0,card_extent(&card));
         assert_eq!(clamp.height(),clamp.measure(gtk::Orientation::Vertical,clamp.width()).1,"wrapped preview height uses its fitted width");
         let stable=(bubble.width(),bubble.height(),wrapped.layout().line_count());settle();assert_eq!(stable,(bubble.width(),bubble.height(),wrapped.layout().line_count()),"fitting converges without width/height oscillation");
         window.set_default_size(280,400);settle();assert!(clamp.width()<=280);assert!(wrapped.layout().pixel_size().0<=wrapped.width());
@@ -692,6 +703,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let frames = frames.borrow();
+            let minimum = bubble.measure(gtk::Orientation::Horizontal, -1).0;
+            assert!(minimum <= limit.width(), "Video minimum {minimum} exceeds {} at {width}", limit.width());
             assert!(frames.len() >= 12, "Missing frame samples at width {width}");
             let tail = &frames[frames.len() - 8..];
             assert!(tail.iter().all(|sample| sample == &tail[0]),
@@ -752,6 +765,11 @@ mod tests {
         let source="https://x.com/stonetoss/status/2121649346471219227?a=OryBhoQnfblv81EkuT0&s=19";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
+        // A normal link now wraps at URL separators. Exercise both that
+        // production case and a genuinely unbreakable child for the soft cap.
+        assert!(body.measure(gtk::Orientation::Horizontal, -1).0 <= 360);
+        body.set_wrap(false);
+        body.set_max_width_chars(-1);
         assert!(body.measure(gtk::Orientation::Horizontal,-1).0>400,"the link is expected to be unbreakable");
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);
         let column=bx(true,0);column.append(&MessageBubbleLimit::new(&bubble,false));

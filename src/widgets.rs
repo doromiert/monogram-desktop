@@ -406,12 +406,41 @@ pub(crate) fn text_attributes(label:&gtk::Label)->Option<gtk::pango::AttrList>{
     attrs
 }
 
-pub(crate) fn watch_url_width(label:&gtk::Label,update:impl Fn(&gtk::Label)+'static) {
-    let previous=Cell::new((-1,0));
-    label.add_tick_callback(move |label,_|{
-        let state=(label.width(),label.pango_context().serial());
-        if state.0>0&&previous.replace(state)!=state {update(label);}
-        glib::ControlFlow::Continue
+// A permanent tick callback asks GTK for continuous redraws, even for
+// completely static link text. Observe actual layout passes while mapped
+// instead, and defer re-markup so it never invalidates an active layout.
+pub(crate) fn watch_url_width(label: &gtk::Label, update: impl Fn(&gtk::Label) + 'static) {
+    let handler = Rc::new(RefCell::new(None));
+    let connection = handler.clone();
+    let update = Rc::new(update);
+    let watch = move |label: &gtk::Label| {
+        let Some(clock) = label.frame_clock() else { return };
+        if connection.borrow().is_some() { return; }
+        let weak = label.downgrade();
+        let update = update.clone();
+        let previous = Cell::new((0, 0));
+        let queued = Rc::new(Cell::new(false));
+        let id = clock.connect_local("layout", true, move |_| {
+            let label = weak.upgrade()?;
+            let state = (label.width(), label.pango_context().serial());
+            if state.0 > 0 && previous.replace(state) != state && !queued.replace(true) {
+                let (weak, update, queued) = (weak.clone(), update.clone(), queued.clone());
+                glib::idle_add_local_once(move || {
+                    queued.set(false);
+                    if let Some(label) = weak.upgrade().filter(|label| label.is_mapped()) {
+                        update(&label);
+                    }
+                });
+            }
+            None
+        });
+        connection.replace(Some((clock.clone(), id)));
+        clock.request_phase(gdk::FrameClockPhase::LAYOUT);
+    };
+    if label.is_mapped() { watch(label); }
+    label.connect_map(watch);
+    label.connect_unmap(move |_| {
+        if let Some((clock, id)) = handler.take() { clock.disconnect(id); }
     });
 }
 
@@ -562,8 +591,12 @@ impl MessageText {
 
     pub fn with_rich(body:&gtk::Label,status:&gtk::Box,rich:crate::markdown::RichText)->Self {
         body.set_text(&rich.text);
-        let widget=Self::new(body,status);
-        widget.set_rich(rich);
+        let widget = Self::new(body, status);
+        // A plain label already handles selection, copying and the status
+        // overlay. Avoid building a second Pango layout for identical text.
+        if !rich.ranges.is_empty() || !rich.links.is_empty() || !rich.math.is_empty() {
+            widget.set_rich(rich);
+        }
         widget
     }
     pub fn formatted_state(&self)->Option<Rc<crate::formatting_ui::FormattedLabel>> {self.imp().rich.borrow().clone()}
@@ -721,7 +754,14 @@ impl MessageText {
                     overlay.add_overlay(&status);
                 }
             }
-            // Restore natural inline width before deciding from the new allocation.
+            // The status changes the natural width. Drop the previous fitted
+            // cap only on a real transition, never on every layout frame.
+            if let Some(limit) = self.ancestor(MessageBubbleLimit::static_type())
+                .and_downcast::<MessageBubbleLimit>()
+            {
+                limit.imp().measured_width.set(0);
+                limit.queue_resize();
+            }
             self.imp().compact.set(false);
             self.render_body();
             self.refresh_shape();

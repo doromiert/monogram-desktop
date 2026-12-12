@@ -1,5 +1,12 @@
 # Feature parity ledger
 
+Desktop now opens local storage in a worker and shows the most recent messages
+while older history loads. It reuses conversation rows and message widgets and
+persists drafts, settings and outgoing messages separately. These changes are
+local to the desktop client and preserve the existing wire format and trust
+rules. See [desktop measurements](../PERF.md) for scope and limits. Server
+latency and Android performance are outside this desktop verification.
+
 Android 0.2.270 moves attachment and story/profile music-library filtering off the
 UI thread, cancels stale queries, highlights only bound rows, and uses ordinary
 refreshes for large libraries instead of synchronous animated diffs. The existing

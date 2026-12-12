@@ -140,8 +140,9 @@ impl Ui {
         } else {
             info.name.clone()
         };
+        let saved = self.store.save_chat_metadata(&owner, room);
         drop(state);
-        if !self.persist() {
+        if !self.report_write(saved) {
             return false;
         }
         if let Ok(choices) = self.store.room_choices(&owner) {

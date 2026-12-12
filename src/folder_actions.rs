@@ -7,7 +7,7 @@ impl Ui {
         if !self.state.borrow_mut().reorder_visible(name, index) {
             return false;
         }
-        if !self.persist() {
+        if !self.persist_folders() {
             self.state.borrow_mut().folder_order = order;
             return false;
         }
@@ -31,7 +31,7 @@ impl Ui {
             state.folder = state.visible_folder_names()[0].clone();
         }
         drop(state);
-        if !self.persist() {
+        if !self.persist_folders() {
             let mut state = self.state.borrow_mut();
             state.all_folder_hidden = previous;
             state.folder = selected;
@@ -59,7 +59,7 @@ impl Ui {
             state.folder = state.visible_folder_names()[0].clone();
         }
         drop(state);
-        if !self.persist() {
+        if !self.persist_folders() {
             let mut state = self.state.borrow_mut();
             state.folders = folders;
             state.folder_order = order;

@@ -2,7 +2,7 @@
 use crate::model::Message;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::OnceLock,
 };
 use tokio_xmpp::minidom::Element;
@@ -308,12 +308,10 @@ fn same_action_author(base: &Message, event: &Message, account: &str, peer: &str
         (None, None) => true,
     }
 }
-fn match_reaction(message: &Message, target: &str) -> bool {
-    match_wire(message, target)
-        || message
-            .aliases
-            .iter()
-            .any(|v| v.strip_prefix("origin:") == Some(target))
+fn reaction_ids(message: &Message) -> impl Iterator<Item = &str> {
+    std::iter::once(message.wire_id.as_str()).chain(message.aliases.iter().filter_map(|alias| {
+        alias.strip_prefix("wire:").or_else(|| alias.strip_prefix("origin:"))
+    }))
 }
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -344,6 +342,21 @@ pub fn project(
             .cmp(&b.message.timestamp)
             .then(a.row.cmp(&b.row))
     });
+    // Keep every candidate for an ID, including collisions across senders.
+    // The existing author, alias-kind and encryption checks still decide
+    // eligibility. Repeated aliases of one base must not make it ambiguous.
+    let mut by_target: HashMap<&str, Vec<&Message>> = HashMap::new();
+    let mut by_id = HashMap::new();
+    for base in &bases {
+        by_id.entry(base.id.as_str()).or_insert(base);
+        let room_ids = base.aliases.iter().filter_map(|alias| alias.strip_prefix("room-archive:"));
+        for target in reaction_ids(base).chain(room_ids) {
+            let candidates = by_target.entry(target).or_default();
+            if !candidates.last().is_some_and(|last| std::ptr::eq(*last, base)) {
+                candidates.push(base);
+            }
+        }
+    }
     let mut floors: BTreeMap<String, crate::encryption_policy::Mode> =
         bases.iter().map(|m| (m.id.clone(), m.mode())).collect();
     let mut rendered: BTreeMap<String, Message> =
@@ -357,8 +370,8 @@ pub fn project(
         let Some(Action::Correct { target }) = &m.action else {
             continue;
         };
-        let candidates: Vec<_> = bases
-            .iter()
+        let candidates: Vec<_> = by_target.get(target.as_str())
+            .into_iter().flatten().copied()
             .filter(|base| same_action_author(base, m, owner, peer) && match_wire(base, target) && !base.unavailable)
             .collect();
         if candidates.len() != 1 {
@@ -426,8 +439,8 @@ pub fn project(
         let Some(Action::Retract { target, legacy }) = &m.action else {
             continue;
         };
-        let candidates: Vec<_> = bases
-            .iter()
+        let candidates: Vec<_> = by_target.get(target.as_str())
+            .into_iter().flatten().copied()
             .filter(|base| {
                 same_action_author(base, m, owner, peer)
                     && !base.unavailable
@@ -458,15 +471,23 @@ pub fn project(
     let mut vote_latest: BTreeMap<(String, bool), (bool, BTreeSet<String>)> = BTreeMap::new();
     let mut latest: BTreeMap<(String, bool), (String, bool, BTreeSet<String>, i64)> =
         BTreeMap::new();
-    let correction_refs: Vec<_> = events
-        .iter()
-        .filter_map(|e| {
-            e.resolved
-                .as_ref()
-                .filter(|_| matches!(e.message.action, Some(Action::Correct { .. })))
-                .map(|id| (e.message.clone(), id.clone()))
-        })
-        .collect();
+    // A reaction may address the original or any accepted correction.
+    let mut reaction_refs: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut add_reaction_ids = |message: &Message, id: &str| {
+        for alias in reaction_ids(message) {
+            reaction_refs.entry(alias.to_owned()).or_default().insert(id.to_owned());
+        }
+    };
+    for base in bases.iter().filter(|base| !base.unavailable) {
+        add_reaction_ids(base, &base.id);
+    }
+    for event in &events {
+        if let Some(id) = &event.resolved
+            && matches!(event.message.action, Some(Action::Correct { .. }))
+        {
+            add_reaction_ids(&event.message, id);
+        }
+    }
     for event in &mut events {
         if event.failed {
             continue;
@@ -475,20 +496,10 @@ pub fn project(
         let Some(Action::React { target, emojis }) = &m.action else {
             continue;
         };
-        let mut candidates: BTreeSet<_> = bases
-            .iter()
-            .filter(|base| !base.unavailable && match_reaction(base, target))
-            .map(|base| base.id.clone())
-            .collect();
-        for (correction, id) in &correction_refs {
-            if match_reaction(correction, target) {
-                candidates.insert(id.clone());
-            }
-        }
-        if candidates.len() != 1 {
+        let Some(candidates) = reaction_refs.get(target).filter(|ids| ids.len() == 1) else {
             continue;
-        }
-        let id = candidates.pop_first().unwrap();
+        };
+        let id = candidates.first().unwrap().clone();
         event.resolved = Some(id.clone());
         let key = (id, m.own);
         if latest.get(&key).is_some_and(|v| v.1 && !m.encrypted) {
@@ -496,7 +507,7 @@ pub fn project(
         }
         let known: BTreeSet<String> = emojis.iter().filter_map(|e| canonical_emoji(e)).collect();
         let value = rendered.get(&key.0).unwrap();
-        let original = bases.iter().find(|m| m.id == key.0).unwrap();
+        let original = by_id[key.0.as_str()];
         let cutoff = if value.poll.as_ref().is_some_and(|p| p.closed) {
             if value.poll_closed_at.is_empty() {
                 &original.timestamp
@@ -531,21 +542,20 @@ pub fn project(
             continue;
         }
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        for ((id, own), (_, _, emojis, _)) in &latest {
-            if id == &value.id {
+        for own in [false, true] {
+            if let Some((_, _, emojis, _)) = latest.get(&(value.id.clone(), own)) {
                 for emoji in emojis {
                     *counts.entry(emoji.clone()).or_default() += 1;
                 }
-                if *own {
+                if own {
                     value.my_reactions = emojis.clone();
                 }
             }
         }
         if let Some(poll) = &value.poll {
-            let sets = vote_latest
-                .iter()
-                .filter(|((id, _), _)| id == &value.id)
-                .map(|((_, own), (_, emojis))| (*own, emojis.clone()))
+            let sets = [false, true].into_iter()
+                .filter_map(|own| vote_latest.get(&(value.id.clone(), own))
+                    .map(|(_, emojis)| (own, emojis.clone())))
                 .collect();
             value.poll_tally = Some(poll.tally(&sets, owner, peer));
         }

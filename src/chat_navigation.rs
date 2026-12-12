@@ -28,7 +28,7 @@ fn navigate(ui:&Rc<Ui>, folders:bool, forward:bool) {
     let target={
         let state=ui.state.borrow();
         if folders {neighbour(&state.visible_folder_names(),&state.folder,forward)}
-        else {neighbour(&state.filtered(ui.search.text().as_str()).into_iter().map(|chat|chat.id).collect::<Vec<_>>(),&state.active,forward)}
+        else {neighbour(&state.filtered(ui.search.text().as_str()).into_iter().map(|chat|chat.id.clone()).collect::<Vec<_>>(),&state.active,forward)}
     };
     if let Some(target)=target {
         if let Some(popup)=ui.active_profile.borrow().as_ref() {popup.popdown();}
