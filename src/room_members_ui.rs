@@ -62,7 +62,7 @@ fn rows_named(all: &[Participant], query: &str, name:impl Fn(&Participant)->Stri
         if people.is_empty() {
             continue;
         }
-        people.sort_by_cached_key(|person| (!person.own, name(person).to_lowercase()));
+        people.sort_by_cached_key(|person| (person.is_offline(), !person.own, name(person).to_lowercase()));
         rows.push(Row::Heading(format!(
             "{} ({}/{})",
             section.title(),
@@ -90,8 +90,11 @@ fn parse_addresses(text: &str) -> Vec<String> {
     members
 }
 
-fn presence_label(show: &str) -> &'static str {
-    match show {
+fn presence_label(person: &Participant) -> &'static str {
+    if person.is_offline() {
+        return "Offline";
+    }
+    match person.show.as_str() {
         "away" | "xa" => "Away",
         "dnd" => "Busy",
         _ => "Online",
@@ -244,8 +247,8 @@ fn factory(ui: Weak<Ui>, room:String) -> gtk::SignalListItemFactory {
                 let Some(owner)=ui.upgrade() else{return};
                 let chat=owner.participant_chat(&bind_room,&participant);
                 overlay.set_avatar(&owner.chat_avatar(&chat,40));
-                let status = presence_label(&participant.show);
-                overlay.set_presence(crate::components::Presence::from_label(status));
+                let status = presence_label(&participant);
+                overlay.set_presence(crate::components::Presence::from_status(status));
                 let words = person.last_child().and_downcast::<gtk::Box>().unwrap();
                 let name = words.first_child().and_downcast::<gtk::Label>().unwrap();
                 words.last_child().and_downcast::<crate::components::HatStrip>().unwrap().set_hats(if owner.shows_hats() { &participant.hats } else { &[] });
@@ -323,7 +326,7 @@ impl Ui {
         if chat.id=="saved" {chat.id=peer.clone();}
         if person.own {chat.group=false;}
         chat.name=person.nick.clone();
-        chat.subtitle=presence_label(&person.show).into();
+        chat.subtitle=presence_label(person).into();
         if let Some(local)=self.local_contacts.borrow().get(&peer) {chat.local_name=local.nickname.clone();}
         chat
     }
@@ -709,12 +712,26 @@ mod tests {
 
     #[test]
     fn availability_is_named_for_assistive_technology() {
-        assert_eq!(presence_label(""), "Online");
-        assert_eq!(presence_label("away"), "Away");
-        assert_eq!(presence_label("xa"), "Away");
-        assert_eq!(presence_label("dnd"), "Busy");
+        let with = |show: &str| Participant { show: show.into(), ..person("x", "member", false) };
+        assert_eq!(presence_label(&with("")), "Online");
+        assert_eq!(presence_label(&with("away")), "Away");
+        assert_eq!(presence_label(&with("xa")), "Away");
+        assert_eq!(presence_label(&with("dnd")), "Busy");
+        let offline = Participant { role: crate::rooms::members::OFFLINE_ROLE.into(), ..person("x", "member", false) };
+        assert_eq!(presence_label(&offline), "Offline");
+        assert_eq!(crate::components::Presence::from_status("Offline"), crate::components::Presence::Unknown);
     }
 
+    #[test]
+    fn offline_members_come_last_in_their_section_and_count_toward_the_total() {
+        let gone = |nick: &str, aff: &str| Participant { role: crate::rooms::members::OFFLINE_ROLE.into(), jid: Some(format!("{nick}@example.org")), ..person(nick, aff, false) };
+        let all = vec![gone("aaa", "member"), person("zed", "member", false), gone("bob", "admin"), person("me", "owner", true)];
+        let list = rows(&all, "");
+        let names: Vec<String> = list.iter().map(|r| match r { Row::Heading(h) => h.clone(), Row::Person(p) => p.nick.clone() }).collect();
+        assert_eq!(names, ["Owners (1/4)", "me", "Administrators (1/4)", "bob", "Participants (2/4)", "zed", "aaa"]);
+        let searched = rows(&all, "AAA@example");
+        assert_eq!(searched.len(), 2, "offline members are found by address");
+    }
     #[test]
     fn search_matches_a_disclosed_address_too() {
         let mut who = person("amy", "member", false);
