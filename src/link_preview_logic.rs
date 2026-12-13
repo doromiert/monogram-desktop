@@ -352,6 +352,12 @@ fn stored_card_is_enough(expires: i64, now: i64, force: bool) -> bool {
 }
 /// A failed forced lookup keeps the card the user already sees; it must not be saved over it as
 /// "no preview".
+/// A lookup that just finished must not leave the card expired in memory. `no-store` pages and
+/// refused GIF cards have no stored expiry (0), so every row rebuild would fetch them again, and the
+/// fetch's own rebuild would start the next one: a connection loop. Keep it for an hour instead.
+fn remembered_expiry(stored: i64, now: i64) -> i64 {
+    if stored > now { stored } else { now + 60 * 60 * 1000 }
+}
 fn keep_card_after_failed_lookup(force: bool, found: bool) -> bool {
     force && !found
 }
@@ -466,7 +472,7 @@ async fn load(job: &Job) -> Option<Entry> {
     .flatten();
     if let Some((preview, expires)) = result {
         cached.preview = preview.or(cached.preview);
-        cached.expires = expires;
+        cached.expires = remembered_expiry(expires, link_previews::now_ms());
     } else {
         // A cache failure must not cause a request storm while the chat stays open.
         cached.expires = link_previews::now_ms() + 60 * 60 * 1000;
@@ -1256,6 +1262,12 @@ mod tests {
         assert!(!stored_card_is_enough(later, now, true), "a forced job looks up even a fresh card");
     }
 
+    #[test]
+    fn a_finished_lookup_is_never_left_expired() {
+        assert_eq!(remembered_expiry(0, 1_000), 1_000 + 3_600_000);
+        assert_eq!(remembered_expiry(1_000, 1_000), 1_000 + 3_600_000);
+        assert_eq!(remembered_expiry(9_000_000, 1_000), 9_000_000);
+    }
     #[test]
     fn a_failed_forced_lookup_keeps_the_card_that_is_shown() {
         assert!(keep_card_after_failed_lookup(true, false));
