@@ -943,10 +943,9 @@ impl Ui {
                 controls.set_tooltip_text(Some(reason));
                 controls.set_visible(true);
             }
-            // Previews off (media opens in another app): no inline player in the bubble, so no
-            // decoder runs and nothing is started and then held back.
-            if !crate::focus_pause::previews_off()
-                && let Some(path) = ui.cached_image_source(&file)
+            // With previews off the player is still built: it gets ready and shows its first frame,
+            // and `focus_pause` holds it from playing.
+            if let Some(path) = ui.cached_image_source(&file)
                 && let Some(player) = ui.video(&file, &path)
             {
                 let held = {
@@ -1089,6 +1088,33 @@ mod video_audio_tests {
             let (mut w, mut h) = (0, 0);
             unsafe { monogram_video_frame_size(player.media.to_glib_none().0, &mut w, &mut h) };
             assert!(w <= 1920 && h <= 1080 && w * 9 == h * 16, "expected 16:9 within 1080p, got {w}x{h}");
+        });
+    }
+
+    /// Previews being off (or the window unfocused) must hold a video back, not leave its preview
+    /// stuck loading: the player still has to get ready and show its first frame.
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    fn a_held_video_still_gets_ready_and_shows_a_first_frame() {
+        gtk::init().unwrap();
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap(), "playback initializes");
+            for held in ["previews off", "window unfocused"] {
+                match held {
+                    "previews off" => crate::focus_pause::set_previews_off(true),
+                    _ => crate::focus_pause::stop_all(),
+                }
+                let player = player();
+                // What a bubble does: start it so it can get ready.
+                player.media.play();
+                assert!(wait(Duration::from_secs(25), || player.media.is_prepared()).await, "{held}: the preview never got ready");
+                assert!(player.media.has_video() && player.media.intrinsic_width() > 0, "{held}: no first frame to show");
+                assert!(!player.media.is_playing(), "{held}: but it must not be left playing");
+                crate::focus_pause::set_previews_off(false);
+                crate::focus_pause::resume_all();
+                drop(player);
+                glib::timeout_future(Duration::from_millis(400)).await;
+            }
         });
     }
 

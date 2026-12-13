@@ -617,6 +617,9 @@ struct AnimationState {
     cancel: std::cell::RefCell<gio::Cancellable>,
     registered: std::cell::Cell<bool>,
     next: std::cell::Cell<std::time::Instant>,
+    /// A frame was shown once. Holding playback freezes the picture on it; before that the first
+    /// frame still has to be drawn, or the preview would sit loading for as long as it is held.
+    drawn: std::cell::Cell<bool>,
 }
 
 fn request_animation_frame(
@@ -696,6 +699,7 @@ pub(crate) fn play_input_with<W: IsA<gtk::Widget> + Clone + 'static>(
         cancel: std::cell::RefCell::new(gio::Cancellable::new()),
         registered: std::cell::Cell::new(false),
         next: std::cell::Cell::new(std::time::Instant::now()),
+        drawn: std::cell::Cell::new(false),
     };
     glib::timeout_add_local(Duration::from_millis(25), move || {
         let Some(picture) = picture.upgrade() else {
@@ -708,7 +712,7 @@ pub(crate) fn play_input_with<W: IsA<gtk::Widget> + Clone + 'static>(
             let _ = drop_animation_context(&state);
             return glib::ControlFlow::Continue;
         }
-        if crate::focus_pause::frozen() {
+        if state.drawn.get() && crate::focus_pause::frozen() {
             return glib::ControlFlow::Continue;
         }
         let receive = state.pending.borrow_mut().take();
@@ -717,6 +721,7 @@ pub(crate) fn play_input_with<W: IsA<gtk::Widget> + Clone + 'static>(
             match failure {
                 Ok(Ok(frame)) => {
                     draw(&picture, frame.texture, frame.delay.is_some());
+                    state.drawn.set(true);
                     let Some(delay) = frame.delay else {
                         let _ = drop_animation_context(&state);
                         return glib::ControlFlow::Break;
@@ -930,6 +935,50 @@ mod tests {
             Some("Image preview unavailable")
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native display, bubblewrap and glycin loaders"]
+    fn a_frozen_gif_still_shows_its_first_frame_instead_of_loading_forever() {
+        assert_eq!(std::env::var("MONOGRAM_IMAGE_FIXTURE").as_deref(), Ok("1"));
+        gtk::init().unwrap();
+        for hold in ["previews off", "window unfocused"] {
+            match hold {
+                "previews off" => crate::focus_pause::set_previews_off(true),
+                _ => crate::focus_pause::stop_all(),
+            }
+            let path = crate::widgets::asset("preview-0.gif");
+            let bytes = fs::read(&path).unwrap();
+            let mut file = crate::file_share::Attachment::bare("https://fixture.invalid/tiny.gif").unwrap();
+            file.size = Some(bytes.len() as u64);
+            file.hashes.insert("sha-256".into(), openssl::sha::sha256(&bytes).to_vec());
+            let picture = gtk::Picture::new();
+            picture.set_size_request(100, 100);
+            let window = gtk::Window::builder().child(&picture).default_width(120).default_height(120).build();
+            let count = Arc::new(AtomicUsize::new(0));
+            let counted = count.clone();
+            play(&picture, path, file, 100, |_| true, move |picture, texture| {
+                picture.set_paintable(Some(&texture));
+                counted.fetch_add(1, Ordering::Relaxed);
+            });
+            window.present();
+            let ctx = glib::MainContext::default();
+            let end = Instant::now() + Duration::from_secs(8);
+            while count.load(Ordering::Relaxed) < 1 && Instant::now() < end {
+                ctx.iteration(false);
+            }
+            assert!(count.load(Ordering::Relaxed) >= 1, "{hold}: the picture never showed anything");
+            assert!(picture.paintable().is_some(), "{hold}: no first frame");
+            let shown = count.load(Ordering::Relaxed);
+            let end = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < end {
+                ctx.iteration(false);
+            }
+            assert!(count.load(Ordering::Relaxed) <= shown + 1, "{hold}: it kept animating");
+            window.close();
+            crate::focus_pause::set_previews_off(false);
+            crate::focus_pause::resume_all();
+        }
     }
 
     #[test]
