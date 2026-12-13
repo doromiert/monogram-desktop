@@ -580,12 +580,31 @@ impl Ui {
         }
         crate::focus_pause::apply_external_setting(&ui);
         let weak = Rc::downgrade(&ui);
-        ui.window.connect_is_active_notify(move |window| {
+        ui.window.connect_is_active_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
-                crate::focus_pause::window_focus_changed(&ui, window.is_active());
+                crate::focus_pause::recheck(&ui);
                 ui.mark_visible_chat_read();
             }
         });
+        // Focus can move to another window of the app (a dialog, a viewer window) without this
+        // one hearing about it, and any press in the window shows the person is here.
+        let weak = Rc::downgrade(&ui);
+        if let Some(app) = ui.window.application() {
+            app.connect_active_window_notify(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    crate::focus_pause::recheck(&ui);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&ui);
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(move |_, _, _, _| {
+            if let Some(ui) = weak.upgrade() {
+                crate::focus_pause::interaction(&ui);
+            }
+        });
+        ui.window.add_controller(press);
         // Hidden to the tray or minimized: no chat is on screen, so automatic downloads stop.
         let off_screen = |ui: &Ui, window: &adw::ApplicationWindow| {
             if window.is_visible() && !window.is_suspended() {

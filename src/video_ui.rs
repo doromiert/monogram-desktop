@@ -943,7 +943,10 @@ impl Ui {
                 controls.set_tooltip_text(Some(reason));
                 controls.set_visible(true);
             }
-            if let Some(path) = ui.cached_image_source(&file)
+            // Previews off (media opens in another app): no inline player in the bubble, so no
+            // decoder runs and nothing is started and then held back.
+            if !crate::focus_pause::previews_off()
+                && let Some(path) = ui.cached_image_source(&file)
                 && let Some(player) = ui.video(&file, &path)
             {
                 let held = {

@@ -57,6 +57,7 @@ impl Ui {
         let id = message.id.clone();
         let pack = crate::pack_files::is_pack(&file.name, &file.mime);
         let media = file.media_candidate();
+        let video = file.video_candidate();
         let content = bx(true, 4);
         let controls = bx(true, 4);
         controls.add_css_class("attachment-controls");
@@ -119,6 +120,8 @@ impl Ui {
                 Some(Status::Ready(path)) if path.is_file() => {
                     if pack {
                         ui.open_pack_file(gio::File::for_path(&path));
+                    } else if video && crate::focus_pause::previews_off() {
+                        ui.open_in_app(&id);
                     } else if !media {
                         ui.save_attachment(&id, &path);
                     }
@@ -170,7 +173,9 @@ impl Ui {
                 }
             }
 
-            action.set_visible(!media || !matches!(status, Some(Status::Ready(_))));
+            let ready = matches!(status, Some(Status::Ready(_)));
+            let no_preview = video && crate::focus_pause::previews_off();
+            action.set_visible(!media || !ready || no_preview);
             progress.set_visible(matches!(status, Some(Status::Running { .. })));
             let (title, subtitle) = match status {
                 Some(Status::Running {
@@ -199,6 +204,7 @@ impl Ui {
                         },
                     )
                 }
+                Some(Status::Ready(_)) if no_preview => ready_without_preview(),
                 Some(Status::Ready(_)) if media => ("", "Preparing preview…".into()),
                 Some(Status::Ready(_)) if pack => ("Open Pack", "Downloaded".into()),
                 Some(Status::Ready(_)) => ("Save As…", "Downloaded".into()),
@@ -1028,4 +1034,22 @@ pub(crate) mod bubble_progressive_tests {
         });
     }
 
+}
+
+/// A downloaded video while previews are off: no player is ever built for it, so it offers to
+/// open in the other app instead of waiting for a preview that will not come.
+fn ready_without_preview() -> (&'static str, String) {
+    ("Open in App", "Downloaded".into())
+}
+
+#[cfg(test)]
+mod no_preview_tests {
+    use super::*;
+    #[test]
+    fn a_downloaded_video_without_previews_offers_an_action_not_a_wait() {
+        let (title, subtitle) = ready_without_preview();
+        assert_eq!(title, "Open in App");
+        assert!(!title.is_empty(), "an empty title would hide the only way to open it");
+        assert!(!subtitle.contains("Preparing") && !subtitle.contains('…'), "nothing that reads as loading");
+    }
 }

@@ -56,10 +56,11 @@ pub(crate) fn frozen() -> bool {
     BLURRED.get() || (PREVIEWS_OFF.get() && VIEWERS.get() == 0)
 }
 
-/// Whether `media` must not play right now. A player the person started, and anything shown in
-/// an open viewer, is not held by "previews off"; an unfocused window still holds everything.
+/// Whether `media` must not play right now. A player the person started, or the viewer shows,
+/// is not held by "previews off", but the other players behind it are; an unfocused window holds
+/// everything.
 pub(crate) fn held(media: &gtk::MediaStream) -> bool {
-    BLURRED.get() || (PREVIEWS_OFF.get() && VIEWERS.get() == 0 && !is_explicit(media))
+    BLURRED.get() || (PREVIEWS_OFF.get() && !is_explicit(media))
 }
 
 /// The person clicked this player to play it: "previews off" does not apply to it any more.
@@ -145,16 +146,47 @@ pub(crate) fn apply_external_setting(ui: &crate::ui::Ui) {
     }
 }
 
+/// Whether any window of this app has the focus: a dialog or second window taking it from the
+/// main one is still "the app is in front".
+pub(crate) fn app_is_active() -> bool {
+    gtk::Window::list_toplevels().iter().any(|window| window.downcast_ref::<gtk::Window>().is_some_and(|w| w.is_active()))
+}
+
+/// Re-reads the focus from the windows themselves. Called on every focus change of any window
+/// and on a click or key press, so a missed or reordered notification cannot leave playback held.
+pub(crate) fn recheck(ui: &std::rc::Rc<crate::ui::Ui>) {
+    let active = app_is_active();
+    window_focus_changed(ui, active);
+    if !active {
+        // Focus leaving one window is reported before the next window's, so ask again a moment
+        // later: if it only moved to another window of the app, playback never stays held.
+        let weak = std::rc::Rc::downgrade(ui);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            if let Some(ui) = weak.upgrade() {
+                window_focus_changed(&ui, app_is_active());
+            }
+        });
+    }
+}
+
+/// A click or key press in the window proves the person is there: lift a stale hold.
+pub(crate) fn interaction(ui: &crate::ui::Ui) {
+    if BLURRED.get() {
+        window_focus_changed(ui, true);
+    }
+}
+
 pub(crate) fn window_focus_changed(ui: &crate::ui::Ui, active: bool) {
     if active {
+        resume_all();
         PROGRESSIVE.with(|stopped| {
-            if previews_off() {
+            // Only a hold that still applies keeps the paused video paused.
+            if frozen() {
                 stopped.take();
             } else {
                 ui.progressive.focus(stopped)
             }
         });
-        resume_all();
     } else if enabled(&ui.store.pref(PAUSE_WHEN_UNFOCUSED, "true")) {
         PROGRESSIVE.with(|stopped| ui.progressive.blur(stopped));
         stop_all();
@@ -343,10 +375,14 @@ mod tests {
         let other = gtk::Window::new();
         other.present();
         assert!(wait(&|| !ui.window.is_active()), "another window takes focus");
-        assert!(wait(&|| frozen()), "the app froze its animation when it lost focus");
+        assert!(wait(&|| app_is_active()), "but it is the app's own window");
+        assert!(wait(&|| !frozen()), "focus moving between the app's own windows never leaves playback held");
+        // Focus really leaving the app is what freezes it.
+        window_focus_changed(&ui, false);
+        assert!(frozen());
         ui.window.present();
         assert!(wait(&|| ui.window.is_active()));
-        assert!(wait(&|| !frozen()), "and thawed when focus came back");
+        assert!(wait(&|| !frozen()), "and focus coming back thaws it");
         other.close();
     }
     #[gtk::test]
@@ -371,16 +407,20 @@ mod tests {
     #[gtk::test]
     #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
     fn an_open_viewer_plays_while_previews_are_off_and_the_hold_returns_when_it_closes() {
-        let (a, _) = pair();
-        let a: &gtk::MediaStream = a.upcast_ref();
+        let (a, behind) = pair();
+        let (a, behind): (&gtk::MediaStream, &gtk::MediaStream) = (a.upcast_ref(), behind.upcast_ref());
         track(a);
+        track(behind);
         set_previews_off(true);
         assert!(frozen());
         let first = ViewerGuard::new();
         let second = ViewerGuard::new();
-        assert!(!frozen(), "a viewer lifts the hold");
+        assert!(!frozen(), "a viewer lifts the hold on animation");
+        mark_explicit(a);
         a.play();
-        assert!(a.is_playing());
+        behind.play();
+        assert!(a.is_playing(), "what the viewer shows plays");
+        assert!(!behind.is_playing(), "a video in the chat behind the viewer is not started by it");
         drop(first);
         assert!(!frozen(), "one viewer closing leaves the other open");
         drop(second);
@@ -404,6 +444,60 @@ mod tests {
         assert!(!a.is_playing(), "and nothing can restart it meanwhile");
         resume_all();
         assert!(a.is_playing(), "it plays again on focus");
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn a_held_player_is_paused_once_per_attempt_and_never_flaps() {
+        let (a, _) = pair();
+        let a: &gtk::MediaStream = a.upcast_ref();
+        track(a);
+        set_previews_off(true);
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = changes.clone();
+        a.connect_playing_notify(move |_| seen.set(seen.get() + 1));
+        for _ in 0..10 {
+            a.play();
+            assert!(!a.is_playing());
+        }
+        // At most a start and a stop per attempt, never an echo that feeds itself.
+        assert!(changes.get() <= 20, "{} notifications for 10 attempts", changes.get());
+        set_previews_off(false);
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn normal_playback_is_never_touched_when_nothing_is_held() {
+        let (a, _) = pair();
+        let a: &gtk::MediaStream = a.upcast_ref();
+        track(a);
+        resume_all();
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = changes.clone();
+        a.connect_playing_notify(move |_| seen.set(seen.get() + 1));
+        a.play();
+        for _ in 0..5 {
+            resume_all();
+            set_previews_off(false);
+        }
+        assert!(a.is_playing(), "a video nobody held keeps playing");
+        assert_eq!(changes.get(), 1, "the focus machinery adds no pauses, restarts or seeks");
+        a.pause();
+        resume_all();
+        assert!(!a.is_playing(), "and a video the person paused is never restarted by it");
+    }
+    #[gtk::test]
+    #[ignore = "requires private GTK display (tools/headless-gtk-test.sh)"]
+    fn a_click_lifts_a_stale_hold_and_does_nothing_otherwise() {
+        let app = adw::Application::builder().application_id("com.negzero.MonogramStaleHoldFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = crate::ui::Ui::new(&app, true);
+        set_previews_off(false);
+        resume_all();
+        interaction(&ui);
+        assert!(!frozen(), "a click with nothing held changes nothing");
+        stop_all();
+        assert!(frozen());
+        interaction(&ui);
+        assert!(!frozen(), "the click proves the person is here");
     }
     #[gtk::test]
     #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]

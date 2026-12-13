@@ -2264,6 +2264,8 @@ impl MediaViewer {
         }
         if let Some(player) = player {
             player.expanded.set(true);
+            // Shown in the viewer on purpose: previews being off does not hold it.
+            crate::focus_pause::mark_explicit(&player.media);
             player.media.set_loop(false);
             player.media.set_muted(false);
             self.controls_mount.append(&player.controls);
@@ -2453,7 +2455,7 @@ impl StoryViewer {
             match result {
                 Ok(Ok((image,input)))=>{
                     if let Some(image)=image{viewer.picture.set_paintable(Some(&image));if animated{let visible=Rc::downgrade(&viewer);crate::image_loader::play(&viewer.picture,animation_path,animation_file,1080,move |_|visible.upgrade().is_some_and(|v|!v.closing.get()&&v.load_revision.get()==revision&&!v.pause.is_active()&&!v.held.get()),|picture,frame|picture.set_paintable(Some(&frame)));}}
-                    else if let Some(input)=input{let Some(player)=crate::video_ui::Playback::new(input)else{viewer.media_failed("Video playback could not start. Retry this story.");return;};player.media.set_loop(false);player.media.set_muted(false);viewer.picture.set_paintable(Some(&player.media));if !viewer.pause.is_active(){player.media.play();}viewer.player.replace(Some(player));}
+                    else if let Some(input)=input{let Some(player)=crate::video_ui::Playback::new(input)else{viewer.media_failed("Video playback could not start. Retry this story.");return;};crate::focus_pause::mark_explicit(&player.media);player.media.set_loop(false);player.media.set_muted(false);viewer.picture.set_paintable(Some(&player.media));if !viewer.pause.is_active(){player.media.play();}viewer.player.replace(Some(player));}
                     viewer.spinner.set_spinning(false);viewer.spinner.set_visible(false);viewer.status.set_text("");viewer.retry.set_visible(false);viewer.loading.set(false);viewer.last.set(Instant::now());
                     if let Some(story)=viewer.current.borrow_mut().as_mut(){story.seen=true;let (peer,id)=(story.jid.clone(),story.id.clone());for current in &mut ui.state.borrow_mut().stories{if current.jid==peer&&current.id==id{current.seen=true;}}
                         let weak=Rc::downgrade(&ui);glib::spawn_future_local(async move{if let Some(ui)=weak.upgrade(){let _=ui.store.write_snapshot(move|store|store.stories_mark_seen(&account,&peer,&id)).await;}});
