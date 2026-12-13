@@ -234,6 +234,7 @@ impl Playback {
             return None;
         }
         let media: gtk::MediaStream = unsafe { from_glib_full(pointer) };
+        crate::focus_pause::track(&media);
         let controls: gtk::Widget = unsafe { from_glib_none(controls) };
         let replay: gtk::Button = unsafe { from_glib_none(replay.cast::<gtk::ffi::GtkButton>()) };
         media.set_muted(false);
@@ -266,6 +267,7 @@ impl Playback {
             return None;
         }
         let media: gtk::MediaStream = unsafe { from_glib_full(pointer) };
+        crate::focus_pause::track(&media);
         let controls: gtk::Widget = unsafe { from_glib_none(controls) };
         let replay: gtk::Button = unsafe { from_glib_none(replay.cast::<gtk::ffi::GtkButton>()) };
         media.set_muted(!audio);

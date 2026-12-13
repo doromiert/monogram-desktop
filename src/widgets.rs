@@ -1171,6 +1171,9 @@ mod gif_imp {
                 let Some(obj) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
+                if crate::focus_pause::frozen() {
+                    return glib::ControlFlow::Continue;
+                }
                 if let Some(ref iter) = *obj.imp().frame.borrow() {
                     iter.advance(std::time::SystemTime::now());
                 }

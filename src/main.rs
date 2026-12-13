@@ -78,6 +78,7 @@ mod preview_video;
 mod live_actions;
 mod lottie;
 mod markdown;
+mod focus_pause;
 mod media;
 mod media_caption;
 mod media_cache_ui;

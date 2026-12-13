@@ -135,6 +135,20 @@ impl Downloads {
     pub fn running(&self, account: &str, key: &str) -> bool {
         self.tasks.get(&(account.into(), key.into())).is_some_and(|task| matches!(*task.state.lock().unwrap(), Status::Running { .. }))
     }
+    /// Tests only: records `file` as downloaded to `path`.
+    #[cfg(test)]
+    pub(crate) fn insert_ready(&mut self, account: &str, file: &Attachment, path: PathBuf) {
+        self.tasks.insert(
+            (account.into(), file.key()),
+            Task {
+                policy: Policy::Manual,
+                state: Arc::new(Mutex::new(Status::Ready(path))),
+                cancel: Arc::new(AtomicBool::new(false)),
+                signal: None,
+                shared: Arc::new(Shared::default()),
+            },
+        );
+    }
     pub fn status(&self, account: &str, file: &Attachment) -> Option<Status> {
         self.tasks
             .get(&(account.into(), file.key()))

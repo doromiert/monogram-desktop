@@ -82,6 +82,9 @@ fn schedule_lottie_frame(
         if serial.get() != expected || cancel.is_cancelled() {
             return;
         }
+        if crate::focus_pause::frozen() {
+            return schedule_lottie_frame(picture, spinner, scroll, source, serial, expected, cancel, decoder, Duration::from_millis(100));
+        }
         if !lottie_visible(&picture_now, &scroll) {
             cancel.cancel();
             let waiting = expected.wrapping_add(1);

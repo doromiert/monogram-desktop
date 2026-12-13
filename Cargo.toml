@@ -10,7 +10,9 @@ description = "Native GTK/libadwaita Monogram client"
 
 [features]
 # Decodes Ultra HDR JPEG stills with libultrahdr. Disable with --no-default-features on systems without it.
-default = ["hdr"]
+default = ["hdr", "preview"]
+# Built-in photo/video viewer choice. Without it, downloaded media always opens in the default app.
+preview = []
 hdr = []
 
 [[test]]

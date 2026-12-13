@@ -708,6 +708,9 @@ pub(crate) fn play_input_with<W: IsA<gtk::Widget> + Clone + 'static>(
             let _ = drop_animation_context(&state);
             return glib::ControlFlow::Continue;
         }
+        if crate::focus_pause::frozen() {
+            return glib::ControlFlow::Continue;
+        }
         let receive = state.pending.borrow_mut().take();
         if let Some(receive) = receive {
             let failure = receive.try_recv();
@@ -927,6 +930,50 @@ mod tests {
             Some("Image preview unavailable")
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native display, bubblewrap and glycin loaders"]
+    fn a_gif_stops_advancing_while_the_window_is_unfocused_and_goes_on_after() {
+        assert_eq!(std::env::var("MONOGRAM_IMAGE_FIXTURE").as_deref(), Ok("1"));
+        gtk::init().unwrap();
+        let path = crate::widgets::asset("preview-0.gif");
+        let bytes = fs::read(&path).unwrap();
+        let mut file = crate::file_share::Attachment::bare("https://fixture.invalid/tiny.gif").unwrap();
+        file.size = Some(bytes.len() as u64);
+        file.hashes.insert("sha-256".into(), openssl::sha::sha256(&bytes).to_vec());
+        let picture = gtk::Picture::new();
+        picture.set_size_request(100, 100);
+        let window = gtk::Window::builder().child(&picture).default_width(120).default_height(120).build();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        play(&picture, path, file, 100, |_| true, move |picture, texture| {
+            picture.set_paintable(Some(&texture));
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        window.present();
+        let ctx = glib::MainContext::default();
+        let run_for = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let end = Instant::now() + Duration::from_secs(8);
+        while count.load(Ordering::Relaxed) < 3 && Instant::now() < end {
+            ctx.iteration(false);
+        }
+        assert!(count.load(Ordering::Relaxed) >= 3, "the GIF plays at first");
+        crate::focus_pause::stop_all();
+        run_for(200); // a frame already in flight may still land
+        let held = count.load(Ordering::Relaxed);
+        run_for(1500);
+        assert_eq!(count.load(Ordering::Relaxed), held, "no frame is drawn while unfocused");
+        crate::focus_pause::resume_all();
+        run_for(1500);
+        assert!(count.load(Ordering::Relaxed) > held, "it plays again once focus is back");
+        window.close();
     }
 
     #[test]

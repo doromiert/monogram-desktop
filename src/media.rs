@@ -10,7 +10,284 @@ use std::{
 #[path = "media/zoom.rs"]
 mod zoom;
 const FOCUS_MEDIA_INSET: i32 = 64;
+/// Preferences → Behavior: open downloaded photos and videos in the default app, not the viewer.
+pub(crate) const OPEN_EXTERNALLY: &str = "open_media_externally";
+/// Preferences → Behavior: show the desktop's application chooser each time.
+pub(crate) const ASK_APP: &str = "open_media_ask_app";
+
+/// Whether downloaded media goes to the default app. Builds without the `preview` feature
+/// always do; otherwise it follows the preference.
+pub(crate) fn opens_externally(setting: &str) -> bool {
+    external_for(cfg!(feature = "preview"), setting)
+}
+
+/// Whether to start the default app directly rather than through the portal: not when asking,
+/// not inside a Flatpak sandbox (only the portal can reach the host there), and not when the
+/// person forced the portal with `GTK_USE_PORTAL`.
+fn use_direct(sandboxed: bool, forced_portal: bool, ask: bool) -> bool {
+    !sandboxed && !forced_portal && !ask
+}
+
+/// Closing the application chooser is the person's choice, not a failure worth a notice.
+fn launch_dismissed(error: &glib::Error) -> bool {
+    error.matches(gtk::DialogError::Dismissed) || error.matches(gtk::DialogError::Cancelled)
+}
+
+fn external_for(preview_built: bool, setting: &str) -> bool {
+    !preview_built || setting == "true"
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    #[gtk::test]
+    #[ignore = "requires private GTK display (tools/headless-gtk-test.sh)"]
+    fn downloaded_media_skips_the_viewer_only_when_set_to_open_externally() {
+        let app = adw::Application::builder().application_id("com.negzero.MonogramExternalOpenFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, peer) = ("alice@example.invalid", "bob@example.invalid");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let file = crate::file_share::Attachment { wire_url: "https://example.invalid/p.png".into(), name: "p.png".into(), mime: "image/png".into(), size: Some(1), width: None, height: None, hashes: Default::default(), manual: false, sticker: false, voice: false };
+        let mut state = State::live(owner, vec![Chat { id: "friend".into(), jid: peer.into(), name: "Friend".into(), ..Default::default() }]);
+        state.current_mut().messages.push(Message { id: "m1".into(), sender: peer.into(), timestamp: "2026-11-15T10:00:00Z".into(), attachment: Some(file.clone()), ..Default::default() });
+        ui.store.save(&state).unwrap();
+        ui.activate_state(state);
+        let path = std::env::temp_dir().join(format!("monogram-external-{}.png", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        ui.downloads.borrow_mut().insert_ready(owner, &file, path.clone());
+        let missing = crate::file_share::Attachment { wire_url: "https://example.invalid/none.png".into(), ..file.clone() };
+        assert!(!ui.launch_downloaded(owner, Some(&missing)), "an undownloaded file launches nothing");
+        assert!(!ui.launch_downloaded(owner, None));
+        assert!(ui.launch_downloaded(owner, Some(&file)), "a downloaded file is handed to the desktop");
+        let tile = gtk::Button::new();
+        tile.set_widget_name("m1");
+        ui.store.set_pref(OPEN_EXTERNALLY, "true").unwrap();
+        ui.media_viewer(Some(tile.clone().upcast()));
+        assert!(ui.active_media.borrow().is_none(), "external setting must not open the viewer");
+        ui.store.set_pref(OPEN_EXTERNALLY, "false").unwrap();
+        ui.media_viewer(Some(tile.upcast()));
+        assert!(ui.active_media.borrow().is_some(), "default still opens the viewer");
+        let _ = std::fs::remove_file(path);
+    }
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus (tools/headless-gtk-test.sh)"]
+    fn open_externally_asks_the_openuri_portal_and_honours_the_chooser_setting() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        // GTK reads these once, when the display opens, which the test harness has already
+        // done, so they must come from the environment of the run.
+        assert!(
+            std::env::var("GDK_DEBUG").is_ok_and(|v| v.contains("portals")) && std::env::var_os("GTK_USE_PORTAL").is_some(),
+            "run with GDK_DEBUG=portals GTK_USE_PORTAL=1 tools/headless-gtk-test.sh --bin monogram-desktop -- --ignored external_tests"
+        );
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("run through tools/headless-gtk-test.sh");
+        assert!(!address.contains("/run/user/") && !address.is_empty(), "refusing the real session bus");
+        let ctx = glib::MainContext::default();
+        let pump = |ready: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < end && !ready() {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // A fake org.freedesktop.portal.Desktop with only OpenURI, on the private bus. It runs on
+        // its own thread: GTK asks for the portal's version synchronously on the main thread.
+        let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let owned = Arc::new(AtomicBool::new(false));
+        {
+            let (log, flag, address) = (calls.clone(), owned.clone(), address.clone());
+            std::thread::spawn(move || {
+                let fake = glib::MainContext::new();
+                let _ = fake.with_thread_default(|| {
+                    let connection = fake
+                        .block_on(gio::DBusConnection::for_address_future(&address, gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION, None))
+                        .unwrap();
+                    let info = gio::DBusNodeInfo::for_xml(r#"<node><interface name='org.freedesktop.portal.OpenURI'>
+                      <method name='OpenFile'><arg type='s' direction='in'/><arg type='h' direction='in'/><arg type='a{sv}' direction='in'/><arg type='o' direction='out'/></method>
+                      <method name='OpenURI'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='a{sv}' direction='in'/><arg type='o' direction='out'/></method>
+                      <property name='version' type='u' access='read'/></interface></node>"#).unwrap();
+                    let _registration = connection
+                        .register_object("/org/freedesktop/portal/desktop", &info.lookup_interface("org.freedesktop.portal.OpenURI").unwrap())
+                        .method_call(move |connection, sender, _, _, method, params, invocation| {
+                            let options = glib::VariantDict::new(Some(&params.child_value(2)));
+                            let ask = options.lookup::<bool>("ask").ok().flatten().unwrap_or(false);
+                            log.lock().unwrap().push((method.to_owned(), ask));
+                            let token = options.lookup::<String>("handle_token").ok().flatten().unwrap_or_default();
+                            let handle = format!("/org/freedesktop/portal/desktop/request/{}/{token}", sender.unwrap_or("").trim_start_matches(':').replace('.', "_"));
+                            invocation.return_value(Some(&(glib::variant::ObjectPath::try_from(handle.clone()).unwrap(),).to_variant()));
+                            let (connection, sender) = (connection.clone(), sender.map(str::to_owned));
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(20));
+                                let _ = connection.emit_signal(sender.as_deref(), &handle, "org.freedesktop.portal.Request", "Response",
+                                    Some(&glib::Variant::tuple_from_iter([0u32.to_variant(), glib::VariantDict::new(None).end()])));
+                            });
+                        })
+                        .property(|_, _, _, _, _| 3u32.to_variant())
+                        .build()
+                        .unwrap();
+                    let _name = gio::bus_own_name_on_connection(&connection, "org.freedesktop.portal.Desktop", gio::BusNameOwnerFlags::NONE, move |_, _| flag.store(true, Ordering::SeqCst), |_, _| panic!("name taken"));
+                    glib::MainLoop::new(Some(&fake), false).run();
+                });
+            });
+        }
+        pump(&|| owned.load(Ordering::SeqCst));
+        assert!(owned.load(Ordering::SeqCst), "the fake portal owns its name");
+
+        let app = adw::Application::builder().application_id("com.negzero.MonogramPortalOpenFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, peer) = ("alice@example.invalid", "bob@example.invalid");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let file = crate::file_share::Attachment { wire_url: "https://example.invalid/q.png".into(), name: "q.png".into(), mime: "image/png".into(), size: Some(1), width: None, height: None, hashes: Default::default(), manual: false, sticker: false, voice: false };
+        let mut state = State::live(owner, vec![Chat { id: "friend".into(), jid: peer.into(), name: "Friend".into(), ..Default::default() }]);
+        state.current_mut().messages.push(Message { id: "m1".into(), sender: peer.into(), timestamp: "2026-11-15T10:00:00Z".into(), attachment: Some(file.clone()), ..Default::default() });
+        ui.store.save(&state).unwrap();
+        ui.activate_state(state);
+        let path = std::env::temp_dir().join(format!("monogram-portal-{}.png", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        ui.downloads.borrow_mut().insert_ready(owner, &file, path.clone());
+        let tile = gtk::Button::new();
+        tile.set_widget_name("m1");
+        ui.store.set_pref(OPEN_EXTERNALLY, "true").unwrap();
+        for (ask, count) in [("false", 1), ("true", 2)] {
+            ui.store.set_pref(ASK_APP, ask).unwrap();
+            ui.media_viewer(Some(tile.clone().upcast()));
+            pump(&|| calls.lock().unwrap().len() >= count);
+            let seen = calls.lock().unwrap().clone();
+            assert_eq!(seen.len(), count, "one portal call per click: {seen:?}");
+            let (method, asked) = seen.last().unwrap();
+            assert_eq!(method, "OpenFile");
+            assert_eq!(*asked, ask == "true", "ask option follows the setting");
+            assert!(ui.active_media.borrow().is_none());
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    #[gtk::test]
+    #[ignore = "requires private GTK display (tools/headless-gtk-test.sh)"]
+    fn preferences_media_rows_show_follow_each_other_and_save() {
+        fn rows(root: &gtk::Widget, found: &mut Vec<adw::SwitchRow>) {
+            if let Some(row) = root.downcast_ref::<adw::SwitchRow>() {
+                found.push(row.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                rows(&widget, found);
+            }
+        }
+        let app = adw::Application::builder().application_id("com.negzero.MonogramMediaRowsFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        ui.preferences();
+        let ctx = glib::MainContext::default();
+        for _ in 0..200 {
+            ctx.iteration(false);
+        }
+        let dialog = ui.dialogs.borrow().iter().rev().find_map(|d| d.clone().downcast::<adw::PreferencesDialog>().ok()).expect("preferences dialog");
+        let mut all = vec![];
+        rows(dialog.upcast_ref(), &mut all);
+        let find = |title: &str| all.iter().find(|r| r.title() == title).cloned();
+        if !cfg!(feature = "preview") {
+            assert!(find("Open media in another app").is_none() && find("Ask which app to use").is_none(), "no external rows without the preview feature");
+            assert!(find("Pause videos and animations when the window loses focus").is_some());
+            return;
+        }
+        let external = find("Open media in another app").expect("external row");
+        let ask = find("Ask which app to use").expect("chooser row");
+        assert!(!external.is_active() && !ask.is_sensitive(), "off by default, chooser disabled");
+        assert!(!crate::focus_pause::previews_off());
+        external.set_active(true);
+        assert!(crate::focus_pause::previews_off(), "previews go off live with the switch");
+        assert!(ask.is_sensitive());
+        assert_eq!(ui.store.pref(OPEN_EXTERNALLY, "false"), "true");
+        ask.set_active(true);
+        assert_eq!(ui.store.pref(ASK_APP, "false"), "true");
+        external.set_active(false);
+        assert!(!crate::focus_pause::previews_off(), "and come back live");
+        assert!(!ask.is_sensitive());
+        assert_eq!(ui.store.pref(OPEN_EXTERNALLY, "false"), "false");
+    }
+    #[test]
+    fn preview_build_follows_the_setting() {
+        assert!(!external_for(true, "false"));
+        assert!(!external_for(true, ""));
+        assert!(external_for(true, "true"));
+    }
+    #[test]
+    fn the_default_app_is_started_directly_only_when_nothing_asks_for_the_portal() {
+        assert!(use_direct(false, false, false));
+        assert!(!use_direct(false, false, true), "ask shows the chooser");
+        assert!(!use_direct(true, false, false), "a sandbox needs the portal");
+        assert!(!use_direct(false, true, false), "GTK_USE_PORTAL forces the portal");
+    }
+    #[test]
+    fn closing_or_cancelling_the_chooser_is_not_reported_but_real_failures_are() {
+        assert!(launch_dismissed(&glib::Error::new(gtk::DialogError::Dismissed, "Dismissed by user")));
+        assert!(launch_dismissed(&glib::Error::new(gtk::DialogError::Cancelled, "Cancelled by user")));
+        assert!(!launch_dismissed(&glib::Error::new(gtk::DialogError::Failed, "No application")));
+        assert!(!launch_dismissed(&glib::Error::new(gio::IOErrorEnum::NotFound, "gone")));
+    }
+    #[test]
+    fn build_without_preview_always_opens_externally() {
+        for setting in ["true", "false", ""] {
+            assert!(external_for(false, setting));
+        }
+    }
+    #[test]
+    fn this_build_matches_its_feature() {
+        assert_eq!(opens_externally("false"), !cfg!(feature = "preview"));
+        assert!(opens_externally("true"));
+    }
+}
+
 impl Ui {
+    /// Hands a downloaded attachment to the desktop (freedesktop OpenURI portal, with the
+    /// application chooser when set). False when it is not downloaded yet; nothing is launched.
+    pub(crate) fn launch_downloaded(self: &Rc<Self>, owner: &str, file: Option<&crate::file_share::Attachment>) -> bool {
+        let Some(path) = file.and_then(|file| match self.downloads.borrow().status(owner, file) {
+            Some(crate::downloads::Status::Ready(path)) if path.is_file() => Some(path),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let ask = self.store.pref(ASK_APP, "false") == "true";
+        let file = gio::File::for_path(&path);
+        // Without "ask", the person's default app opens it at once. The portal would show its own
+        // chooser whenever it has no handler it likes, which is what "ask" is for.
+        if use_direct(std::path::Path::new("/.flatpak-info").exists(), std::env::var_os("GTK_USE_PORTAL").is_some(), ask) {
+            let (guess, _) = gio::content_type_guess(Some(&path), None::<&[u8]>);
+            if let Some(app) = gio::AppInfo::default_for_type(&guess, false) {
+                match app.launch(&[file.clone()], gio::AppLaunchContext::NONE) {
+                    Ok(()) => return true,
+                    Err(error) => {
+                        self.notice(&format!("Could not open the file: {}", error.message()));
+                        return true;
+                    }
+                }
+            }
+        }
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        // Portal app chooser (freedesktop OpenURI `ask`).
+        launcher.set_always_ask(ask);
+        let weak = Rc::downgrade(self);
+        launcher.launch(Some(&self.window), None::<&gio::Cancellable>, move |result| {
+            if let (Err(error), Some(ui)) = (result, weak.upgrade()) {
+                if !launch_dismissed(&error) {
+                    ui.notice(&format!("Could not open the file: {}", error.message()));
+                }
+            }
+        });
+        true
+    }
+    /// The "Open in App" menu entry: always opens externally, and says so when not downloaded.
+    pub(crate) fn open_in_app(self: &Rc<Self>, id: &str) {
+        let (owner, peer) = (self.state.borrow().account.clone(), self.state.borrow().current().jid.clone());
+        let file = self.store.message(&owner, &peer, id).filter(|m| !m.retracted).and_then(|m| m.attachment);
+        if !self.launch_downloaded(&owner, file.as_ref()) {
+            self.notice("Download this media before opening it in an app");
+        }
+    }
     pub fn track_sidebar(&self, widget: &impl IsA<gtk::Widget>) {
         widget.set_visible(self.utility.shows_sidebar());
         let utility = self.utility.downgrade();
@@ -381,10 +658,6 @@ impl Ui {
         viewer.open();
     }
     pub fn media_viewer(self: &Rc<Self>, source: Option<gtk::Widget>) {
-        let old = self.active_media.borrow().clone();
-        if let Some(old) = old {
-            old.close()
-        }
         let (items, initial) = if self.state.borrow().account.is_empty() {
             let items = self.shared_media_items();
             let index = source
@@ -401,8 +674,17 @@ impl Ui {
                 .as_ref()
                 .and_then(|widget| self.store.message(&owner, &peer, &widget.widget_name()))
                 .filter(crate::media_store::carousel_candidate);
+            if opens_externally(&self.store.pref(OPEN_EXTERNALLY, "false"))
+                && selected.as_ref().is_some_and(|m| self.launch_downloaded(&owner, m.attachment.as_ref()))
+            {
+                return;
+            }
             (selected.into_iter().map(MediaItem::live).collect(), 0)
         };
+        let old = self.active_media.borrow().clone();
+        if let Some(old) = old {
+            old.close()
+        }
         if items.is_empty() {
             self.notice("No shared media in this conversation");
             return;
@@ -1850,7 +2132,7 @@ impl MediaViewer {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = bx(true, 2);
         menu.add_css_class("message-menu-panel");
-        for (title, copy) in [("Copy Media", true), ("Save As…", false)] {
+        for (title, copy) in [("Copy Media", true), ("Save As…", false), ("Open in App", false)] {
             let button = gtk::Button::with_label(title);
             crate::widgets::style_context_button(&button);
             let weak = Rc::downgrade(&ui);
@@ -1870,7 +2152,9 @@ impl MediaViewer {
                 {
                     return;
                 }
-                if copy {
+                if title == "Open in App" {
+                    ui.open_in_app(&id);
+                } else if copy {
                     ui.copy_attachment(&id);
                 } else if let Some(file) = ui
                     .store

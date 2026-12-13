@@ -578,9 +578,11 @@ impl Ui {
                 glib::ControlFlow::Continue
             });
         }
+        crate::focus_pause::apply_external_setting(&ui);
         let weak = Rc::downgrade(&ui);
-        ui.window.connect_is_active_notify(move |_| {
+        ui.window.connect_is_active_notify(move |window| {
             if let Some(ui) = weak.upgrade() {
+                crate::focus_pause::window_focus_changed(&ui, window.is_active());
                 ui.mark_visible_chat_read();
             }
         });

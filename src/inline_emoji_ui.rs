@@ -637,6 +637,9 @@ fn schedule_inline_lottie(
         let Some(current) = renderer.upgrade() else {
             return;
         };
+        if crate::focus_pause::frozen() {
+            return schedule_inline_lottie(renderer, cid, source, decoder, Duration::from_millis(100));
+        }
         if !inline_lottie_visible(&current) {
             drop(decoder);
             wait_inline_lottie(renderer, cid, source);

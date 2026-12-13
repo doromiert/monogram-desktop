@@ -258,7 +258,7 @@ fn step(
         let Some(picture) = picture.upgrade().filter(|_| current.get() == epoch) else {
             return;
         };
-        if !picture.is_mapped() || !ui.in_chat_viewport(&picture) {
+        if !picture.is_mapped() || !ui.in_chat_viewport(&picture) || crate::focus_pause::frozen() {
             Duration::from_millis(250)
         } else {
             let mut inner = state.borrow_mut();

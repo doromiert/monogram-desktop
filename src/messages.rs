@@ -1805,6 +1805,9 @@ impl Ui {
             },
             "pin",
         ));
+        if message.attachment.as_ref().is_some_and(|f| !f.sticker && !f.voice && (f.mime.starts_with("image/") || f.mime.starts_with("video/"))) {
+            choices.push(("document-open-symbolic", "Open in App", "open-app"));
+        }
         choices.push(("object-select-symbolic", "Select", "select"));
         if !message.own && !live {
             choices.push(("dialog-warning-symbolic", "Report", "report"))
@@ -1906,6 +1909,7 @@ impl Ui {
                     "copy" if m.attachment.is_some() => ui.copy_attachment(&id),
                     "copy" => ui.window.clipboard().set_text(&m.content_text()),
                     "delete" => ui.delete_confirmation(vec![id.clone()]),
+                    "open-app" => ui.open_in_app(&id),
                     "forward" => ui.forward(vec![m]),
                     "edit" => ui.edit_message(&id),
                     "close-poll" => ui.close_poll(&id),

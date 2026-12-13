@@ -1734,6 +1734,22 @@ pub struct Viewer {
 }
 
 impl Slot {
+    /// The window lost focus: the playing video pauses, remembered by id.
+    pub(crate) fn blur(&self, stopped: &Cell<Option<(String, Place)>>) {
+        let state = self.0.borrow();
+        if let Some(current) = state.current.as_ref().filter(|c| c.player.wants_play()) {
+            stopped.set(Some((current.id.clone(), current.place)));
+            current.player.pause();
+        }
+    }
+    /// Focus is back: the video `blur` paused goes on, if it is still the one in the slot.
+    pub(crate) fn focus(&self, stopped: &Cell<Option<(String, Place)>>) {
+        let Some((id, place)) = stopped.take() else { return };
+        let state = self.0.borrow();
+        if let Some(current) = state.current.as_ref().filter(|c| c.id == id && c.place == place && !c.player.wants_play()) {
+            current.player.resume();
+        }
+    }
     /// A handle for a new media viewer. Only the latest viewer's state is kept. A video playing
     /// inline pauses now, and goes on (moving into the viewer) only if the viewer opens on it.
     pub fn viewer(&self) -> Viewer {

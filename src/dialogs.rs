@@ -1932,6 +1932,51 @@ impl Ui {
         });
         stickers.add(&keep_open);
         behavior.add(&stickers);
+        let media = adw::PreferencesGroup::builder().title("Media").build();
+        let external = adw::SwitchRow::builder()
+            .title("Open media in another app")
+            .subtitle("Opens downloaded photos and videos in the system default app instead of the built-in viewer. Media that is not downloaded yet still opens the viewer.")
+            .active(self.store.pref(crate::media::OPEN_EXTERNALLY, "false") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        external.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::media::OPEN_EXTERNALLY,
+                    if row.is_active() { "true" } else { "false" },
+                );
+                crate::focus_pause::apply_external_setting(&ui);
+            }
+        });
+        if cfg!(feature = "preview") {
+            media.add(&external);
+        let ask = adw::SwitchRow::builder()
+            .title("Ask which app to use")
+            .subtitle("Shows the desktop's application chooser each time, through the standard freedesktop portal.")
+            .active(self.store.pref(crate::media::ASK_APP, "false") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        ask.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(crate::media::ASK_APP, if row.is_active() { "true" } else { "false" });
+            }
+        });
+        external.bind_property("active", &ask, "sensitive").sync_create().build();
+            media.add(&ask);
+        }
+        let pause = adw::SwitchRow::builder()
+            .title("Pause videos and animations when the window loses focus")
+            .subtitle("Videos and animated media stop while another window is in front, and go on when this one is back.")
+            .active(crate::focus_pause::enabled(&self.store.pref(crate::focus_pause::PAUSE_WHEN_UNFOCUSED, "true")))
+            .build();
+        let weak = Rc::downgrade(self);
+        pause.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(crate::focus_pause::PAUSE_WHEN_UNFOCUSED, if row.is_active() { "true" } else { "false" });
+            }
+        });
+        media.add(&pause);
+        behavior.add(&media);
         self.add_double_click_preferences(&behavior);
         dialog.add(&behavior);
         let account = adw::PreferencesPage::builder()
