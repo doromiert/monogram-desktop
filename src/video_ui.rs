@@ -792,6 +792,7 @@ impl Ui {
                 && !file.sticker
                 && ui.auto_download_enabled.get()
                 && crate::attachment_ui::automatic_media_allowed(ui.smoke, auto_flags.0, auto_flags.1, ui.state.borrow().current())
+                && crate::focus_pause::autoplay_allowed()
                 && !ui.progressive.busy()
                 && ui.in_chat_viewport(&location)
                 && matches!(ui.downloads.borrow().status(&owner, &file), Some(crate::downloads::Status::Running { .. }))
@@ -1115,6 +1116,36 @@ mod video_audio_tests {
                 drop(player);
                 glib::timeout_future(Duration::from_millis(400)).await;
             }
+        });
+    }
+
+    /// The chat bubble's own path (`bind_verified` + `visible`) with previews off: the tile must
+    /// still get the video as its picture, though playing is held back.
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    fn a_chat_tile_shows_its_video_while_previews_are_off() {
+        gtk::init().unwrap();
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap(), "playback initializes");
+            crate::focus_pause::set_previews_off(true);
+            let player = player();
+            let image = AspectImage::thumbnail(320, false);
+            let (binding, _) = bind_verified(player.clone(), &image, Box::new(|| false), |_, _| false);
+            show_verified(&image, &player.media, false);
+            binding.visible(true);
+            assert!(
+                wait(Duration::from_secs(25), || player.media.is_prepared() && player.media.intrinsic_width() > 0).await,
+                "the tile's video never got ready"
+            );
+            assert!(image.paintable().is_some(), "the tile has no picture");
+            assert!(!player.media.is_playing(), "held, not playing");
+            assert!(player.media.error().is_none(), "{:?}", player.media.error());
+            // Scrolling away and back (what the bubble does) must not wedge it either.
+            binding.visible(false);
+            binding.visible(true);
+            glib::timeout_future(Duration::from_millis(300)).await;
+            assert!(player.media.error().is_none() && player.media.is_prepared());
+            crate::focus_pause::set_previews_off(false);
         });
     }
 

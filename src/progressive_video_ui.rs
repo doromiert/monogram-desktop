@@ -1952,6 +1952,14 @@ impl Slot {
     /// it (set `inline_interactive`, cleared in `done`) and leaves the image's paintable alone.
     /// `false`: nothing played inline; go on as usual.
     pub fn take_inline_handover(&self, id: &str, media: &gtk::MediaStream, done: impl FnOnce() + 'static) -> bool {
+        let handed = self.take_inline_handover_inner(id, media, done);
+        if handed {
+            // What was playing carries on in `media`: previews being off must not stop it halfway.
+            crate::focus_pause::mark_explicit(media);
+        }
+        handed
+    }
+    fn take_inline_handover_inner(&self, id: &str, media: &gtk::MediaStream, done: impl FnOnce() + 'static) -> bool {
         {
             let mut guard = self.0.borrow_mut();
             let state = &mut *guard;
@@ -2168,6 +2176,8 @@ impl Viewer {
             state.drop_viewer_player();
             return false;
         }
+        // The viewer's video carries on in `target`; previews being off must not stop it halfway.
+        crate::focus_pause::mark_explicit(&target.media);
         match player.hand_over(&target.media) {
             Step::Pending => true,
             Step::Ready(carry) => {
@@ -2768,6 +2778,45 @@ mod tests {
             assert!(wait(Duration::from_secs(10), || done.get()), "the end is noticed");
             assert!(target.media.is_muted() && target.media.is_loop());
             target.media.pause();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_inline_handover_carries_on_while_previews_are_off() {
+        on_gtk_thread(|| {
+            crate::focus_pause::set_previews_off(true);
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video-with-aac.mp4");
+            let ready = std::thread::spawn(crate::video_ui::initialize).join().unwrap();
+            assert!(ready, "playback initializes");
+            let target = crate::video_ui::Playback::new(crate::downloads::VerifiedFile(std::fs::File::open(&path).unwrap())).expect("the verified player");
+            assert!(wait(Duration::from_secs(15), || target.media.is_prepared()), "the verified player is prepared");
+            let part = Part::new(&std::fs::read(&path).unwrap());
+            let slot = Slot::default();
+            let (image, overlay, player) = playing_inline(&slot, "clip", &part);
+            assert!(wait(Duration::from_secs(20), || player.position_ms() >= 800), "playback advances");
+            assert!(!player.carry().muted, "inline playback has sound");
+            let done = Rc::new(Cell::new(false));
+            let flag = done.clone();
+            assert!(slot.take_inline_handover("clip", &target.media, move || flag.set(true)));
+            // Held still from here while the verified player seeks.
+            let at = player.position_ms();
+            assert!(wait(Duration::from_secs(15), || !slot.is_inline("clip")), "the handover finishes");
+            let now = (target.media.timestamp() / 1000) as u64;
+            assert!(now.abs_diff(at) <= 500, "verified player at {now} ms, progressive at {at} ms");
+            assert!(!target.media.is_muted(), "the sound stays on");
+            assert!(!target.media.is_loop(), "plays to the end");
+            assert!(target.media.is_playing());
+            assert_eq!(image.paintable(), Some(target.media.clone().upcast()), "the bubble shows the verified player");
+            assert!(player.session_id().is_none(), "the helper was stopped");
+            assert_eq!(overlay.observe_children().n_items(), 0, "the inline controls are gone");
+            assert!(!slot.take_inline_handover("clip", &target.media, || {}), "only once");
+            // After the end: the usual muted, looping preview.
+            target.media.seek(target.media.duration().saturating_sub(300_000).max(0));
+            assert!(wait(Duration::from_secs(10), || done.get()), "the end is noticed");
+            assert!(target.media.is_muted() && target.media.is_loop());
+            target.media.pause();
+            crate::focus_pause::set_previews_off(false);
         });
     }
 

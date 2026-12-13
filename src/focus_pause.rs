@@ -56,6 +56,12 @@ pub(crate) fn frozen() -> bool {
     BLURRED.get() || (PREVIEWS_OFF.get() && VIEWERS.get() == 0)
 }
 
+/// Whether a video may start playing by itself (a download in a bubble, a loop). Not while
+/// previews are off, and not while the window is unfocused; a click is never asked.
+pub(crate) fn autoplay_allowed() -> bool {
+    !BLURRED.get() && !PREVIEWS_OFF.get()
+}
+
 /// Whether `media` must not play right now. A player the person started, or the viewer shows,
 /// is not held by "previews off", but the other players behind it are; an unfocused window holds
 /// everything.
@@ -507,6 +513,24 @@ mod tests {
         drop(ViewerGuard::new());
         set_previews_off(true);
         assert!(frozen());
+        set_previews_off(false);
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn autoplay_waits_for_previews_and_focus_but_a_click_never_does() {
+        set_previews_off(false);
+        resume_all();
+        assert!(autoplay_allowed());
+        set_previews_off(true);
+        assert!(!autoplay_allowed(), "no autoplay while previews are off");
+        set_previews_off(false);
+        stop_all();
+        assert!(!autoplay_allowed(), "none while the window is unfocused");
+        resume_all();
+        assert!(autoplay_allowed());
+        let _viewer = ViewerGuard::new();
+        set_previews_off(true);
+        assert!(!autoplay_allowed(), "an open viewer does not start the videos behind it");
         set_previews_off(false);
     }
     #[test]
