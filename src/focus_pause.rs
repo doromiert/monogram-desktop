@@ -106,10 +106,23 @@ pub(crate) fn track(media: &gtk::MediaStream) {
     media.connect_playing_notify(|media| {
         if held(media) && media.is_playing() {
             media.pause();
+            remember_stopped(media);
         }
     });
     if held(media) {
         media.pause();
+    }
+}
+
+/// A stream that began playing while only the lost focus held it (not disabled previews) goes
+/// back to playing when the focus returns.
+fn remember_stopped(media: &gtk::MediaStream) {
+    if BLURRED.get() && !PREVIEWS_OFF.get() {
+        STOPPED.with_borrow_mut(|stopped| {
+            if !stopped.iter().any(|weak| weak.upgrade().as_ref() == Some(media)) {
+                stopped.push(media.downgrade());
+            }
+        });
     }
 }
 
@@ -120,7 +133,9 @@ pub(crate) fn stop_all() {
     for media in &playing {
         media.pause();
     }
-    STOPPED.with_borrow_mut(|stopped| stopped.extend(playing.iter().map(|m| m.downgrade())));
+    for media in &playing {
+        remember_stopped(media);
+    }
 }
 
 /// Plays again what [`stop_all`] stopped, unless something else started it meanwhile.
@@ -255,6 +270,18 @@ mod tests {
         a.play();
         resume_all();
         assert!(a.is_playing());
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn a_video_that_tries_to_start_while_unfocused_plays_when_focus_returns() {
+        let (a, _) = pair();
+        let a: &gtk::MediaStream = a.upcast_ref();
+        track(a);
+        stop_all();
+        a.play();
+        assert!(!a.is_playing(), "held while unfocused");
+        resume_all();
+        assert!(a.is_playing(), "and plays on its own when the window is back");
     }
     fn pair() -> (fake::Fake, fake::Fake) {
         set_previews_off(false);
