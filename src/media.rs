@@ -23,6 +23,9 @@ impl Ui {
         });
     }
     pub fn make_media(self: &Rc<Self>) {
+        if self.media_initialized.replace(true) {
+            return;
+        }
         let chrome = crate::components::UtilityPane::adopt(&self.media_pane);
         let header = chrome.header.clone();
         let utility = self.utility.downgrade();
@@ -105,7 +108,9 @@ impl Ui {
         body.append(&self.media_stack);
         self.media_pane.set_content(Some(&body));
         self.track_sidebar(&self.media_pane);
-        self.utility.set_sidebar(Some(&self.media_pane));
+        if self.media_mode.borrow().as_str() == "media" {
+            self.utility.set_sidebar(Some(&self.media_pane));
+        }
         self.utility.connect_show_sidebar_notify(|u| {
             if let Some(sidebar) = u.sidebar() {
                 if u.shows_sidebar() || !sidebar.is_mapped() {
@@ -115,6 +120,10 @@ impl Ui {
         });
     }
     pub(crate) fn refresh_monero_sidebar(self: &Rc<Self>) {
+        if !self.media_initialized.get() {
+            self.make_media();
+            return;
+        }
         let owner=self.state.borrow().account.clone();
         let settings:crate::monero_settings::Settings=serde_json::from_str(&self.store.pref(&format!("monero-settings:{owner}"),"{}")).unwrap_or_default();
         let visible=!owner.is_empty()&&settings.enabled;
@@ -131,7 +140,8 @@ impl Ui {
         }
         self.update_mode();
     }
-    pub fn toggle_media_tab(&self, name: &str) {
+    pub fn toggle_media_tab(self: &Rc<Self>, name: &str) {
+        self.make_media();
         let selected = self.media_mode.borrow().as_str() == "media"
             && self.utility.shows_sidebar()
             && self.media_stack.visible_child_name().as_deref() == Some(name);
@@ -144,7 +154,8 @@ impl Ui {
             }
         }
     }
-    pub fn toggle_media(&self) {
+    pub fn toggle_media(self: &Rc<Self>) {
+        self.make_media();
         if self.media_mode.borrow().as_str() != "media" {
             self.utility.set_sidebar(gtk::Widget::NONE);
             self.utility.set_sidebar(Some(&self.media_pane));
@@ -357,6 +368,18 @@ impl Ui {
             })
             .collect()
     }
+    /// Opens the picture viewer on one local picture, for instance a link preview's, where the
+    /// picture can be looked at in full and zoomed. `source` is the widget it opens from.
+    pub(crate) fn view_picture(self: &Rc<Self>, title: &str, path: std::path::PathBuf, source: Option<gtk::Widget>) {
+        let old = self.active_media.borrow().clone();
+        if let Some(old) = old {
+            old.close()
+        }
+        let viewer = MediaViewer::new(self, source, vec![MediaItem::file(title, path)], 0);
+        self.active_media.replace(Some(viewer.clone()));
+        self.overlay.add_overlay(&viewer.root);
+        viewer.open();
+    }
     pub fn media_viewer(self: &Rc<Self>, source: Option<gtk::Widget>) {
         let old = self.active_media.borrow().clone();
         if let Some(old) = old {
@@ -391,6 +414,8 @@ impl Ui {
     }
     pub fn refresh_stories(self: &Rc<Self>) {
         clear(&self.stories);
+        clear(&self.story_peek);
+        let mut peek: Vec<(Chat, bool)> = Vec::new();
         let account=self.state.borrow().account.clone();
         let key=|story:&Story|if story.jid.is_empty(){story.owner.clone()}else{story.jid.clone()};
         let mut owners = vec![if account.is_empty(){"You".to_string()}else{account.clone()}];
@@ -426,6 +451,9 @@ impl Ui {
             };
             let icon = crate::components::StoryAvatar::new(&self.chat_avatar(&who, 44));
             icon.set_unseen(stories.iter().any(|s| !s.seen));
+            if !stories.is_empty() {
+                peek.push((who.clone(), stories.iter().any(|s| !s.seen)));
+            }
             if owner == "You" {
                 icon.set_add_badge(true);
                 self.context_actions(&b, vec![("Add Story…".into(), "story-new".into()),("Story History".into(),"story-history".into())]);
@@ -453,6 +481,14 @@ impl Ui {
                 }
             });
             self.stories.append(&content)
+        }
+        // Unseen stories first; the sort is stable, so the strip's own order is kept otherwise.
+        peek.sort_by_key(|(_, unseen)| !unseen);
+        for (who, _) in peek.into_iter().take(3) {
+            self.story_peek.append(&self.chat_avatar(&who, 22));
+        }
+        if self.story_peek.first_child().is_none() {
+            self.sidebar_titles.set_visible_child_name("title");
         }
     }
     pub fn show_stories(&self) {
@@ -708,6 +744,15 @@ pub struct MediaItem {
     message: Option<Message>,
 }
 impl MediaItem {
+    /// A picture that is just a local file, such as a link preview's.
+    fn file(title: &str, path: std::path::PathBuf) -> Self {
+        Self {
+            id: String::new(),
+            title: title.into(),
+            path,
+            message: None,
+        }
+    }
     fn live(message: Message) -> Self {
         Self {
             id: message.id.clone(),
@@ -740,6 +785,9 @@ pub struct MediaViewer {
     fullscreen: gtk::Button,
     /// Opens the picture in Edit Picture; the edited copy goes into the message being written.
     edit: gtk::Button,
+    /// Saves the GIF being viewed to Favorites; shown only for downloaded GIFs.
+    star: crate::gif_star::Star,
+    star_path: RefCell<Option<std::path::PathBuf>>,
     previous: gtk::Button,
     next: gtk::Button,
     video_controls: gtk::Revealer,
@@ -749,6 +797,8 @@ pub struct MediaViewer {
     motions: RefCell<HashMap<String,Rc<crate::motion_photo_ui::MotionPhoto>>>,
     active_video: RefCell<Option<Rc<crate::video_ui::Playback>>>,
     playbacks: RefCell<HashMap<String, Rc<crate::video_ui::Playback>>>,
+    /// Playing the current video while it downloads, until the verified player takes over.
+    progressive: crate::progressive_video_ui::Viewer,
     progress: Cell<f64>,
     closing: Cell<bool>,
     was_fullscreen: bool,
@@ -875,14 +925,19 @@ impl MediaViewer {
         let back = icon_button("go-previous-symbolic", "Back");
         header.pack_start(&back);
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        // A local file, such as a link preview's picture, is no chat attachment to download, but
+        // it can still be edited.
+        let signed_in = !ui.state.borrow().account.is_empty();
         let download = icon_button("folder-download-symbolic", "Download a copy");
-        download.set_visible(!ui.state.borrow().account.is_empty());
+        download.set_visible(signed_in && items.iter().all(|item| item.message.is_some()));
         let edit = icon_button("document-edit-symbolic", "Edit a copy and add it to your message");
-        edit.set_visible(!ui.state.borrow().account.is_empty());
+        edit.set_visible(signed_in);
         let fullscreen = icon_button("view-fullscreen-symbolic", "Fullscreen");
         let end_controls = bx(false, 0);
         let motion_button=crate::motion_photo_ui::button();
         end_controls.append(&motion_button);
+        let star = crate::gif_star::Star::toolbar();
+        end_controls.append(&star.button().clone());
         end_controls.append(&edit);
         end_controls.append(&download);
         end_controls.append(&fullscreen);
@@ -915,7 +970,7 @@ impl MediaViewer {
         next.set_halign(gtk::Align::End);
         let next_revealer = reveal(next.upcast_ref(), gtk::Align::End, gtk::Align::Center);
         root.add_overlay(&next_revealer);
-        // Galeria keeps Clapper's real SimpleControls inside its owning Video widget.
+        // Keep the controls owner separate from the viewer's single video paintable.
         let controls_mount = bx(true, 0);
         controls_mount.add_css_class("galeria-video-controls");
         controls_mount.add_css_class("galeria-video");
@@ -978,6 +1033,8 @@ impl MediaViewer {
             items: RefCell::new(items),
             fullscreen,
             edit: edit.clone(),
+            star: star.clone(),
+            star_path: RefCell::new(None),
             previous,
             next,
             video_controls,
@@ -987,6 +1044,7 @@ impl MediaViewer {
             motions: RefCell::new(HashMap::new()),
             active_video: RefCell::new(None),
             playbacks: RefCell::new(HashMap::new()),
+            progressive: ui.progressive.viewer(),
             progress: Cell::new(0.),
             closing: Cell::new(false),
             was_fullscreen: ui.window.is_fullscreen(),
@@ -1017,21 +1075,26 @@ impl MediaViewer {
             }) else {
                 return;
             };
-            let id = viewer.items.borrow()[viewer.index.get()].id.clone();
-            let Some(file) = ui
-                .store
-                .message(&viewer.owner, &viewer.peer, &id)
-                .filter(|message| !message.retracted)
-                .and_then(|message| message.attachment)
-            else {
-                ui.notice("This media is no longer available");
-                return;
-            };
-            let path = match ui.downloads.borrow().status(&viewer.owner, &file) {
-                Some(crate::downloads::Status::Ready(path)) if path.is_file() => path,
-                _ => {
-                    ui.notice("Wait for this picture to finish downloading, then edit it");
+            let item = viewer.items.borrow()[viewer.index.get()].clone();
+            // A link preview's picture is already a local file; a chat picture must be downloaded.
+            let path = if item.message.is_none() {
+                item.path
+            } else {
+                let Some(file) = ui
+                    .store
+                    .message(&viewer.owner, &viewer.peer, &item.id)
+                    .filter(|message| !message.retracted)
+                    .and_then(|message| message.attachment)
+                else {
+                    ui.notice("This media is no longer available");
                     return;
+                };
+                match ui.downloads.borrow().status(&viewer.owner, &file) {
+                    Some(crate::downloads::Status::Ready(path)) if path.is_file() => path,
+                    _ => {
+                        ui.notice("Wait for this picture to finish downloading, then edit it");
+                        return;
+                    }
                 }
             };
             // Judged by what the file is, not what it is called.
@@ -1057,6 +1120,25 @@ impl MediaViewer {
                         ui.notice("Edited copy added to your message. Press Send to send it");
                     }
                     Err(reason) => ui.notice(reason),
+                }
+            });
+        });
+        let weak = Rc::downgrade(&viewer);
+        star.connect_requested(move |star, want| {
+            let Some(viewer) = weak.upgrade() else { return };
+            let Some(path) = viewer.star_path.borrow().clone() else {
+                star.set_saved(!want);
+                return;
+            };
+            let title = viewer.star_title();
+            star.set_busy(true);
+            let (star, owner) = (star.clone(), viewer.owner.clone());
+            glib::spawn_future_local(async move {
+                let result = crate::image_ui::set_gif_favorite(&owner, path, title, want).await;
+                star.set_busy(false);
+                if let Err(error) = result {
+                    star.set_saved(!want);
+                    star.button().set_tooltip_text(Some(&error.to_string()));
                 }
             });
         });
@@ -1210,7 +1292,7 @@ impl MediaViewer {
         });
         viewer.root.add_controller(swipe);
         viewer.install_zoom();
-        if !viewer.owner.is_empty() {
+        if viewer.live() {
             let pictures = viewer.pictures.borrow().clone();
             let items = viewer.items.borrow().clone();
             for (item, picture) in items.iter().zip(&pictures) {
@@ -1261,8 +1343,13 @@ impl MediaViewer {
         }
         *current = source.map(|source| source.downgrade());
     }
+    /// Whether the items are the chat's messages. A local file, such as a link preview's
+    /// picture, has no message: looking it up would find nothing and close the viewer.
+    fn live(&self) -> bool {
+        !self.owner.is_empty() && self.items.borrow().iter().all(|item| item.message.is_some())
+    }
     fn refresh_source(&self) -> Option<gtk::Widget> {
-        if self.owner.is_empty() {
+        if !self.live() {
             return self
                 .source
                 .borrow()
@@ -1308,6 +1395,11 @@ impl MediaViewer {
         }
     }
     pub fn open(self: &Rc<Self>) {
+        // A viewer that closed while it was being built must not come back: it would stay on
+        // screen with every way out ignoring it, since closing it again does nothing.
+        if self.closing.get() {
+            return;
+        }
         self.refresh_edit();
         if let Some(source) = self
             .source
@@ -1343,13 +1435,41 @@ impl MediaViewer {
     /// The Edit button is there on pictures and always clickable: what the editor can open is
     /// decided from the downloaded file's header when it is pressed, which can then say why not,
     /// instead of a button greyed out or missing for a reason nobody can see.
-    fn refresh_edit(&self) {
+    fn refresh_edit(self: &Rc<Self>) {
         let Some(ui) = self.ui.upgrade() else { return };
         let id = self.items.borrow().get(self.index.get()).map(|item| item.id.clone());
         let attachment = id.and_then(|id| ui.store.message(&self.owner, &self.peer, &id)).and_then(|message| message.attachment);
         self.edit.set_visible(edit_button_shown(!self.owner.is_empty(), attachment.as_ref()));
         self.edit.set_sensitive(true);
         self.edit.set_tooltip_text(Some("Edit a copy and add it to your message"));
+        self.refresh_star(&ui, attachment);
+    }
+    fn star_title(&self) -> String {
+        let ui = self.ui.upgrade();
+        let id = self.items.borrow().get(self.index.get()).map(|item| item.id.clone());
+        ui.zip(id)
+            .and_then(|(ui, id)| ui.store.message(&self.owner, &self.peer, &id))
+            .and_then(|message| message.attachment)
+            .map(|file| file.name.trim_end_matches(".gif").to_owned())
+            .unwrap_or_default()
+    }
+    /// The star is for GIFs that are fully downloaded; it reflects whether they are saved.
+    fn refresh_star(self: &Rc<Self>, ui: &Rc<Ui>, attachment: Option<crate::file_share::Attachment>) {
+        self.star_path.replace(None);
+        self.star.set_eligible(false);
+        let Some(file) = attachment.filter(|file| file.mime == "image/gif" && !file.sticker) else { return };
+        let Some(crate::downloads::Status::Ready(path)) = ui.downloads.borrow().status(&self.owner, &file) else { return };
+        if !path.is_file() {
+            return;
+        }
+        let (weak, owner, index) = (Rc::downgrade(self), self.owner.clone(), self.index.get());
+        glib::spawn_future_local(async move {
+            let saved = crate::image_ui::gif_is_favorite(&owner, path.clone()).await;
+            let Some(viewer) = weak.upgrade().filter(|v| v.index.get() == index && !v.closing.get()) else { return };
+            viewer.star_path.replace(Some(path));
+            viewer.star.set_saved(saved);
+            viewer.star.set_eligible(true);
+        });
     }
     fn move_by(self: &Rc<Self>, delta: i32) {
         if self.closing.get() {
@@ -1371,7 +1491,7 @@ impl MediaViewer {
         self.refresh_edit();
         self.update_position(delta);
         self.root.grab_focus();
-        if !self.owner.is_empty() {
+        if self.live() {
             let Some(ui) = self.ui.upgrade().filter(|ui| {
                 ui.generation.get() == self.generation
                     && ui.state.borrow().account == self.owner
@@ -1525,6 +1645,7 @@ impl MediaViewer {
         self.next.set_visible(items.len() > 1);
         self.previous.set_sensitive(i > 0);
         self.next.set_sensitive(i + 1 < items.len());
+        self.progressive.keep_only(&items[i].id);
     }
     fn watch_image(self: &Rc<Self>, id: String, picture: &gtk::Picture) {
         let weak = Rc::downgrade(self);
@@ -1596,11 +1717,16 @@ impl MediaViewer {
                 }
                 let Some(path) = ui.cached_image_source(&file) else {
                     if current {
-                        viewer.preview_status.set_text("Loading video…");
+                        let status = ui.downloads.borrow().status(&viewer.owner, &file);
+                        viewer.preview_status.set_text(&crate::attachment_ui::download_status(status.as_ref()));
                         viewer.preview_status.set_visible(true);
+                        viewer.progressive.offer(&ui, &viewer.owner, &id, &file, &viewer.root, &picture, &viewer.preview_status);
                     }
                     return glib::ControlFlow::Continue;
                 };
+                if viewer.progressive.hand_over(&ui, &id, &file, &path) {
+                    return glib::ControlFlow::Continue;
+                }
                 let player = viewer
                     .playbacks
                     .borrow()
@@ -1630,6 +1756,7 @@ impl MediaViewer {
                 if current {
                     // Clapper must be mapped before it can preroll its real controls and sink.
                     viewer.set_active_video(Some(player.clone()));
+                    viewer.progressive.settle(&id, &player.media);
                 }
                 if !player.media.is_prepared() || !player.media.has_video() {
                     if current {
@@ -1652,15 +1779,8 @@ impl MediaViewer {
             }
             if index == viewer.index.get() {
                 let status = ui.downloads.borrow().status(&viewer.owner, &file);
-                let feedback = match status {
-                    Some(
-                        crate::downloads::Status::Failed(reason)
-                        | crate::downloads::Status::Deferred { reason, .. },
-                    ) => reason,
-                    Some(crate::downloads::Status::Cancelled) => "Download cancelled",
-                    _ => "Loading preview…",
-                };
-                viewer.preview_status.set_text(feedback);
+                let feedback = crate::attachment_ui::download_status(status.as_ref());
+                viewer.preview_status.set_text(&feedback);
                 viewer
                     .preview_status
                     .set_visible(picture.paintable().is_none());
@@ -1867,6 +1987,7 @@ impl MediaViewer {
     pub fn close_immediate(self: &Rc<Self>) {
         self.closing.set(true);
         self.set_active_video(None);
+        self.progressive.clear();
         if let Some(source) = self
             .source
             .borrow()
@@ -1907,6 +2028,7 @@ impl MediaViewer {
         }
         self.reset_zoom();
         self.set_active_video(None);
+        self.progressive.clear();
         let Some(ui) = self.ui.upgrade() else { return };
         if let Some(a) = self.animation.borrow().as_ref() {
             a.pause()
@@ -2545,9 +2667,53 @@ mod panel_shortcut_tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let ui = Ui::new(&app, true);
+        assert!(!ui.media_initialized.get(), "the offscreen pane stays lazy at startup");
+        for jid in ["first@fixture.invalid", "second@fixture.invalid"] {
+            ui.store.save_account(&Account { jid: jid.into(), host: "fixture.invalid".into(), port: 5222, direct_tls: false }).unwrap();
+        }
+        let mut first_account = State::live("first@fixture.invalid", vec![]);
+        first_account.chat_for("friend@fixture.invalid");
+        ui.activate_state(first_account);
+        assert!(!ui.media_initialized.get(), "account activation does not build the pane");
+        assert_eq!(ui.media_stack.pages().n_items(), 0, "account activation does not pre-populate the unbuilt stack");
         ui.window.set_title(Some("Monogram media keys fixture"));
         ui.window.present();ui.composer.grab_focus();
         let pump = || { let until=Instant::now()+Duration::from_millis(220);while Instant::now()<until {for _ in 0..100 {if !glib::MainContext::default().pending(){break;}glib::MainContext::default().iteration(false);}std::thread::sleep(Duration::from_millis(2));}};
+        pump();
+        let last = Rc::new(Cell::new(Instant::now()));
+        let maximum_gap = Rc::new(Cell::new(Duration::ZERO));
+        let (tick_last, tick_gap) = (last.clone(), maximum_gap.clone());
+        let heartbeat = glib::timeout_add_local(Duration::from_millis(8), move || {
+            tick_gap.set(tick_gap.get().max(tick_last.replace(Instant::now()).elapsed()));
+            glib::ControlFlow::Continue
+        });
+        let first_open = Instant::now();
+        ui.toggle_media_tab("gifs");
+        assert!(first_open.elapsed() < Duration::from_millis(400), "first media-pane feedback took {:?}", first_open.elapsed());
+        pump();
+        heartbeat.remove();
+        assert!(maximum_gap.get() < Duration::from_millis(400), "cold GIF first paint blocked GTK for {:?}", maximum_gap.get());
+        assert!(ui.media_initialized.get());
+        assert_eq!(ui.media_stack.visible_child_name().as_deref(), Some("gifs"), "a cold Ctrl+G target is not redirected to emoji");
+        assert!(ui.utility.shows_sidebar());
+        let content = ui.media_pane.content().expect("constructed media pane");
+        ui.make_media();
+        assert_eq!(ui.media_pane.content().as_ref(), Some(&content), "reopening retains the constructed widgets");
+        ui.media_stack.set_visible_child_name("stickers");
+        let second_account = State::live("second@fixture.invalid", vec![]);
+        ui.activate_state(second_account);
+        let pages = ui.media_stack.pages();
+        let names = (0..pages.n_items()).filter_map(|index| pages.item(index))
+            .filter_map(|page| page.downcast::<gtk::StackPage>().ok())
+            .filter_map(|page| page.name()).collect::<Vec<_>>();
+        for name in ["emoji", "stickers", "gifs"] {
+            assert_eq!(names.iter().filter(|candidate| candidate.as_str() == name).count(), 1, "{name} page stays unique after account activation");
+        }
+        assert_eq!(ui.media_stack.visible_child_name().as_deref(), Some("stickers"), "account activation retains the selected media tab");
+        ui.toggle_media_tab("emoji");
+        assert!(ui.utility.shows_sidebar());
+        ui.toggle_media_tab("emoji");
+        assert!(!ui.utility.shows_sidebar());
         pump();
         let result=std::process::Command::new("xdotool").args(["search","--name","^Monogram media keys fixture$"]).output().unwrap();
         let id=String::from_utf8(result.stdout).unwrap().lines().last().unwrap().to_owned();
@@ -2559,6 +2725,27 @@ mod panel_shortcut_tests {
             assert_eq!(ui.media_stack.visible_child_name().as_deref(),Some(tab),"{key}");
             assert_eq!(ui.utility.shows_sidebar(),shown,"{key}");
         }
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and keyring"]
+    fn deferred_media_build_preserves_an_open_utility_pane() {
+        let app = adw::Application::builder().application_id("com.negzero.MediaPaneFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let alternate = adw::ToolbarView::new();
+        ui.media_mode.replace("participants".into());
+        ui.utility.set_sidebar(Some(&alternate));
+        ui.utility.set_show_sidebar(true);
+        ui.make_media();
+        assert_eq!(ui.utility.sidebar().as_ref(), Some(alternate.upcast_ref()), "background media hydration must not replace the visible pane");
+        assert!(ui.utility.shows_sidebar());
+        ui.toggle_media_tab("emoji");
+        assert_eq!(ui.utility.sidebar().as_ref(), Some(ui.media_pane.upcast_ref()));
+        assert_eq!(ui.media_stack.visible_child_name().as_deref(), Some("emoji"));
+        assert!(ui.utility.shows_sidebar());
         ui.window.close();
     }
 }

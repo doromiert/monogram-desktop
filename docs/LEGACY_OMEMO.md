@@ -9,13 +9,15 @@ trust decisions and Secret Service keys are separate from OMEMO 2.
 **Conversation Security → Sending Encryption** controls outgoing packets.
 Automatic runs local encryption preparation with OMEMO 2 first and Legacy
 OMEMO second. The checks discard their ciphertext. A failed connection, timeout
-or storage operation does not select plaintext. The per-conversation result
+or storage operation does not select plaintext. Once a conversation has used
+encryption, Automatic never selects plaintext either; an unreviewed key stops the
+send, and only an explicit Unencrypted choice sends plain text. The per-conversation result
 expires after 24 hours or when its trust or sending policy changes.
 
 Each protocol has its own fingerprint review. Contact and room blind trust are on by default after their account-scoped one-time upgrades; later opt-outs remain in force. Blind trust applies to
 both standard versions for the selected contact. It keeps explicit blocks and
-never approves other devices on your own account. Compare and approve those
-fingerprints on each device to read encrypted copies of sent messages.
+also covers your own devices used in that conversation. The first-key, changed-key
+and new-device rules are in [OMEMO 2 trust rules](OMEMO2.md#trust-rules).
 
 Legacy protects the message body. Quoted reply text and forwarding fallback
 text can travel inside that body. Outer reply, poll and action metadata do not
@@ -24,11 +26,19 @@ plus an optional reply prefix. Captions follow as separate encrypted messages
 after successful media submission; pending companions survive failures/restarts.
 Explicit local companions render as a caption on their media and are included
 when deleting that media. Incoming nearby text is never guessed or hidden.
-Direct XEP-0424 retractions follow mobile’s encrypted-body/outer-metadata format,
+Direct and room XEP-0424 retractions follow mobile’s encrypted-body/outer-metadata format,
 including archived retractions. They require the original protocol and author plus an authenticated sending
 identity; another authenticated device on the same account can retract them.
+Rooms also retain the verified real-author context during cached-history repair.
+Both current room stanza-ID references and old origin-ID references resolve within
+that author's room messages. Replaying the structured control removes cached
+fallback rows and scrubs the original text/media; matching ordinary fallback text
+alone never deletes anything. Legacy controls cannot retract Classic/PQ originals.
 Legacy reactions use public XEP-0444 metadata after explicit per-chat consent,
-matching mobile. Other rich actions and room retractions remain unavailable. Direct live, own-device carbons and MAM ciphertext route
+matching mobile, in direct chats and in group rooms that use Legacy OMEMO alike.
+Deleting a message in such a room stays refused ("Legacy OMEMO does not support
+protected message actions here"), because an unprotected retraction cannot be relied
+on to reach everyone. Other rich actions remain unavailable. Direct live, own-device carbons and MAM ciphertext route
 according to the received namespace. Incoming ratchets, decoded bodies and key
 transport acknowledgements are committed to a separate authenticated journal
 before visible history is accepted. Missing or untrusted device keys can leave

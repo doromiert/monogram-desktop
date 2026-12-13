@@ -5,13 +5,42 @@ use crate::{
     storage::Store,
 };
 use rusqlite::{OptionalExtension, params};
+const UNREFERENCED_BASES: &str = "SELECT account,peer,body FROM message_bases WHERE NOT EXISTS(SELECT 1 FROM action_refs r WHERE r.account=message_bases.account AND r.peer=message_bases.peer AND r.message=message_bases.id)";
+// Freeze ranks and join them once: the cached metadata UPDATE trigger makes the
+// equivalent correlated scalar lookup scan/rerank history for every legacy row.
+const UPGRADE_UNREAD: &str = "
+WITH ranked AS MATERIALIZED (
+    SELECT account,peer,id,row_number() OVER (
+        PARTITION BY account,peer ORDER BY timestamp DESC,id DESC
+    ) AS position
+    FROM messages WHERE json_valid(body) AND json_extract(body,'$.own')=0
+)
+UPDATE messages AS m
+SET body=json_set(m.body,'$.unread',json(CASE
+    WHEN COALESCE(r.position,2147483647)<=COALESCE(json_extract(c.body,'$.unread'),0)
+    THEN 'true' ELSE 'false' END))
+FROM messages AS legacy
+LEFT JOIN ranked AS r ON r.account=legacy.account AND r.peer=legacy.peer AND r.id=legacy.id
+LEFT JOIN chats AS c ON c.account=legacy.account AND c.peer=legacy.peer
+WHERE m.rowid=legacy.rowid AND json_valid(legacy.body) AND json_type(legacy.body,'$.unread') IS NULL;
+";
+/// The bases that a conversation's actions can change. SQLite must start the room-archive branch
+/// from the actions and seek each alias by its full key (`CROSS JOIN` fixes that order). Left to
+/// itself it compares every alias with every action, which stalls each incoming message.
+const EVENT_BASES: &str = "SELECT b.body FROM message_bases b WHERE b.account=?1 AND b.peer=?2 AND b.id IN(SELECT r.message FROM action_refs r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND e.target=r.value WHERE r.account=?1 AND r.peer=?2 UNION SELECT r.message FROM action_events e CROSS JOIN aliases r ON r.account=e.account AND r.peer=e.peer AND r.own IN(0,1) AND r.alias='room-archive:'||e.target WHERE e.account=?1 AND e.peer=?2 UNION SELECT resolved FROM action_events WHERE account=?1 AND peer=?2)";
+/// Whether any action involves one message: the same links `EVENT_BASES` follows, plus a stored
+/// row that is itself an action.
+const ACTIONS_TOUCH: &str = "SELECT EXISTS(SELECT 1 FROM action_events e WHERE e.account=?1 AND e.peer=?2 AND (e.resolved=?3 OR e.local=?3 OR EXISTS(SELECT 1 FROM action_refs r INDEXED BY action_message WHERE r.account=?1 AND r.peer=?2 AND r.message=?3 AND r.value=e.target) OR EXISTS(SELECT 1 FROM aliases a WHERE a.account=?1 AND a.peer=?2 AND a.own IN(0,1) AND a.alias='room-archive:'||e.target AND a.message=?3)))";
 impl Store {
     pub fn init_actions(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS message_bases(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,peer,id));CREATE TABLE IF NOT EXISTS action_refs(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,own INTEGER NOT NULL,kind TEXT NOT NULL,value TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(account,peer,own,kind,value,message));CREATE INDEX IF NOT EXISTS action_reference ON action_refs(account,peer,value);CREATE TABLE IF NOT EXISTS action_events(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,own INTEGER NOT NULL,identity TEXT NOT NULL,target TEXT NOT NULL,local TEXT NOT NULL,wire TEXT NOT NULL,status TEXT NOT NULL,resolved TEXT,body TEXT NOT NULL,PRIMARY KEY(account,peer,own,identity));CREATE INDEX IF NOT EXISTS action_target ON action_events(account,peer,target);CREATE INDEX IF NOT EXISTS action_local ON action_events(account,peer,local);")?;
+        // Backfill and deletion look up local messages, independently of wire ID or direction.
+        self.db.execute_batch("CREATE INDEX IF NOT EXISTS action_message ON action_refs(account,peer,message);")?;
         // Upgrade cached unread counts once, before serde adds defaults to old rows.
-        self.db.execute_batch("WITH ranked AS(SELECT account,peer,id,row_number() OVER(PARTITION BY account,peer ORDER BY timestamp DESC,id DESC) AS position FROM messages WHERE json_valid(body) AND json_extract(body,'$.own')=0) UPDATE messages SET body=json_set(body,'$.unread',json(CASE WHEN COALESCE((SELECT position FROM ranked r WHERE r.account=messages.account AND r.peer=messages.peer AND r.id=messages.id),2147483647)<=COALESCE((SELECT json_extract(c.body,'$.unread') FROM chats c WHERE c.account=messages.account AND c.peer=messages.peer),0) THEN 'true' ELSE 'false' END)) WHERE json_valid(body) AND json_type(body,'$.unread') IS NULL;INSERT OR IGNORE INTO message_bases SELECT account,peer,id,body FROM messages WHERE json_valid(body) AND COALESCE(json_type(body,'$.action'),'null')='null' AND COALESCE(json_type(body,'$.upload'),'null')='null';")?;
+        self.db.execute_batch(UPGRADE_UNREAD)?;
+        self.db.execute_batch("INSERT OR IGNORE INTO message_bases SELECT account,peer,id,body FROM messages WHERE json_valid(body) AND COALESCE(json_type(body,'$.action'),'null')='null' AND COALESCE(json_type(body,'$.upload'),'null')='null';")?;
         let rows = {
-            let mut query=self.db.prepare("SELECT account,peer,body FROM message_bases WHERE NOT EXISTS(SELECT 1 FROM action_refs r WHERE r.account=message_bases.account AND r.peer=message_bases.peer AND r.message=message_bases.id)")?;
+            let mut query=self.db.prepare(UNREFERENCED_BASES)?;
             query
                 .query_map([], |r| {
                     Ok((
@@ -86,7 +115,7 @@ impl Store {
             sender.room == peer && sender.occupant == m.sender
                 && crate::protocol::bare(&sender.author).ok().as_deref() == Some(sender.author.as_str())
                 && m.own == (sender.author == a)
-                && matches!(m.action, Some(Action::Correct { .. } | Action::Retract { .. }))
+                && matches!(m.action, Some(Action::Correct { .. } | Action::Retract { .. } | Action::React { .. }))
         });
         if (!verified_room && m.sender.split('/').next() != Some(if m.own { a } else { peer }))
             || !actions::valid_id(action.target())
@@ -101,6 +130,19 @@ impl Store {
             if stamp < 0 || stamp > chrono::Utc::now().timestamp_millis() + 300000 {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+        }
+        // Both stored senders are `None` in a room, so an unverified action there (a MUC private
+        // message from an occupant) would pass the same-author test; only own or verified ones count.
+        let group = tx
+            .query_row(
+                "SELECT COALESCE(json_extract(body,'$.group'),0) FROM chats WHERE account=? AND peer=?",
+                params![a, peer],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            == Some(1);
+        if group && !m.own && !verified_room {
+            return Err(rusqlite::Error::InvalidQuery);
         }
         let identity = format!("{}:{}", m.encrypted, actions::source_key(m));
         let chat = Chat {
@@ -200,6 +242,14 @@ impl Store {
         }
         Ok(())
     }
+    /// Whether saving message `id` can change what `reconcile_actions` produces. Reconciling
+    /// rewrites every action in the conversation, too much to repeat for each message of a
+    /// history sync. Answers yes when in doubt.
+    pub fn actions_touch(&self, a: &str, peer: &str, id: &str) -> bool {
+        self.db
+            .query_row(ACTIONS_TOUCH, params![a, peer, id], |row| row.get(0))
+            .unwrap_or(true)
+    }
     pub fn reconcile_actions(&self, a: &str, peer: &str) -> rusqlite::Result<bool> {
         let mut events = {
             let mut query=self.db.prepare("SELECT rowid,body,status FROM action_events WHERE account=? AND peer=? ORDER BY rowid")?;
@@ -233,7 +283,7 @@ impl Store {
             })
             .collect();
         let bases = {
-            let mut query=self.db.prepare("SELECT b.body FROM message_bases b WHERE b.account=?1 AND b.peer=?2 AND b.id IN(SELECT r.message FROM action_refs r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND e.target=r.value WHERE r.account=?1 AND r.peer=?2 UNION SELECT r.message FROM aliases r JOIN action_events e ON e.account=r.account AND e.peer=r.peer AND r.alias='room-archive:'||e.target WHERE r.account=?1 AND r.peer=?2 UNION SELECT resolved FROM action_events WHERE account=?1 AND peer=?2)")?;
+            let mut query=self.db.prepare(EVENT_BASES)?;
             query
                 .query_map(params![a, peer], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -444,6 +494,80 @@ mod tests {
     use super::*;
     const OWNER: &str = "a@example.org";
     const PEER: &str = "b@example.org";
+    #[test]
+    fn legacy_unread_backfill_is_linear_and_preserves_existing_values() {
+        let (db, _) = setup();
+        let other = "other@example.org";
+        db.save_account(&Account { jid: other.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        // Both already exist when a cached database is opened after an upgrade.
+        for (kind, name) in [("index", "queued_outbox"), ("trigger", "image_metadata_invalidated")] {
+            assert_eq!(db.db.query_row("SELECT count(*) FROM sqlite_schema WHERE type=? AND name=?", params![kind,name], |row| row.get::<_,u32>(0)).unwrap(), 1);
+        }
+        let count = 300;
+        let mut expected = Vec::new();
+        let tx = db.db.unchecked_transaction().unwrap();
+        for (owner, peer, unread) in [(OWNER, PEER, 13), (OWNER, "second@example.org", 5), (other, PEER, 0)] {
+            tx.execute("INSERT INTO chats VALUES(?,?,?)", params![owner,peer,serde_json::json!({"unread":unread}).to_string()]).unwrap();
+            let mut position = 0;
+            // Equal timestamps exercise the ID tie-break; IDs collide across scopes.
+            for i in (0..count).rev() {
+                let id = format!("legacy-{i:05}");
+                let own = i % 3 == 0;
+                if !own { position += 1; }
+                let mut body = serde_json::to_value(base(&id, &id, own)).unwrap();
+                body.as_object_mut().unwrap().remove("unread");
+                if i % 11 == 0 {
+                    body["unread"] = serde_json::json!(true);
+                } else if i % 13 == 0 {
+                    body["unread"] = serde_json::json!(false);
+                } else if i % 17 == 0 {
+                    body["unread"] = serde_json::Value::Null;
+                }
+                tx.execute("INSERT INTO messages VALUES(?,?,?,?,?)", params![owner,peer,id,body["timestamp"].as_str().unwrap(),body.to_string()]).unwrap();
+                if body.get("unread").is_none() {
+                    body["unread"] = serde_json::json!(!own && position <= unread);
+                }
+                expected.push((owner,peer,id,body));
+            }
+        }
+        tx.commit().unwrap();
+        let mut query = db.db.prepare(UPGRADE_UNREAD).unwrap();
+        assert!(query.execute([]).unwrap() > 0);
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < count * 3 * 300,
+            "legacy unread migration must not rerank or scan all incoming rows for each message");
+        for (owner, peer, id, expected) in expected {
+            let body: String = db.db.query_row("SELECT body FROM messages WHERE account=? AND peer=? AND id=?", params![owner,peer,id], |row| row.get(0)).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected, "{owner}/{peer}/{id}");
+        }
+        query.reset_status(rusqlite::StatementStatus::VmStep);
+        assert_eq!(query.execute([]).unwrap(), 0, "existing unread values make subsequent opens a no-op");
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < count * 3 * 20,
+            "modern cached history must skip ranking when unread values already exist");
+    }
+    #[test]
+    fn action_reference_backfill_is_linear_and_keeps_author_scope() {
+        let (db, _) = setup();
+        let other = "other@example.org";
+        db.save_account(&Account { jid: other.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let body = serde_json::to_string(&base("history", "wire", false)).unwrap();
+        let count = 2000;
+        let tx = db.db.unchecked_transaction().unwrap();
+        for i in 0..count {
+            let id = format!("history-{i}");
+            tx.execute("INSERT INTO message_bases VALUES(?,?,?,?)", params![OWNER,PEER,id,body]).unwrap();
+            for kind in ["wire", "origin"] {
+                tx.execute("INSERT INTO action_refs VALUES(?,?,?,?,?,?)", params![OWNER,PEER,i%2,kind,format!("{kind}-{i}"),id]).unwrap();
+            }
+        }
+        // Another account's same message ID must not hide a missing reference.
+        tx.execute("INSERT INTO message_bases VALUES(?,?,?,?)", params![other,PEER,"history-0",body]).unwrap();
+        tx.commit().unwrap();
+        let mut query = db.db.prepare(UNREFERENCED_BASES).unwrap();
+        let missing = query.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(missing, vec![(other.into(),PEER.into())]);
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < count * 40,
+            "startup reference repair must not rescan every reference for every history row");
+    }
     fn setup() -> (Store, State) {
         let db = Store::open(true).unwrap();
         db.save_account(&Account {
@@ -483,6 +607,26 @@ mod tests {
     fn record(db: &Store, m: &Message, status: &str) {
         db.record_action(OWNER, PEER, m, status).unwrap();
         db.reconcile_actions(OWNER, PEER).unwrap();
+    }
+    #[test]
+    fn unverified_actions_from_a_room_occupant_are_refused_in_a_group_chat() {
+        const ROOM: &str = "room@conference.example.org";
+        let (db, mut s) = setup();
+        let chat = s.chat_for(ROOM);
+        chat.group = true;
+        let mut original = base("victim", "victim-wire", false);
+        original.sender = format!("{ROOM}/alice");
+        chat.messages.push(original);
+        db.save(&s).unwrap();
+        let mut edit = event("edit", Action::Correct { target: "victim-wire".into() }, false, 1);
+        edit.sender = format!("{ROOM}/mallory");
+        assert!(db.record_action(OWNER, ROOM, &edit, "received").is_err());
+        db.reconcile_actions(OWNER, ROOM).unwrap();
+        assert_eq!(db.message(OWNER, ROOM, "victim").unwrap().text, "original");
+        // The same unverified action in a one-to-one chat is accepted.
+        let mut direct = event("direct", Action::Correct { target: "victim-wire".into() }, false, 2);
+        direct.sender = format!("{PEER}/one");
+        assert!(db.record_action(OWNER, PEER, &direct, "received").is_ok());
     }
     #[test]
     fn large_archive_reconciliation_stays_scoped_and_under_feedback_budget() {
@@ -1114,3 +1258,86 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod event_bases_plan {
+    use super::*;
+
+    #[test]
+    fn room_archive_aliases_are_looked_up_by_key() {
+        let store = Store::open(true).unwrap();
+        let mut query = store.db.prepare(&format!("EXPLAIN QUERY PLAN {EVENT_BASES}")).unwrap();
+        let plan = query
+            .query_map(params!["a", "p"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("sqlite_autoindex_aliases_1")
+                && step.contains("own=? AND alias=?")),
+            "{plan:#?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod actions_touch_tests {
+    use super::*;
+    use crate::model::{Account, State};
+
+    #[test]
+    fn only_messages_that_actions_refer_to_need_reconciling() {
+        let store = Store::open(true).unwrap();
+        let (owner, peer) = ("alice@example.org", "bob@example.org");
+        store
+            .save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let from_peer = |id: &str| Message {
+            id: id.into(),
+            sender: peer.into(),
+            timestamp: "2026-01-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        // The actions arrive first, as they can in a history sync that runs newest first.
+        let react = |id: &str, target: &str| Message {
+            action: Some(Action::React { target: target.into(), emojis: ["x".to_string()].into() }),
+            wire_id: id.into(),
+            ..from_peer(id)
+        };
+        for event in [react("event-1", "by-wire"), react("event-2", "by-archive")] {
+            store.record_action(owner, peer, &event, "received").unwrap();
+        }
+        let mut state = State::live(owner, vec![]);
+        state.chat_for(peer).messages = vec![
+            Message { wire_id: "by-wire".into(), ..from_peer("wire-target") },
+            Message { aliases: vec!["room-archive:by-archive".into()], ..from_peer("archive-target") },
+            Message { wire_id: "nobody".into(), aliases: vec!["origin:nobody".into()], ..from_peer("unrelated") },
+        ];
+        store.save(&state).unwrap();
+        let mut query = store.db.prepare(EVENT_BASES).unwrap();
+        let selected: Vec<Message> = query
+            .query_map(params![owner, peer], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|body| Message::decode(&body.unwrap()).unwrap())
+            .collect();
+        for (id, expected) in [("wire-target", true), ("archive-target", true), ("unrelated", false)] {
+            assert_eq!(store.actions_touch(owner, peer, id), expected, "{id}");
+            assert_eq!(selected.iter().any(|message| message.id == id), expected, "{id}");
+        }
+        assert!(store.actions_touch(owner, peer, "event-1"), "a row that is itself an action");
+        assert!(!store.actions_touch(owner, "carol@example.org", "wire-target"));
+        // This runs for every incoming message, so each lookup must seek by the message.
+        let plan = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {ACTIONS_TOUCH}"))
+            .unwrap()
+            .query_map(params![owner, peer, "unrelated"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for seek in ["action_message (account=? AND peer=? AND message=?)", "own=? AND alias=?"] {
+            assert!(plan.iter().any(|step| step.contains(seek)), "{plan:#?}");
+        }
+    }
+}
+

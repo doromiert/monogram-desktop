@@ -16,6 +16,8 @@ pub const SEEN: i32 = 9;
 pub const DEVICES: i32 = 10;
 pub const REJECTED: i32 = 11;
 pub const INCOMING: i32 = 12;
+/// Keys the user approved by hand.
+pub const VERIFIED: i32 = 13;
 const MAX: usize = 2 * 1024 * 1024;
 pub struct Store {
     db: Connection,
@@ -44,6 +46,8 @@ impl Store {
         } else {
             Connection::open_in_memory()?
         };
+        // As in the PQ store: wait for a competing connection instead of failing at once.
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS omemo2_scopes(owner TEXT NOT NULL,device INTEGER NOT NULL,initialized INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(owner,device)); CREATE TABLE IF NOT EXISTS omemo2_records(owner TEXT NOT NULL,device INTEGER NOT NULL,kind INTEGER NOT NULL,peer TEXT NOT NULL,id INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(owner,device,kind,peer,id),FOREIGN KEY(owner,device) REFERENCES omemo2_scopes(owner,device) ON DELETE CASCADE);")?;
         db.execute(
             "INSERT OR IGNORE INTO omemo2_scopes(owner,device) VALUES(?,?)",
@@ -81,7 +85,7 @@ impl Tx<'_> {
         .expect("record scope")
     }
     fn valid(&self, kind: i32, peer: &str) -> Result<()> {
-        if !(IDENTITY..=INCOMING).contains(&kind)
+        if !(IDENTITY..=VERIFIED).contains(&kind)
             || peer.len() > 4096
             || (!peer.is_empty() && crate::protocol::bare(peer).ok().as_deref() != Some(peer))
         {
@@ -230,5 +234,47 @@ impl Store {
                 .execute_batch("DROP TRIGGER fixture_insert; DROP TRIGGER fixture_update;")
                 .unwrap();
         }
+    }
+}
+
+/// Versioned active-device snapshot. A known empty list is distinct from an unknown list.
+pub(crate) fn encode_devices(ids: &std::collections::BTreeSet<u32>, max: usize) -> Result<Vec<u8>> {
+    if ids.len()>max || ids.iter().any(|id|*id==0 || *id>i32::MAX as u32) {return Err(Error::Incomplete)}
+    let mut bytes=1u32.to_be_bytes().to_vec();
+    for id in ids {bytes.extend(id.to_be_bytes());}
+    Ok(bytes)
+}
+pub(crate) fn decode_devices(bytes: &[u8], max: usize) -> Result<std::collections::BTreeSet<u32>> {
+    if bytes.len()<4 || bytes.len()>4+4*max || bytes.len()%4!=0 || bytes[..4]!=1u32.to_be_bytes() {return Err(Error::Incomplete)}
+    let mut ids=std::collections::BTreeSet::new();
+    for value in bytes[4..].chunks_exact(4) {
+        let id=u32::from_be_bytes(value.try_into().unwrap());
+        if id==0 || id>i32::MAX as u32 || !ids.insert(id) {return Err(Error::Incomplete)}
+    }
+    Ok(ids)
+}
+pub(crate) fn cached_devices(store: &mut Store, peer: &str) -> Result<Option<std::collections::BTreeSet<u32>>> {
+    store.transaction(|tx|tx.load(DEVICES,peer,1)?.map(|bytes|decode_devices(&bytes,500)).transpose())
+}
+pub(crate) fn remember_devices(store: &mut Store, peer: &str, ids: &std::collections::BTreeSet<u32>) -> Result<()> {
+    let bytes=encode_devices(ids,500)?;
+    store.transaction(|tx| {
+        if tx.load(DEVICES,peer,1)?.as_deref().map(|value|value.as_slice())!=Some(bytes.as_slice()) {tx.save(DEVICES,peer,1,Some(&bytes))?;}
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod fast_device_list_tests {
+    use super::*;
+    #[test]
+    fn known_empty_roundtrips_and_invalid_lists_fail_closed() {
+        let empty=std::collections::BTreeSet::new();
+        assert_eq!(decode_devices(&encode_devices(&empty,500).unwrap(),500).unwrap(),empty);
+        let ids=std::collections::BTreeSet::from([1,82,900]);
+        assert_eq!(decode_devices(&encode_devices(&ids,500).unwrap(),500).unwrap(),ids);
+        assert!(decode_devices(&[0,0,0,1,0,0,0,0],500).is_err());
+        assert!(decode_devices(&[0,0,0,1,0,0,0,9,0,0,0,9],500).is_err());
+        assert!(decode_devices(&[0,0,0,2],500).is_err());
     }
 }

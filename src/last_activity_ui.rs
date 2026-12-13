@@ -318,7 +318,8 @@ mod tests {
 
     use adw::prelude::*;
     use crate::{
-        components::{Presence, PresenceAvatar},
+        components::Presence,
+        profile_avatar::ProfileAvatar,
         contact_status::{Detail, Show},
         model::{Account, State},
         protocol::BackendEvent,
@@ -365,7 +366,7 @@ mod tests {
         let dot = ui.header_presence.borrow().clone().expect("a contact's header has a status circle");
         dot_of(&dot)
     }
-    fn dot_of(avatar: &PresenceAvatar) -> gtk::Widget {
+    fn dot_of(avatar: &ProfileAvatar) -> gtk::Widget {
         let mut stack = vec![avatar.clone().upcast::<gtk::Widget>()];
         while let Some(widget) = stack.pop() {
             if widget.has_css_class("presence-dot") {
@@ -502,7 +503,7 @@ mod tests {
         let mut dots = vec![];
         let mut stack = vec![row.upcast::<gtk::Widget>()];
         while let Some(widget) = stack.pop() {
-            if let Ok(avatar) = widget.clone().downcast::<PresenceAvatar>() {
+            if let Ok(avatar) = widget.clone().downcast::<ProfileAvatar>() {
                 dots.push(avatar);
             }
             let mut child = widget.first_child();

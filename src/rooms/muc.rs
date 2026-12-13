@@ -46,6 +46,19 @@ pub struct Rooms {
     join_ids: BTreeMap<String, u64>,
     join_serial: u64,
 }
+
+impl Rooms {
+    pub fn member_removal_targets(&self, room: &str, address: &str) -> Result<Vec<members::Participant>> {
+        if !self.is_joined(room) {return Err(Error::NotJoined);}
+        let address=bare(address)?;
+        if address==self.owner {return Err(Error::Forbidden);}
+        self.identities.member_removal_targets(room,&address)
+    }
+    pub fn kick_target(&self, room: &str, selected: &members::Participant) -> Result<members::Participant> {
+        if !self.is_joined(room) { return Err(Error::NotJoined); }
+        self.identities.kick_target(room, selected)
+    }
+}
 pub(super) fn occupant(room: &str, nick: &str) -> Result<Jid> {
     if nick.is_empty() || nick.len() > 1023 {
         return Err(Error::Invalid);
@@ -534,8 +547,7 @@ impl Rooms {
             return Err(Error::NotJoined);
         }
         let occupant = address.to_string();
-        let author = if archived
-            || xml.get_child("delay", DELAY).is_some()
+        let marked = xml.get_child("delay", DELAY).is_some()
             || xml.get_child("x", "jabber:x:delay").is_some()
             || xml.get_child("forwarded", "urn:xmpp:forward:0").is_some()
             || xml.children().any(|child| {
@@ -543,7 +555,13 @@ impl Rooms {
                     child.ns().as_str(),
                     "urn:xmpp:carbons:2" | "urn:xmpp:mam:2" | "urn:xmpp:mam:1"
                 )
-            }) {
+            });
+        // An occupant can write every marker and the muc#user item, so only the room's own
+        // archive may name a real JID; a live marked message has an unknown author.
+        if marked && !archived {
+            return Err(Error::RecipientsUnavailable);
+        }
+        let author = if archived {
             let user = child(xml, "x", USER)?.ok_or(Error::Invalid)?;
             let item = user_item(user)?.ok_or(Error::Invalid)?;
             let real = item
@@ -673,7 +691,11 @@ impl Rooms {
             None
         } else {
             crate::message_actions::parse(xml).ok()?.filter(|action| {
-                matches!(action, crate::message_actions::Action::Retract { .. })
+                matches!(
+                    action,
+                    crate::message_actions::Action::Retract { .. }
+                        | crate::message_actions::Action::React { .. }
+                )
             })
         };
         let room_sender = self.sender(xml, archive.is_some()).ok().or_else(|| {
@@ -782,6 +804,9 @@ impl Rooms {
             .then(|| crate::packs::normalized_inline(xml, &message.text))
             .flatten();
         message.formatting = (!unavailable).then(|| crate::formatting::normalized(xml, &message.text)).flatten();
+        message.link_metadata = (!unavailable && message.attachment.is_none() && message.action.is_none())
+            .then(|| crate::link_metadata::parse(xml))
+            .flatten();
         message.preview_spoilers = if unavailable {
             None
         } else {
@@ -803,7 +828,10 @@ impl Rooms {
             Some(Membership::Joined { .. }) => {}
             _ => return Err(Error::NotJoined),
         }
-        if (message.text.trim().is_empty() && message.attachment.is_none())
+        // A reaction is the one action a room carries: a public XEP-0444 `<reactions/>` that
+        // names the room's stanza-id. It has no body, so empty text is expected for it.
+        let reaction = matches!(message.action, Some(crate::message_actions::Action::React { .. }));
+        if (message.text.trim().is_empty() && message.attachment.is_none() && !reaction)
             || message.text.len() > 256 * 1024
             || message.wire_id.is_empty()
             || message.wire_id.len() > 4096
@@ -815,7 +843,8 @@ impl Rooms {
                 .is_some_and(|file| !file.valid_outgoing(false))
             || message.upload.is_some()
             || message.poll.is_some()
-            || message.action.is_some()
+            || (message.action.is_some() && !reaction)
+            || (reaction && (message.attachment.is_some() || !message.text.is_empty()))
             || message.forwarded.is_some()
             || (!message.reply_id.is_empty()
                 && !crate::message_actions::valid_id(&message.reply_id))
@@ -963,3 +992,155 @@ mod hats_tests {
     }
 }
 
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    const OWNER: &str = "owner@example.invalid";
+    const ROOM: &str = "room@conference.example.invalid";
+
+    fn joined() -> Rooms {
+        let mut rooms = Rooms::new(OWNER.into());
+        rooms.membership.insert(
+            ROOM.into(),
+            Membership::Joined {
+                occupant: format!("{ROOM}/me").parse().unwrap(),
+                can_send: true,
+                locked: false,
+                created: false,
+                owner: false,
+            },
+        );
+        rooms
+    }
+    fn plain(text: &str) -> Message {
+        Message {
+            wire_id: "wire-1".into(),
+            kind: "text".into(),
+            text: text.into(),
+            own: true,
+            encryption_mode: Some(Mode::Plain),
+            ..Default::default()
+        }
+    }
+    fn reaction(target: &str) -> Message {
+        let mut message = plain("");
+        message.action = Some(crate::message_actions::Action::React {
+            target: target.into(),
+            emojis: ["\u{1f44d}".to_owned()].into(),
+        });
+        message
+    }
+
+    /// A room carries plain text and a public XEP-0444 reaction that names the room's stanza-id.
+    /// Reactions were once refused here, so reacting in a Legacy OMEMO room failed on every try even
+    /// after public reactions were allowed.
+    #[test]
+    fn a_room_carries_a_public_reaction() {
+        let rooms = joined();
+        assert!(rooms.outgoing(ROOM, &plain("hello"), "").is_ok());
+        let wire = rooms.outgoing(ROOM, &reaction("server-1"), "").unwrap();
+        assert_eq!(wire.attr("type"), Some("groupchat"));
+        assert_eq!(wire.attr("to"), Some(ROOM));
+        let set = wire
+            .get_child("reactions", crate::message_actions::REACTIONS)
+            .expect("a reactions element");
+        assert_eq!(set.attr("id"), Some("server-1"));
+        assert_eq!(set.children().map(|c| c.text()).collect::<Vec<_>>(), ["\u{1f44d}"]);
+        assert!(wire.get_child("body", CLIENT).is_none(), "a reaction has no body");
+        assert!(wire.get_child("request", "urn:xmpp:receipts").is_none());
+    }
+
+    /// Other actions, and a reaction that also carries content or is encrypted, stay refused.
+    #[test]
+    fn a_room_still_refuses_other_actions() {
+        let rooms = joined();
+        let mut retract = plain("");
+        retract.action = Some(crate::message_actions::Action::Retract { target: "server-1".into(), legacy: false });
+        assert!(matches!(rooms.outgoing(ROOM, &retract, ""), Err(Error::UnsupportedMessage)));
+        let mut correct = plain("edited");
+        correct.action = Some(crate::message_actions::Action::Correct { target: "wire-0".into() });
+        assert!(matches!(rooms.outgoing(ROOM, &correct, ""), Err(Error::UnsupportedMessage)));
+        let mut with_text = reaction("server-1");
+        with_text.text = "\u{1f44d}".into();
+        assert!(matches!(rooms.outgoing(ROOM, &with_text, ""), Err(Error::UnsupportedMessage)));
+        let mut secret = reaction("server-1");
+        secret.set_encryption(Mode::Legacy, "fingerprint".into());
+        assert!(matches!(rooms.outgoing(ROOM, &secret, ""), Err(Error::Encryption)));
+    }
+}
+
+#[cfg(test)]
+mod spoofing_tests {
+    use super::*;
+
+    const OWNER: &str = "owner@example.invalid";
+    const ROOM: &str = "room@conference.example.invalid";
+    const STAMP: &str = "<delay xmlns='urn:xmpp:delay' stamp='2026-01-01T00:00:00Z'/>";
+
+    fn joined() -> Rooms {
+        let mut rooms = Rooms::new(OWNER.into());
+        rooms.membership.insert(ROOM.into(), Membership::Joined {
+            occupant: format!("{ROOM}/me").parse().unwrap(),
+            can_send: true,
+            locked: false,
+            created: false,
+            owner: false,
+        });
+        rooms.identities.reset(ROOM);
+        rooms
+    }
+    fn forged(real: &str, extra: &str, to: bool) -> Element {
+        let to = if to { format!(" to='{OWNER}'") } else { String::new() };
+        format!("<message xmlns='jabber:client' type='groupchat' from='{ROOM}/mallory'{to}><body>hi</body>{extra}<x xmlns='http://jabber.org/protocol/muc#user'><item jid='{real}/phone' affiliation='member' role='participant'/></x></message>")
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_live_delayed_message_cannot_claim_a_real_jid_for_its_sender() {
+        let rooms = joined();
+        for marker in [
+            STAMP,
+            "<x xmlns='jabber:x:delay' stamp='20260101T00:00:00'/>",
+            "<forwarded xmlns='urn:xmpp:forward:0'/>",
+            "<sent xmlns='urn:xmpp:carbons:2'/>",
+            "<result xmlns='urn:xmpp:mam:2'/>",
+        ] {
+            let xml = forged(OWNER, marker, true);
+            assert!(rooms.sender(&xml, false).is_err(), "{marker}");
+            if let Some((_, message, _)) = rooms.message(&xml) {
+                assert!(!message.own, "{marker}");
+                assert!(message.legacy_room_sender.is_none(), "{marker}");
+            }
+        }
+        let (_, message, historical) = rooms.message(&forged(OWNER, STAMP, true)).unwrap();
+        assert!(historical && !message.own && message.legacy_room_sender.is_none());
+    }
+
+    #[test]
+    fn a_live_delayed_retraction_naming_another_member_is_dropped() {
+        let rooms = joined();
+        let retract = format!("{STAMP}<retract xmlns='urn:xmpp:message-retract:1' id='victim'/>");
+        assert!(rooms.message(&forged("friend@example.invalid", &retract, true)).is_none());
+    }
+
+    #[test]
+    fn the_rooms_own_archive_may_still_name_the_sender() {
+        let rooms = joined();
+        let archived = |real: &str, extra: &str| {
+            rooms.archived_message(ROOM, archive::ResultStanza {
+                xml: &forged(real, extra, false),
+                uid: "uid-1",
+                stamp: "2026-01-01T00:00:00Z",
+            })
+        };
+        let message = archived(OWNER, STAMP).unwrap();
+        assert!(message.own);
+        assert_eq!(message.legacy_room_sender.unwrap().author, OWNER);
+        let retract = "<retract xmlns='urn:xmpp:message-retract:1' id='victim'/>";
+        let message = archived("friend@example.invalid", retract).unwrap();
+        assert!(!message.own);
+        assert_eq!(message.legacy_room_sender.unwrap().author, "friend@example.invalid");
+    }
+}

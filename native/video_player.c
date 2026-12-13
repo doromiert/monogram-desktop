@@ -1,4 +1,4 @@
-/* Galeria's ClapperGtk.Video + SimpleControls, adapted to the shared GTK paintable.
+/* Clapper SimpleControls, adapted to the shared GTK paintable.
  * Clapper remains the only decoder; GTK's stream interface preserves inline/arc/zoom rendering. */
 #include <clapper-gtk/clapper-gtk.h>
 #include <clapper/clapper.h>
@@ -6,7 +6,7 @@
 
 typedef struct {
   GtkMediaStream parent;
-  GtkWidget *video;
+  GtkWidget *controls;
   ClapperPlayer *player;
   GdkPaintable *paintable;
   GtkWidget *replay;
@@ -187,7 +187,7 @@ static void dispose (GObject *object) {
   G_OBJECT_CLASS (monogram_video_parent_class)->dispose (object);
   if (self->player) clapper_player_stop (self->player);
   g_clear_object (&self->paintable);
-  g_clear_object (&self->video);
+  g_clear_object (&self->controls);
   g_clear_object (&self->player);
 }
 static void monogram_video_class_init (MonogramVideoClass *klass) {
@@ -264,16 +264,78 @@ gboolean monogram_playback_init (void) {
   return monogram_playback_network_blocked ();
 }
 
+/* Videos beyond 1080p are scaled down in the pipeline so the sink never has to upload 4K frames.
+ * The box is orientation-agnostic (1920 long side, 1080 short side) and smaller videos pass as-is. */
+#define MAX_LONG_SIDE 1920
+#define MAX_SHORT_SIDE 1080
+static GstPadProbeReturn limit_resolution (GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+  GstEvent *event = GST_PAD_PROBE_INFO_EVENT (info);
+  if (GST_EVENT_TYPE (event) != GST_EVENT_CAPS) return GST_PAD_PROBE_OK;
+  GstCaps *caps;
+  gst_event_parse_caps (event, &caps);
+  const GstStructure *format = caps && gst_caps_get_size (caps) ? gst_caps_get_structure (caps, 0) : NULL;
+  int width = 0, height = 0;
+  if (!format || !gst_structure_get_int (format, "width", &width)
+      || !gst_structure_get_int (format, "height", &height)) return GST_PAD_PROBE_OK;
+  int longer = MAX (width, height), shorter = MIN (width, height);
+  GstCaps *limit;
+  /* Only GPU frames are scaled: the GPU scales them for free, but software-decoded frames would
+   * cost CPU on top of a decoder that is already the bottleneck, so those pass untouched. */
+  GstCapsFeatures *memory = gst_caps_get_features (caps, 0);
+  gboolean on_gpu = memory && !gst_caps_features_is_equal (memory, GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY);
+  if (on_gpu && (longer > MAX_LONG_SIDE || shorter > MAX_SHORT_SIDE)) {
+    double scale = MIN ((double) MAX_LONG_SIDE / longer, (double) MAX_SHORT_SIDE / shorter);
+    int w = MAX (2, (int) (width * scale) & ~1), h = MAX (2, (int) (height * scale) & ~1);
+    limit = gst_caps_from_string ("video/x-raw(ANY)");
+    gst_caps_set_simple (limit, "width", G_TYPE_INT, w, "height", G_TYPE_INT, h, NULL);
+  } else limit = gst_caps_from_string ("video/x-raw(ANY)");
+  g_object_set (data, "caps", limit, NULL);
+  gst_caps_unref (limit);
+  return GST_PAD_PROBE_OK;
+}
+/* vapostproc scales GPU frames without a download. There is no software fallback: videoscale
+ * on 4K made software-decoded playback slower, not faster. */
+static GstElement *resolution_limiter (void) {
+  GstElement *scale = gst_element_factory_make ("vapostproc", NULL);
+  GstElement *filter = gst_element_factory_make ("capsfilter", NULL);
+  GstElement *bin = gst_bin_new (NULL);
+  if (!scale || !filter || !bin) {
+    g_clear_object (&scale); g_clear_object (&filter); g_clear_object (&bin);
+    return NULL;
+  }
+  gst_bin_add_many (GST_BIN (bin), scale, filter, NULL);
+  if (!gst_element_link (scale, filter)) { gst_object_unref (bin); return NULL; }
+  GstPad *sink = gst_element_get_static_pad (scale, "sink");
+  GstPad *src = gst_element_get_static_pad (filter, "src");
+  gst_pad_add_probe (sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, limit_resolution, filter, NULL);
+  gst_element_add_pad (bin, gst_ghost_pad_new ("sink", sink));
+  gst_element_add_pad (bin, gst_ghost_pad_new ("src", src));
+  gst_object_unref (sink);
+  gst_object_unref (src);
+  return bin;
+}
+
+/* Size of the frames the sink really receives, after the 1080p limit (not the source size). */
+void monogram_video_frame_size (GtkMediaStream *stream, int *width, int *height) {
+  MonogramVideo *self = (MonogramVideo *) stream;
+  *width = gdk_paintable_get_intrinsic_width (self->paintable);
+  *height = gdk_paintable_get_intrinsic_height (self->paintable);
+}
+
 GtkMediaStream *monogram_video_new (const char *uri, GtkWidget **controls, GtkWidget **replay) {
   MonogramVideo *self = g_object_new (monogram_video_get_type (), NULL);
-  self->video = g_object_ref_sink (clapper_gtk_video_new ());
-  self->player = g_object_ref (clapper_gtk_av_get_player (CLAPPER_GTK_AV (self->video)));
+  /* The picture renders the stream; this owner must never render another video. */
+  self->controls = g_object_ref_sink (clapper_gtk_audio_new ());
+  self->player = g_object_ref (clapper_gtk_av_get_player (CLAPPER_GTK_AV (self->controls)));
   clapper_player_set_autoplay (self->player, FALSE);
-  clapper_gtk_video_set_fade_delay (CLAPPER_GTK_VIDEO (self->video), 3000);
+  /* Audio is the public controls-only AV container; restore its video streams. */
+  clapper_player_set_video_enabled (self->player, TRUE);
+  clapper_player_set_subtitles_enabled (self->player, TRUE);
   GtkWidget *simple = clapper_gtk_simple_controls_new ();
   gtk_widget_set_valign (simple, GTK_ALIGN_END);
-  clapper_gtk_video_add_overlay (CLAPPER_GTK_VIDEO (self->video), simple);
-  gtk_widget_add_css_class (self->video, "galeria-video");
+  clapper_gtk_simple_controls_set_fullscreenable (CLAPPER_GTK_SIMPLE_CONTROLS (simple), FALSE);
+  clapper_gtk_audio_set_child (CLAPPER_GTK_AUDIO (self->controls), simple);
+  gtk_widget_add_css_class (self->controls, "galeria-video");
   self->replay = g_object_ref_sink (gtk_button_new_with_label ("Replay"));
   gtk_widget_set_halign (self->replay, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->replay, GTK_ALIGN_CENTER);
@@ -288,8 +350,18 @@ GtkMediaStream *monogram_video_new (const char *uri, GtkWidget **controls, GtkWi
     gst_object_ref_sink(sink);
     /* Its GTK paintable must be created on this UI thread, before preroll. */
     g_object_get(sink,"paintable",&self->paintable,NULL);
+    /* NULL->READY makes the sink call back into this UI thread and wait. Done later, from a
+     * streaming thread while playbin holds its lock, that deadlocks with Clapper's UI-thread
+     * notify handler, which reads playbin's video-sink under the same lock. Do it here instead. */
+    gst_element_set_state(sink,GST_STATE_READY);
     clapper_player_set_video_sink(self->player,sink);
     gst_object_unref(sink);
+    GstElement *limiter = resolution_limiter ();
+    if (limiter) {
+      gst_object_ref_sink (limiter);
+      clapper_player_set_video_filter (self->player, limiter);
+      gst_object_unref (limiter);
+    }
   }
   if (!self->paintable) {
     g_object_unref (self);
@@ -310,7 +382,7 @@ GtkMediaStream *monogram_video_new (const char *uri, GtkWidget **controls, GtkWi
   g_object_unref (item);
   /* Preroll off-thread in Clapper's own player thread; UI feedback stays immediate. */
   clapper_player_pause (self->player);
-  *controls = self->video;
+  *controls = self->controls;
   *replay = self->replay;
   return GTK_MEDIA_STREAM (self);
 }

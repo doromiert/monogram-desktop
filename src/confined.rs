@@ -212,10 +212,20 @@ mod tests {
 
     #[test]
     fn descriptors_above_stdio_are_marked_close_on_exec_except_the_one_kept() {
+        use std::os::fd::AsRawFd;
         // Run the same routine in a forked child so this process is untouched, and report back.
-        let plain = unsafe { libc::open(c"/etc/hostname".as_ptr(), libc::O_RDONLY) };
-        let kept = unsafe { libc::open(c"/etc/hostname".as_ptr(), libc::O_RDONLY) };
-        assert!(plain > 2 && kept > 2);
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let fixture_fd = || {
+            // Nix need not provide /etc/hostname or keep every stdio descriptor open.
+            // F_DUPFD starts above stdio and deliberately clears CLOEXEC for the test.
+            let fd = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, 3) };
+            assert!(fd >= 3, "could not allocate fixture descriptor: {}", std::io::Error::last_os_error());
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+            fd
+        };
+        let plain = fixture_fd();
+        let kept = fixture_fd();
+        drop(source);
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         match unsafe { libc::fork() } {

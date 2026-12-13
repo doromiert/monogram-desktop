@@ -38,6 +38,13 @@ impl Engine {
         plain: &Element,
         recipients: &BTreeMap<String, BTreeMap<u32, Bundle>>,
     ) -> Result<Element> {
+        self.encrypt_sessions(plain, &recipients.iter().map(|(peer, devices)|
+            (peer.clone(), devices.iter().map(|(id,bundle)|(*id,Some(bundle.clone()))).collect())).collect())
+    }
+    pub(crate) fn encrypt_sessions(
+        &mut self, plain: &Element,
+        recipients: &BTreeMap<String,BTreeMap<u32,Option<Bundle>>>,
+    ) -> Result<Element> {
         let (from, to) = payload::routing(plain)?;
         if from != self.store.owner
             || plain.attr("type") == Some("groupchat")
@@ -68,7 +75,8 @@ impl Engine {
                     if peer == &from && *id == local {
                         return Err(Error::Invalid("self device target"));
                     }
-                    device::session(tx, local, peer, *id, bundle)?;
+                    if let Some(bundle)=bundle { device::session(tx,local,peer,*id,bundle)?; }
+                    else if !device::session_ready(tx,peer,*id)? {return Err(Error::TrustRequired); }
                     let (kex, ciphertext) =
                         native::encrypt(tx, local, peer, *id, &sealed.material)?;
                     keys.append_child(key_xml(*id, kex, &ciphertext));
@@ -307,4 +315,27 @@ fn parse(message: &Element, owner: &str, device: u32) -> Result<Envelope> {
         key: selected.ok_or(Error::Invalid("not addressed to this device"))?,
         ciphertext,
     })
+}
+
+#[cfg(test)]
+mod fast_session_tests {
+    use super::*;
+    #[test]
+    fn warm_classic_session_needs_no_bundle_and_rechecks_blocking() {
+        let owner="owner@fixture.invalid"; let peer="peer@fixture.invalid";
+        let mut a=Store::open(None,owner,101,MasterKey::new([1;32])).unwrap();
+        let mut b=Store::open(None,peer,202,MasterKey::new([2;32])).unwrap();
+        device::prepare(&mut a,1).unwrap();
+        let bundle=device::prepare(&mut b,1).unwrap();
+        device::observe(&mut a,peer,202,&bundle,false).unwrap();
+        let keys=BTreeMap::from([(peer.into(),BTreeMap::from([(202,bundle.identity)]))]);
+        device::decide(&mut a,&keys,true).unwrap();
+        let mut engine=Engine::new(a,1).unwrap();
+        let plain:Element=format!("<message xmlns='jabber:client' from='{owner}' to='{peer}' type='chat'><body>caption</body></message>").parse().unwrap();
+        engine.encrypt(&plain,&BTreeMap::from([(peer.into(),BTreeMap::from([(202,bundle)]))])).unwrap();
+        let sessions=BTreeMap::from([(peer.into(),BTreeMap::from([(202,None)]))]);
+        assert!(engine.encrypt_sessions(&plain,&sessions).unwrap().get_child("encrypted",NS).is_some());
+        device::decide(&mut engine.store,&keys,false).unwrap();
+        assert!(matches!(engine.encrypt_sessions(&plain,&sessions),Err(Error::TrustRequired)));
+    }
 }

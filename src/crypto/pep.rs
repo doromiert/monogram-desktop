@@ -96,6 +96,30 @@ fn form(form_type: &str, fields: &[(&str, &str)]) -> Element {
     }
     form
 }
+/// Only direct live PEP notifications can update recipient metadata.
+pub(crate) fn notification<'a>(root: &'a Element, node: &str) -> Option<(&'a str, &'a Element)> {
+    const EVENT: &str="http://jabber.org/protocol/pubsub#event";
+    if !root.is("message","jabber:client") || !matches!(root.attr("type"),None|Some("normal"|"headline"))
+        || root.get_child("delay","urn:xmpp:delay").is_some() {return None}
+    let peer=root.attr("from")?;
+    if crate::protocol::bare(peer).ok().as_deref()!=Some(peer) {return None}
+    let mut events=root.children().filter(|child|child.is("event",EVENT));
+    let event=events.next()?;
+    if events.next().is_some() || event.children().count()!=1 {return None}
+    let update=event.children().next()?;
+    (update.ns()==EVENT && update.attr("node")==Some(node)).then_some((peer,update))
+}
+pub(crate) fn device_list_event(root: &Element, node: &str) -> Option<(String,Option<Element>)> {
+    const EVENT: &str="http://jabber.org/protocol/pubsub#event";
+    let (peer,update)=notification(root,node)?;
+    if matches!(update.name(),"delete"|"purge") {return Some((peer.into(),None))}
+    if update.name()!="items" || update.children().count()!=1 {return None}
+    let item=update.children().next()?;
+    if item.ns()!=EVENT || item.attr("id")!=Some("current") {return None}
+    if item.name()=="retract" {return Some((peer.into(),None))}
+    if item.name()!="item" || item.children().count()!=1 {return None}
+    Some((peer.into(),item.children().next().cloned()))
+}
 impl Pep {
     pub fn new(requests: iq::Client, owner: &str, device: u32) -> super::Result<Self> {
         address(owner, device)?;

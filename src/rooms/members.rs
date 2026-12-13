@@ -94,6 +94,22 @@ struct Identities {
     snapshot: Option<MemberSnapshot>,
 }
 impl Registry {
+    pub fn member_removal_targets(&self, room: &str, address: &str) -> Result<Vec<Participant>> {
+        let state=self.rooms.get(room).filter(|state|!state.invalid).ok_or(Error::NotJoined)?;
+        let actor=state.roster.values().find(|person|person.own).ok_or(Error::Forbidden)?;
+        if !matches!(actor.affiliation.as_str(),"owner"|"admin") {return Err(Error::Forbidden);}
+        Ok(state.roster.values().filter(|person|!person.own && person.jid.as_deref()==Some(address)).cloned().collect())
+    }
+    pub fn kick_target(&self, room: &str, selected: &Participant) -> Result<Participant> {
+        let state = self.rooms.get(room).filter(|state| !state.invalid).ok_or(Error::NotJoined)?;
+        let actor = state.roster.values().find(|person| person.own).ok_or(Error::Forbidden)?;
+        if actor.role != "moderator" && !matches!(actor.affiliation.as_str(), "owner" | "admin") {
+            return Err(Error::Forbidden);
+        }
+        let current = state.roster.get(&format!("{room}/{}", selected.nick)).ok_or(Error::Invalid)?;
+        if current.own || current != selected { return Err(Error::Invalid); }
+        Ok(current.clone())
+    }
     pub fn revision(&self, room: &str) -> Option<u64> {
         self.rooms
             .get(room)
@@ -395,6 +411,20 @@ pub async fn fetch(iq: &iq::Client, room: &str) -> Result<MemberSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn membership_removal_requires_current_admin_and_allows_offline_targets() {
+        let room="room@conference.example.org";
+        let mut registry=Registry::default();
+        let own=Participant { own:true, affiliation:"owner".into(), nick:"own".into(), jid:Some("owner@example.org".into()), role:"moderator".into(), show:String::new(), hats:vec![] };
+        let mut state=Identities::default();state.roster.insert(format!("{room}/own"),own);
+        registry.rooms.insert(room.into(),state);
+        assert!(registry.member_removal_targets(room,"offline@example.org").unwrap().is_empty());
+        let state=registry.rooms.get_mut(room).unwrap();
+        state.roster.values_mut().next().unwrap().affiliation="member".into();
+        assert_eq!(registry.member_removal_targets(room,"offline@example.org"),Err(Error::Forbidden));
+        registry.rooms.get_mut(room).unwrap().invalid=true;
+        assert_eq!(registry.member_removal_targets(room,"offline@example.org"),Err(Error::NotJoined));
+    }
     fn occupant_presence(room: &str, nick: &str, extra: &str, kind: &str, user: &str) -> (Element, Element) {
         let xml: Element = format!(
             "<presence xmlns='jabber:client' from='{room}/{nick}'{kind}>{extra}<x xmlns='http://jabber.org/protocol/muc#user'>{user}</x></presence>"

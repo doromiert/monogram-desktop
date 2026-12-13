@@ -2590,6 +2590,7 @@ dependencies = [
  "qrcode",
  "quircs",
  "rand 0.9.4",
+ "regex",
  "reqwest",
  "rusqlite",
  "sasl",

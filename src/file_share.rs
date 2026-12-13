@@ -298,7 +298,10 @@ impl Attachment {
         self.mime.starts_with("video/") || self.video_extension()
     }
     pub fn video_extension(&self) -> bool {
-        self.name.rsplit_once('.').is_some_and(|(_, extension)| {
+        Self::video_name(&self.name)
+    }
+    pub(crate) fn video_name(name: &str) -> bool {
+        name.rsplit_once('.').is_some_and(|(_, extension)| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
                 "mp4" | "m4v" | "webm" | "mkv" | "mov" | "ogv"
@@ -309,19 +312,26 @@ impl Attachment {
         self.sticker || self.mime.starts_with("image/") || self.image_extension()
     }
     pub fn image_extension(&self) -> bool {
-        self.name.rsplit_once('.').is_some_and(|(_, ext)| {
+        Self::image_name(&self.name)
+    }
+    pub(crate) fn image_name(name: &str) -> bool {
+        name.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "avif" | "gif" | "heic" | "jpeg" | "jpg" | "png" | "webp"
             )
         })
     }
+    /// A GIF picture or animation sent as a file (not a sticker).
+    pub fn gif_candidate(&self) -> bool {
+        !self.sticker && (self.mime == "image/gif" || self.name.to_ascii_lowercase().ends_with(".gif"))
+    }
     pub fn image_label(&self) -> &'static str {
         if self.video_candidate() {
             "Video"
         } else if self.sticker {
             "Sticker"
-        } else if self.mime == "image/gif" || self.name.to_ascii_lowercase().ends_with(".gif") {
+        } else if self.gif_candidate() {
             "GIF"
         } else {
             "Image"
@@ -331,6 +341,11 @@ impl Attachment {
         Link::parse(&self.wire_url)
     }
     pub fn key(&self) -> String {
+        if let (true, Some(size), Some(hash)) = (self.sticker, self.size, self.hashes.get("sha-256").filter(|hash| hash.len() == 32)) {
+            let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            return openssl::sha::sha256(format!("sticker-sha256\n{size}\n{hash}").as_bytes())
+                .iter().map(|b| format!("{b:02x}")).collect();
+        }
         let mut value = format!("{}\n{:?}", self.wire_url, self.size);
         for (algorithm, hash) in &self.hashes {
             value.push_str(&format!("\n{algorithm}:{}", STANDARD.encode(hash)));

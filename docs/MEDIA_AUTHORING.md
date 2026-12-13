@@ -148,7 +148,7 @@ geometry is rounded to even values. Trims apply to the source timeline and must 
    cannot be drawn fails the edit instead of saving an unmarked picture. Tested without a display
    (geometry, limits, JSON, pixel painting of every shape), in the real sandbox (pixels for every
    shape, and with crop plus rotation) and in the dialog (drags, undo, saved file).
-4. Video trim and compression with progress and cancel off the main thread.
+4. Compression and metadata removal for sending run off the main thread in the `send-probe` and `send` helper modes (see [media send modes spec](superpowers/specs/2026-12-10-media-send-modes-design.md)). Video trim with progress and cancel remains to do.
 5. Albums. **Composer done:** several files can be chosen at once, each card shows its number in
    the send order with "Send earlier" and "Send later" buttons (hidden for a single file, disabled
    at either end, so the order can be changed from the keyboard), and one caption covers the set.
@@ -161,3 +161,23 @@ geometry is rounded to even values. Trims apply to the source timeline and must 
    hold a list of attachments. Doing that, and a grid to show it, is the remaining work, with the
    same behaviour needed in mobile.
 6. ~~Camera capture through the desktop camera portal.~~ Done for photos: see [CAMERA.md](CAMERA.md). Video capture and choosing between cameras remain.
+
+## Video viewer controls regression
+
+The viewer renders the shared stream paintable once. Its controls use
+`ClapperGtkAudio` as a controls-only AV container, with video streams explicitly
+enabled. Mounting `ClapperGtkVideo` here creates a second video viewport inside
+the bottom toolbar. The viewer owns fading and its separate fullscreen action.
+
+Compile the focused native check in the development shell:
+
+```sh
+cc -o /tmp/monogram-video-controls tests/video_controls_native.c $(pkg-config --cflags --libs clapper-gtk-0.0 gtk4)
+```
+
+Run it on a private GTK display with temporary HOME/XDG directories, passing
+absolute paths to `tests/fixtures/audio/video-only.webm`, `tests/fixtures/hdr/pq.mp4`
+and `tests/fixtures/hdr/hlg.mp4`. It checks decoded frames, a compact controls bar
+without another video widget, and the play/pause/seek actions. SDR, HDR10 and HLG
+passed with Clapper 0.10.0, GTK 4.22.4 and GStreamer 1.28.7; toolbar height was 44px.
+This headless check does not establish physical HDR output or fullscreen transitions.

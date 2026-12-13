@@ -4,6 +4,7 @@ use crate::{
     iq::{Client, Kind},
 };
 use gtk::{gio, prelude::*};
+use futures_util::FutureExt;
 use openssl::{
     hash::{Hasher, MessageDigest},
     symm::{Cipher, Crypter, Mode},
@@ -46,6 +47,7 @@ pub struct Job {
     pub source: gio::Cancellable,
     pub phase: Mutex<Phase>,
     pub diagnostic: Mutex<Option<String>>,
+    pub(crate) providers: Arc<ProviderCache>,
 }
 impl Default for Job {
     fn default() -> Self {
@@ -54,6 +56,7 @@ impl Default for Job {
             source: gio::Cancellable::new(),
             phase: Mutex::new(Phase::Discovering),
             diagnostic: Mutex::new(None),
+            providers: Arc::default(),
         }
     }
 }
@@ -70,9 +73,48 @@ impl Job {
         }
     }
 }
+#[derive(Clone)]
 struct Provider {
     jid: String,
     limit: u64,
+}
+#[derive(Default)]
+pub(crate) struct ProviderCache {
+    current: Mutex<Option<(String, ProviderDiscovery)>>,
+}
+type ProviderDiscovery = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(tokio::time::Instant, Provider)>>>;
+impl ProviderCache {
+    async fn get(&self, iq: &Client, owner: &str) -> Result<Provider> {
+        let discovery = {
+            let mut current = self.current.lock().unwrap();
+            let reusable = current.as_ref().is_some_and(|(account, discovery)| {
+                account == owner && match discovery.peek() {
+                    Some(result) => result.as_ref().is_ok_and(|(at, _)| at.elapsed() < Duration::from_secs(60)),
+                    // The cache alone must not keep a cancelled, unpolled request reusable.
+                    None => discovery.strong_count().is_some_and(|count| count > 1),
+                }
+            });
+            if !reusable {
+                let (iq, account) = (iq.clone(), owner.to_string());
+                let discovery = async move {
+                    let provider = discover(&iq, &account).await?;
+                    Ok((tokio::time::Instant::now(), provider))
+                }.boxed().shared();
+                *current = Some((owner.into(), discovery));
+            }
+            current.as_ref().unwrap().1.clone()
+        };
+        // Share the same failure too, so an outage cannot serialize concurrent 45s lookups.
+        tokio::time::timeout(Duration::from_secs(45), discovery)
+            .await.map_err(|_| "Upload discovery timed out")?
+            .map(|(_, provider)| provider)
+    }
+    fn invalidate(&self, owner: &str) {
+        let mut current = self.current.lock().unwrap();
+        if current.as_ref().is_some_and(|(account, _)| account == owner) {
+            *current = None;
+        }
+    }
 }
 fn value(field: &Element) -> Option<String> {
     let values: Vec<_> = field.children().filter(|e| e.is("value", DATA)).collect();
@@ -140,8 +182,8 @@ async fn discover(iq: &Client, owner: &str) -> Result<Provider> {
         .to_string();
     let search = async {
         let (own, items) = tokio::join!(
-            iq.request(&domain, Kind::Get, crate::protocol::el("query", INFO)),
-            iq.request(&domain, Kind::Get, crate::protocol::el("query", ITEMS))
+            iq.request_on_main_loop(&domain, Kind::Get, crate::protocol::el("query", INFO)),
+            iq.request_on_main_loop(&domain, Kind::Get, crate::protocol::el("query", ITEMS))
         );
         let mut candidates = vec![];
         if let Ok(Some(root)) = own {
@@ -172,7 +214,7 @@ async fn discover(iq: &Client, owner: &str) -> Result<Provider> {
         }
         let replies = futures_util::future::join_all(
             jids.iter()
-                .map(|jid| iq.request(jid, Kind::Get, crate::protocol::el("query", INFO))),
+                .map(|jid| iq.request_on_main_loop(jid, Kind::Get, crate::protocol::el("query", INFO))),
         )
         .await;
         for (jid, reply) in jids.iter().zip(replies) {
@@ -187,9 +229,9 @@ async fn discover(iq: &Client, owner: &str) -> Result<Provider> {
             .max_by_key(|p| p.limit)
             .ok_or("No HTTP upload service available")
     };
-    tokio::time::timeout(Duration::from_secs(45), search)
-        .await
-        .map_err(|_| "Upload discovery timed out")?
+    // Shared discovery may outlive its first worker runtime. Only each subscriber
+    // owns a Tokio deadline; these IQ waits also retain the session actor's expiry.
+    search.await
 }
 struct Slot {
     put: Url,
@@ -274,7 +316,7 @@ pub struct Prepared {
     pub size: u64,
     pub hash: Vec<u8>,
 }
-fn name(value: &str) -> String {
+pub(crate) fn name(value: &str) -> String {
     let mut units = 0;
     let text: String = value
         .chars()
@@ -700,6 +742,45 @@ where
     Err("HTTPS upload failed")
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedSticker { scope: String, file: Attachment }
+static STICKER_CACHE: Mutex<()> = Mutex::new(());
+fn sticker_cache_path(owner: &str) -> Result<PathBuf> {
+    Ok(crate::downloads::account_root(owner)?.join("sticker-uploads.json"))
+}
+fn read_sticker_uploads(path: &Path) -> Vec<CachedSticker> {
+    let Ok(metadata) = fs::symlink_metadata(path) else { return Vec::new() };
+    if !metadata.file_type().is_file() || metadata.len() > 512 * 1024 { return Vec::new() }
+    fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Vec<CachedSticker>>(&bytes).ok())
+        .filter(|entries| entries.len() <= 256).unwrap_or_default()
+}
+fn sticker_upload(path: &Path, scope: &str, hash: &[u8], size: u64, encrypted: bool) -> Option<Attachment> {
+    let _guard = STICKER_CACHE.lock().ok()?;
+    read_sticker_uploads(path).into_iter().find(|entry| entry.scope == scope && entry.file.sticker
+        && entry.file.size == Some(size) && entry.file.hashes.get("sha-256").is_some_and(|value| value == hash)
+        && entry.file.valid_outgoing(encrypted)).map(|entry| entry.file)
+}
+fn remember_sticker_upload(path: &Path, scope: String, file: Attachment) -> std::io::Result<()> {
+    let Ok(_guard) = STICKER_CACHE.lock() else { return Ok(()) };
+    let mut entries = read_sticker_uploads(path);
+    entries.retain(|entry| entry.scope != scope || entry.file.hashes != file.hashes);
+    entries.insert(0, CachedSticker { scope, file }); entries.truncate(256);
+    let encoded = serde_json::to_vec(&entries)?;
+    if encoded.len() > 512 * 1024 { return Ok(()) }
+    let temporary = Partial(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
+    let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary.0)?;
+    output.write_all(&encoded)?; output.sync_all()?; drop(output);
+    fs::rename(&temporary.0, path)
+}
+async fn sticker_upload_present(client: &reqwest::Client, file: &Attachment, encrypted: bool) -> bool {
+    let Some(size) = file.size else { return false };
+    let Some(link) = crate::file_share::Link::parse(&file.wire_url) else { return false };
+    let Ok(response) = client.head(link.url.clone()).timeout(Duration::from_secs(2)).header("Accept-Encoding", "identity").send().await else { return false };
+    response.status() == reqwest::StatusCode::OK && response.headers().get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok())
+        == size.checked_add(if encrypted {16} else {0})
+}
+
 pub struct Uploaded {
     pub attachment: Attachment,
     pub snapshot: PathBuf,
@@ -707,6 +788,7 @@ pub struct Uploaded {
 pub async fn run(
     iq: &Client,
     owner: &str,
+    peer: &str,
     id: &str,
     draft: &Draft,
     mode: crate::encryption_policy::Mode,
@@ -718,13 +800,26 @@ pub async fn run(
         crate::encryption_policy::Mode::Omemo2 | crate::encryption_policy::Mode::Pq
     );
     job.check()?;
-    let provider = discover(iq, owner).await?;
+    let provider = job.providers.get(iq, owner).await?;
     job.check()?;
     let limit = provider
         .limit
         .saturating_sub(if encrypted { 16 } else { 0 })
         .min(MAX);
     let prepared = prepare(snapshot_path(owner, id)?, draft, limit, &job)?;
+    let client = crate::downloads::https_client_builder()
+        .build()
+        .map_err(|_| "HTTPS unavailable")?;
+    let cache_scope: String = openssl::sha::sha256(format!("{peer}\n{encrypted}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let cache_path = draft.sticker.then(|| sticker_cache_path(owner).ok()).flatten();
+    if let Some(path) = &cache_path {
+        if let Some(mut attachment) = sticker_upload(path, &cache_scope, &prepared.hash, prepared.size, encrypted) {
+            if sticker_upload_present(&client, &attachment, encrypted).await {
+                job.check()?; attachment.name = prepared.name; attachment.mime = prepared.mime;
+                return Ok(Uploaded { attachment, snapshot: prepared.path });
+            }
+        }
+    }
     let filename = if opaque {
         format!("{}.bin", uuid::Uuid::new_v4())
     } else {
@@ -755,9 +850,6 @@ pub async fn run(
     if wire.size != wire_size {
         return Err("Upload size mismatch");
     }
-    let client = crate::downloads::https_client_builder()
-        .build()
-        .map_err(|_| "HTTPS unavailable")?;
     let slot = put_with_slots(
         &client,
         mime,
@@ -788,7 +880,14 @@ pub async fn run(
             }
         },
     )
-    .await?;
+    .await;
+    let slot = match slot {
+        Ok(slot) => slot,
+        Err(error) => {
+            job.providers.invalidate(owner);
+            return Err(error);
+        }
+    };
     let wire_url = if encrypted {
         let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
         format!("aesgcm{}#{hex}", &slot.get.as_str()[5..])
@@ -809,6 +908,7 @@ pub async fn run(
     if !attachment.valid_outgoing(encrypted) {
         return Err("Invalid uploaded attachment");
     }
+    if let Some(path) = cache_path { let _ = remember_sticker_upload(&path, cache_scope, attachment.clone()); }
     Ok(Uploaded {
         attachment,
         snapshot: prepared.path,
@@ -835,6 +935,156 @@ mod tests {
     }
     fn xml(text: &str) -> Element {
         text.parse().unwrap()
+    }
+    #[test]
+    fn repeated_provider_discovery_roundtrips() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let online = Arc::new(AtomicBool::new(true));
+            let available = online.clone();
+            let seen = requests.clone();
+            let server = tokio::spawn(async move {
+                while let Some(crate::protocol::Command::Iq { to, payload, reply, .. }) = rx.recv().await {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    let online = available.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if !online.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(crate::iq::Error::Closed));
+                            return;
+                        }
+                        let response = if payload.ns() == ITEMS {
+                            xml(&format!("<query xmlns='{ITEMS}'><item jid='upload.example.org'/></query>"))
+                        } else if to == "upload.example.org" {
+                            xml(&format!("<query xmlns='{INFO}'><feature var='{NS}'/><x xmlns='{DATA}' type='result'><field var='FORM_TYPE'><value>{NS}</value></field><field var='max-file-size'><value>1048576</value></field></x></query>"))
+                        } else { xml(&format!("<query xmlns='{INFO}'/>")) };
+                        let _ = reply.send(Ok(Some(response)));
+                    });
+                }
+            });
+            let iq = Client::new(tx);
+            let start = tokio::time::Instant::now();
+            for _ in 0..4 {
+                let provider = discover(&iq, "alice@example.org").await.unwrap();
+                assert_eq!(provider.jid, "upload.example.org");
+                assert_eq!(provider.limit, 1048576);
+            }
+            let elapsed = start.elapsed();
+            eprintln!("Repeated discovery baseline: {} IQs, {} ms at100ms simulated RTT", requests.load(Ordering::Relaxed), elapsed.as_millis());
+            assert_eq!(requests.load(Ordering::Relaxed), 12);
+            assert!(elapsed >= Duration::from_millis(800) && elapsed < Duration::from_millis(850));
+            let cache = ProviderCache::default();
+            let start = tokio::time::Instant::now();
+            for _ in 0..4 {
+                assert_eq!(cache.get(&iq, "alice@example.org").await.unwrap().limit, 1048576);
+            }
+            let cached_elapsed = start.elapsed();
+            assert_eq!(requests.load(Ordering::Relaxed), 15, "successive uploads reuse one discovery");
+            assert!(cached_elapsed < Duration::from_millis(250));
+            let start = tokio::time::Instant::now();
+            cache.get(&iq, "alice@example.org").await.unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO, "a warm upload does not wait for metadata IQs");
+            assert_eq!(requests.load(Ordering::Relaxed), 15);
+            eprintln!("Shared discovery: 3 IQs, {} ms cold /0 ms warm at100ms simulated RTT", cached_elapsed.as_millis());
+            tokio::time::advance(Duration::from_secs(60)).await;
+            cache.get(&iq, "alice@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 18, "expired capabilities refresh");
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 21, "accounts never share capabilities");
+            cache.invalidate("alice@example.org");
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 21, "a departing account cannot invalidate another");
+            cache.invalidate("other@example.org");
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 24, "transfer failures invalidate cached discovery");
+            cache.invalidate("other@example.org");
+            online.store(false, Ordering::Release);
+            let (a, b, c, d) = tokio::join!(
+                cache.get(&iq, "other@example.org"), cache.get(&iq, "other@example.org"),
+                cache.get(&iq, "other@example.org"), cache.get(&iq, "other@example.org"),
+            );
+            assert!([a, b, c, d].into_iter().all(|result| result.is_err()));
+            assert_eq!(requests.load(Ordering::Relaxed), 26);
+            online.store(true, Ordering::Release);
+            cache.get(&iq, "other@example.org").await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 29, "failed discovery is never cached");
+            let concurrent = ProviderCache::default();
+            let (a, b, c, d) = tokio::join!(
+                concurrent.get(&iq, "alice@example.org"), concurrent.get(&iq, "alice@example.org"),
+                concurrent.get(&iq, "alice@example.org"), concurrent.get(&iq, "alice@example.org"),
+            );
+            for result in [a, b, c, d] { assert_eq!(result.unwrap().limit, 1048576); }
+            assert_eq!(requests.load(Ordering::Relaxed), 32, "concurrent uploads coalesce discovery");
+            let abandoned = futures_util::future::pending::<Result<(tokio::time::Instant, Provider)>>().boxed().shared();
+            *cache.current.lock().unwrap() = Some(("alice@example.org".into(), abandoned));
+            tokio::time::timeout(Duration::from_secs(1), cache.get(&iq, "alice@example.org"))
+                .await.expect("cancelled discovery must not trap the next upload").unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 35);
+            server.abort();
+        });
+    }
+    #[test]
+    fn cancelling_first_upload_runtime_keeps_shared_discovery_alive() {
+        let cache = Arc::new(ProviderCache::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let iq = Client::new(tx);
+        let (cancel_first, cancelled) = tokio::sync::oneshot::channel();
+        let (first_cache, first_iq) = (cache.clone(), iq.clone());
+        let first = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = cancelled => (),
+                    _ = first_cache.get(&first_iq, "alice@example.org") => panic!("fixture discovery completed too early"),
+                }
+            });
+        });
+        let request = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::protocol::Command>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(command) = rx.try_recv() { return Some(command); }
+                if std::time::Instant::now() >= deadline { return None; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let initial = [request(&mut rx).unwrap(), request(&mut rx).unwrap()];
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (cancel_second, stop_second) = tokio::sync::oneshot::channel();
+        let second = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let lookup = cache.get(&iq, "alice@example.org");
+                tokio::pin!(lookup);
+                assert!(futures_util::poll!(&mut lookup).is_pending());
+                ready_tx.send(()).unwrap();
+                let result = tokio::select! {
+                    result = lookup => result.map(|provider| provider.jid),
+                    _ = stop_second => Err("fixture cancelled"),
+                };
+                let _ = done_tx.send(result);
+            });
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_first.send(()).unwrap();
+        first.join().unwrap();
+        for command in initial {
+            let crate::protocol::Command::Iq { payload, reply, .. } = command else { panic!("expected IQ") };
+            let response = if payload.ns() == ITEMS {
+                xml(&format!("<query xmlns='{ITEMS}'><item jid='upload.example.org'/></query>"))
+            } else { xml(&format!("<query xmlns='{INFO}'/>")) };
+            let _ = reply.send(Ok(Some(response)));
+        }
+        if let Some(crate::protocol::Command::Iq { reply, .. }) = request(&mut rx) {
+            let _ = reply.send(Ok(Some(xml(&format!("<query xmlns='{INFO}'><feature var='{NS}'/></query>")))));
+        }
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = cancel_second.send(());
+        assert!(second.join().is_ok(), "surviving upload must not poll a shut-down timer driver");
+        assert_eq!(result.unwrap().unwrap(), "upload.example.org");
     }
     struct Https {
         url: String,
@@ -919,9 +1169,13 @@ mod tests {
                     workers.push(std::thread::spawn(move||{
                         let Ok(mut socket)=tls.accept(socket) else{return;};let mut header=Vec::new();let mut byte=[0];
                         while header.len()<16384 && !header.ends_with(b"\r\n\r\n"){if socket.read(&mut byte).ok()!=Some(1){return;}header.push(byte[0]);}
-                        let header=String::from_utf8(header).unwrap();let length=header.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length:").map(|v|v.trim().parse::<usize>().unwrap())).unwrap();if header.starts_with("PUT /slow-body "){std::thread::sleep(Duration::from_millis(250));}let mut body=vec![0;length];if socket.read_exact(&mut body).is_err(){return;}
+                        let header=String::from_utf8(header).unwrap();let length=header.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length:").map(|v|v.trim().parse::<usize>().unwrap())).unwrap_or(0);if header.starts_with("PUT /slow-body "){std::thread::sleep(Duration::from_millis(250));}let mut body=vec![0;length];if socket.read_exact(&mut body).is_err(){return;}
                         let attempt={let mut requests=seen.lock().unwrap();requests.push((header.clone(),body));requests.len()};
-                        if header.starts_with("PUT /reject "){let _=write!(socket,"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
+                        if header.starts_with("HEAD ") {
+                            let (status,length)=if header.starts_with("HEAD /present "){("200 OK",19)}else if header.starts_with("HEAD /wrong "){("200 OK",3)}else{("404 Not Found",0)};
+                            let _=write!(socket,"HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+                        }
+                        else if header.starts_with("PUT /reject "){let _=write!(socket,"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
                         else if header.starts_with("PUT /conflict-0 "){let _=write!(socket,"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
                         else if header.starts_with("PUT /slow-body ") || header.starts_with("PUT /conflict-1 ") || header.starts_with("PUT /recover-") && attempt==2 {let _=write!(socket,"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
                         else {while !stopped.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(2));}}
@@ -1356,5 +1610,38 @@ mod tests {
         let mut stopped = input(&path, b"short", None);
         stopped.job.stop();
         assert_eq!(stopped.next().unwrap_err(), "Upload cancelled");
+    }
+    #[test]
+    fn sticker_upload_cache_is_private_scoped_and_hash_bound() {
+        let root = std::env::temp_dir().join(format!("monogram-sticker-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap(); let _cleanup = Directory(root.clone());
+        let path = root.join("cache.json");
+        let mut file = Attachment::bare(&format!("aesgcm://files.example.org/a#{}", "a".repeat(88))).unwrap();
+        file.name = "sticker.webp".into(); file.mime = "image/webp".into(); file.size = Some(3); file.sticker = true;
+        file.hashes.insert("sha-256".into(), vec![1;32]);
+        remember_sticker_upload(&path, "bob-encrypted".into(), file.clone()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(sticker_upload(&path,"bob-encrypted",&[1;32],3,true).unwrap().wire_url,file.wire_url);
+        assert!(sticker_upload(&path,"carol-encrypted",&[1;32],3,true).is_none());
+        assert!(sticker_upload(&path,"bob-encrypted",&[2;32],3,true).is_none());
+        assert!(sticker_upload(&path,"bob-encrypted",&[1;32],3,false).is_none());
+        assert!(sticker_upload(&path,"bob-encrypted",&[1;32],4,true).is_none());
+        let mut second = file.clone(); second.wire_url = format!("aesgcm://other.example.org/b#{}", "b".repeat(88));
+        assert_eq!(file.key(),second.key());second.hashes.insert("sha-256".into(),vec![2;32]);assert_ne!(file.key(),second.key());
+        fs::write(&path,b"invalid-cache").unwrap();assert!(sticker_upload(&path,"bob-encrypted",&[1;32],3,true).is_none());
+    }
+    #[test]
+    fn sticker_reuse_probe_checks_encrypted_length_without_get_or_put() {
+        let https=Https::new();let client=https.client();
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            for (path,expected) in [("present",true),("missing",false),("wrong",false)] {
+                let mut file=Attachment::bare(&format!("aesgcm{}/{path}#{}", &https.url[5..],"a".repeat(88))).unwrap();
+                file.size=Some(3);
+                assert_eq!(sticker_upload_present(&client,&file,true).await,expected);
+            }
+        });
+        let requests=https.requests.lock().unwrap();assert_eq!(requests.len(),3);
+        assert!(requests.iter().all(|(header,body)|header.starts_with("HEAD ") && !header.contains('#') && body.is_empty()));
     }
 }

@@ -249,6 +249,10 @@ impl AudioPlayer {
         let convert = gst::ElementFactory::make("audioconvert").build().ok()?;
         let resample = gst::ElementFactory::make("audioresample").build().ok()?;
         let sink = gst::ElementFactory::make(self.0.sink).build().ok()?;
+        identify_audio_output(&sink);
+        if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
+            bin.connect_deep_element_added(|_, _, element| identify_audio_output(element));
+        }
         if self.0.sink == "fakesink" {
             sink.set_property("sync", true);
         }
@@ -256,6 +260,16 @@ impl AudioPlayer {
         pipeline.add_many([source.upcast_ref::<gst::Element>(), &convert, &resample, &sink]).ok()?;
         gst::Element::link_many([source.upcast_ref::<gst::Element>(), &convert, &resample, &sink]).ok()?;
         Some((pipeline, source))
+    }
+}
+
+fn identify_audio_output(element: &gst::Element) {
+    if element.find_property("stream-properties").is_some_and(|property| property.value_type() == gst::Structure::static_type()) {
+        let mut properties = element.property::<Option<gst::Structure>>("stream-properties")
+            .unwrap_or_else(|| gst::Structure::new_empty("properties"));
+        // Keep the sound server from restoring a muted inline preview's app-name state.
+        properties.set("application.id", "com.negzero.MonogramDesktop");
+        element.set_property("stream-properties", properties);
     }
 }
 
@@ -327,6 +341,62 @@ mod tests {
     fn player(name: &str, container: Container, duration: u64) -> AudioPlayer {
         // `fakesink` stands in for the sound card: same clock, no device.
         AudioPlayer::with_sink(fixture(name), container, duration, "fakesink")
+    }
+
+    #[test]
+    #[ignore = "requires tests/audio_output_fixture.py (private PipeWire/Pulse server)"]
+    fn voice_output_does_not_inherit_preview_mute_but_keeps_user_audio_mute() {
+        use serde_json::Value;
+        use std::process::Command;
+        assert_eq!(std::env::var("MONOGRAM_AUDIO_OUTPUT_FIXTURE").as_deref(), Ok("1"));
+        assert!(std::env::var("PULSE_SERVER").unwrap().starts_with("unix:/tmp/monogram-audio-output-"));
+        let pactl = std::env::var("MONOGRAM_TEST_PACTL").unwrap();
+        gst::init().unwrap();
+        glib::set_application_name("MonogramAudioRestoreTest");
+        let streams = || -> Vec<Value> {
+            let result = Command::new(&pactl).args(["--format=json", "list", "sink-inputs"]).output().unwrap();
+            assert!(result.status.success());
+            serde_json::from_slice::<Vec<Value>>(&result.stdout).unwrap().into_iter()
+                .filter(|stream| stream["properties"]["application.process.id"].as_str() == Some(&std::process::id().to_string())).collect()
+        };
+        let preview = gst::parse::launch("audiotestsrc is-live=true wave=silence ! pulsesink mute=true").unwrap();
+        preview.set_state(gst::State::Playing).unwrap();
+        assert!(wait(Duration::from_secs(5), || streams().iter().any(|stream| stream["mute"] == true)));
+        wait(Duration::from_millis(500), || false);
+        preview.set_state(gst::State::Null).unwrap();
+        assert!(wait(Duration::from_secs(5), || streams().is_empty()));
+
+        let old_output = gst::parse::launch("audiotestsrc is-live=true wave=silence ! pulsesink").unwrap();
+        old_output.set_state(gst::State::Playing).unwrap();
+        assert!(wait(Duration::from_secs(5), || streams().iter().any(|stream| stream["mute"] == true)),
+            "the old app-name output reproduces the inherited mute");
+        old_output.set_state(gst::State::Null).unwrap();
+        assert!(wait(Duration::from_secs(5), || streams().is_empty()));
+
+        let player = AudioPlayer::new(fixture("voice.ogg"), Container::Ogg, 1000);
+        let start = || {
+            let began = Instant::now();
+            let (pipeline, source) = player.pipeline().unwrap();
+            assert!(began.elapsed() < Duration::from_millis(400));
+            pipeline.set_state(gst::State::Playing).unwrap();
+            source.push_buffer(gst::Buffer::from_slice(vec![0u8; PCM_BYTES_PER_MS as usize * 1000])).unwrap();
+            assert!(wait(Duration::from_secs(5), || !streams().is_empty()));
+            wait(Duration::from_millis(500), || false);
+            (pipeline, source)
+        };
+        let (pipeline, _source) = start();
+        let stream = streams().pop().unwrap();
+        assert_eq!(stream["mute"], false, "a muted preview must not mute voice/audio playback");
+        assert_eq!(stream["properties"]["application.id"], "com.negzero.MonogramDesktop");
+        let result = Command::new(&pactl).args(["set-sink-input-mute", &stream["index"].to_string(), "1"]).status().unwrap();
+        assert!(result.success());
+        assert!(wait(Duration::from_secs(5), || streams().iter().all(|stream| stream["mute"] == true)));
+        wait(Duration::from_millis(500), || false);
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(wait(Duration::from_secs(5), || streams().is_empty()));
+        let (pipeline, _source) = start();
+        assert_eq!(streams()[0]["mute"], true, "an explicit system-mixer mute for audio must remain effective");
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     #[test]

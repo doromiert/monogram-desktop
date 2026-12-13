@@ -13,6 +13,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::FileTypeExt;
 use tokio::sync::mpsc;
 
 /// What a stream tells the interface.
@@ -78,10 +79,40 @@ fn require(source: &Source, has: impl Fn(&str) -> bool) -> Result<(), String> {
     }
 }
 
+// Bad portal descriptors can leave pipewiresrc waiting synchronously for its native timeout.
+// Inspect a duplicate and poll without reading: the plugin must receive every protocol byte.
+fn validate_connection(fd: &OwnedFd) -> Result<(), String> {
+    let unavailable = || "The camera connection is no longer available".to_string();
+    let file = std::fs::File::from(fd.try_clone().map_err(|_| unavailable())?);
+    if !file.metadata().map_err(|_| unavailable())?.file_type().is_socket() {
+        return Err(unavailable());
+    }
+    let mut probe = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // Signals can interrupt a probe; that alone does not mean a valid socket disappeared.
+    for _ in 0..3 {
+        // The descriptor stays owned throughout this zero-time, non-consuming probe.
+        if unsafe { libc::poll(&mut probe, 1, 0) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(unavailable());
+        }
+        return if probe.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            Err(unavailable())
+        } else {
+            Ok(())
+        };
+    }
+    Ok(())
+}
+
 impl Stream {
     /// Start streaming. Events arrive on the returned receiver; events are posted by the thread
     /// default main context of the caller (it must be iterated for errors to be seen).
     pub fn start(source: Source) -> Result<(Self, mpsc::Receiver<Event>), String> {
+        if let Source::PipeWire(fd) = &source {
+            validate_connection(fd)?;
+        }
         gst::init().map_err(|error| error.to_string())?;
         require(&source, |name| gst::ElementFactory::find(name).is_some())?;
         let text = description(&source);
@@ -306,23 +337,28 @@ mod tests {
 
     #[test]
     fn a_descriptor_that_is_not_a_pipewire_connection_never_produces_pictures() {
-        if gst::init().is_err() || gst::ElementFactory::find("pipewiresrc").is_none() {
-            eprintln!("skipped: the PipeWire GStreamer plugin is not installed");
-            return;
-        }
-        with_loop(|context| {
+        with_loop(|_| {
             // /dev/null is not a PipeWire socket. This also proves no camera is opened: the
             // descriptor is all the source has.
             let null = std::fs::File::open("/dev/null").unwrap();
-            let started = Stream::start(Source::PipeWire(OwnedFd::from(null)));
-            if let Ok((_stream, mut events)) = started {
-                let seen = collect(context, &mut events, Duration::from_secs(4), |seen| {
-                    seen.iter().any(|e| matches!(e, Event::Failed(_) | Event::Ended))
-                });
-                assert!(frames(&seen).is_empty(), "no picture from a non-connection");
-                assert!(seen.iter().any(|e| matches!(e, Event::Failed(_) | Event::Ended)), "it reports failure: {seen:?}");
-            }
+            let began = Instant::now();
+            assert!(Stream::start(Source::PipeWire(OwnedFd::from(null))).is_err(), "a non-connection must fail without producing pictures");
+            assert!(began.elapsed() < Duration::from_millis(400), "invalid camera descriptor blocked for {:?}", began.elapsed());
         });
+    }
+
+    #[test]
+    fn an_open_camera_socket_passes_validation_without_consuming_protocol_bytes() {
+        use std::io::{Read, Write};
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = OwnedFd::from(reader);
+        validate_connection(&fd).unwrap();
+        writer.write_all(b"protocol").unwrap();
+        validate_connection(&fd).unwrap();
+        let mut reader = std::os::unix::net::UnixStream::from(fd);
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"protocol");
     }
 
     #[test]
@@ -354,27 +390,22 @@ mod tests {
     }
 
     #[test]
-    fn the_portal_descriptor_is_closed_when_the_stream_is() {
-        if !available() {
-            return;
-        }
+    fn a_closed_camera_connection_fails_promptly_and_releases_its_descriptor() {
         let (kept, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(peer);
         let raw = kept.as_raw_fd();
+        let path = format!("/proc/self/fd/{raw}");
+        let identity = std::fs::read_link(&path).unwrap();
         let owned = OwnedFd::from(kept);
-        let probe = || unsafe { libc::fcntl(raw, libc::F_GETFD) } != -1;
+        // Another parallel test may reuse the number after close; compare the socket itself.
+        let probe = || std::fs::read_link(&path).ok().as_ref() == Some(&identity);
         assert!(probe());
-        // A source built from a description never owns the descriptor, so use the real kind:
-        // the stream takes it, and closing the stream closes it.
-        if gst::ElementFactory::find("pipewiresrc").is_some() {
-            with_loop(|_| {
-                if let Ok((stream, _events)) = Stream::start(Source::PipeWire(owned)) {
-                    assert!(probe(), "held while the stream lives");
-                    drop(stream);
-                    assert!(!probe(), "closed with the stream");
-                }
-            });
-        }
+        with_loop(|_| {
+            let began = Instant::now();
+            assert!(Stream::start(Source::PipeWire(owned)).is_err(), "a closed camera connection must fail");
+            assert!(began.elapsed() < Duration::from_millis(400), "closed camera connection blocked for {:?}", began.elapsed());
+            assert!(!probe(), "the descriptor is released when startup fails");
+        });
     }
 
     #[test]

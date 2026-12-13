@@ -91,7 +91,7 @@ fn main() {
         match pkg_config::Config::new().cargo_metadata(false).atleast_version("1.4").probe("libuhdr") {
             Ok(library) => Some(library),
             Err(error) => {
-                println!("cargo:warning=building without HDR still images: libultrahdr 1.4 not found ({error})");
+                println!("cargo:warning=building without HDR still images: libultrahdr 1.4 not found ({error}; pass --no-default-features to silence this warning)");
                 None
             }
         }

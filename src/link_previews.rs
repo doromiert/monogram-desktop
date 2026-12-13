@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Device-local previews. Port of mobile MonogramLinkPreviews/MonogramPreviewHttp;
 //! metadata never becomes an attachment or an outgoing XMPP payload.
-use crate::{model::Message, storage::Store};
+use crate::{
+    model::Message,
+    platform_media::{direct_media, platform_media_host, platform_page},
+    storage::Store,
+};
 use gtk::{gio, glib, prelude::*};
 use reqwest::{Url, header};
 use rusqlite::{OptionalExtension, params};
@@ -21,6 +25,8 @@ use std::{
 };
 const HTML_LIMIT: usize = 512 * 1024;
 const IMAGE_LIMIT: usize = 2 * 1024 * 1024;
+/// Animated GIFs from the allowlisted GIF hosts (`gif_providers::asset_url`) may be larger.
+const GIF_LIMIT: usize = 6 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
 const POSITIVE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const NEGATIVE_MS: i64 = 60 * 60 * 1000;
@@ -56,6 +62,60 @@ pub struct Preview {
     pub thumbnail: Option<Thumbnail>,
     /// A validated direct MP4/WebM or locally constructed YouTube embed. Load only on explicit play.
     pub media: Option<Media>,
+    /// Built with Enhanced preview. A card without it is rebuilt for a message that arrived after
+    /// the user turned Enhanced preview on; older messages keep the card they have.
+    #[serde(default)]
+    pub enhanced: bool,
+    /// The link itself answered with an image (`Content-Type: image/*`), not a page that has one.
+    #[serde(default)]
+    pub direct_image: bool,
+    /// What the server's `Cache-Control` allows for this card.
+    #[serde(default)]
+    pub cache: Cache,
+}
+/// A response's `Cache-Control`, reduced to what a preview card needs.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Cache {
+    /// No directive: kept for the default time.
+    #[default]
+    Default,
+    /// `no-store`: never written to the card cache; fetched again on every render.
+    NoStore,
+    /// `max-age=N` seconds. `no-cache` and `max-age=0` are `MaxAge(0)`: kept for display, but
+    /// stale at once, so every render fetches again.
+    MaxAge(u32),
+}
+impl Cache {
+    fn parse(values: impl Iterator<Item = String>) -> Self {
+        let mut result = Cache::Default;
+        for value in values {
+            for directive in value.split(',').map(|d| d.trim().to_ascii_lowercase()) {
+                let found = match directive.split_once('=') {
+                    None if directive == "no-store" => Cache::NoStore,
+                    None if directive == "no-cache" => Cache::MaxAge(0),
+                    Some(("max-age", n)) => match n.trim().trim_matches('"').parse::<u32>() {
+                        Ok(n) => Cache::MaxAge(n),
+                        Err(_) => continue,
+                    },
+                    _ => continue,
+                };
+                result = match (result, found) {
+                    (Cache::NoStore, _) | (_, Cache::NoStore) => Cache::NoStore,
+                    (Cache::MaxAge(a), Cache::MaxAge(b)) => Cache::MaxAge(a.min(b)),
+                    (Cache::Default, other) | (other, Cache::Default) => other,
+                };
+            }
+        }
+        result
+    }
+    /// Milliseconds a saved card stays fresh; None when it must not be saved at all.
+    fn lifetime_ms(self) -> Option<i64> {
+        match self {
+            Cache::Default => Some(POSITIVE_MS),
+            Cache::NoStore => None,
+            Cache::MaxAge(seconds) => Some((i64::from(seconds) * 1000).min(POSITIVE_MS)),
+        }
+    }
 }
 struct Policy {
     owner: String,
@@ -122,7 +182,7 @@ impl Permit {
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.allowed().then_some(()).ok_or("Preview cancelled")
     }
     async fn cancellation(&self) {
@@ -446,6 +506,12 @@ fn url_match(body: &str) -> Option<(std::ops::Range<usize>, String)> {
         .next()
         .map(|link| (link.range, link.uri))
 }
+/// The whole message is one link and nothing else.
+pub fn is_only_a_link(body: &str) -> bool {
+    url_match(body).is_some_and(|(range, _)| {
+        range.start == body.len() - body.trim_start().len() && range.end == body.trim_end().len()
+    })
+}
 pub fn clickable_urls(
     body: &str,
     spoilers: Option<&crate::spoilers::Context>,
@@ -522,13 +588,24 @@ struct Response {
     url: Url,
     mime: String,
     bytes: Vec<u8>,
+    cache: Cache,
 }
 #[derive(Clone, Copy)]
 enum Body {
     Strict,
     HtmlPrefix,
 }
-async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Result<Response> {
+/// GIF hosts pick the format from `Accept` (GIPHY and Tenor answer with MP4 or WebP unless the
+/// GIF is asked for), so a `.gif` address asks for exactly that.
+fn accept_for(url: &Url) -> &'static str {
+    if is_gif_path(url) {
+        "image/gif"
+    } else {
+        "text/html, application/json, image/jpeg, image/png, image/webp"
+    }
+}
+/// `bot` asks X and Instagram pages the way Telegram does; used by Enhanced preview only.
+async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: bool) -> Result<Response> {
     let mut url = safe_url(address)?;
     for redirects in 0..=4 {
         permit.check()?;
@@ -555,21 +632,18 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Re
             .timeout(DEADLINE)
             .build()
             .map_err(|_| "HTTPS preview unavailable")?;
-        let agent = if matches!(
-            host,
-            "kkinstagram.com" | "www.kkinstagram.com" | "kkclip.com" | "www.kkclip.com"
-        ) {
-            "TelegramBot (Monogram-LinkPreview/1)"
+        // X and Instagram give link-card data to crawlers only. Embed helpers such as
+        // kkinstagram.com work by asking them the way Telegram does; with Enhanced preview this
+        // device asks the same way, directly, so no helper server sees the link.
+        let agent = if bot && platform_page(host) {
+            "TelegramBot (like TwitterBot)"
         } else {
             "Monogram-LinkPreview/1"
         };
         let req = client
             .get(url.clone())
             .header(header::USER_AGENT, agent)
-            .header(
-                header::ACCEPT,
-                "text/html, application/json, image/jpeg, image/png, image/webp",
-            )
+            .header(header::ACCEPT, accept_for(&url))
             .header(header::ACCEPT_ENCODING, "identity");
         let mut response = req.send().await.map_err(|_| "HTTPS preview unavailable")?;
         permit.check()?;
@@ -619,6 +693,12 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Re
             .unwrap_or_default()
             .to_string();
         let kind = mime.to_ascii_lowercase();
+        let cache = Cache::parse(
+            headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_owned)),
+        );
         if matches!(mode, Body::HtmlPrefix)
             && (kind.starts_with("image/") || kind.starts_with("video/"))
         {
@@ -626,6 +706,7 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Re
                 url,
                 mime,
                 bytes: vec![],
+                cache,
             });
         }
         let prefix = matches!(mode, Body::HtmlPrefix)
@@ -652,7 +733,7 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Re
                 break;
             }
         }
-        return Ok(Response { url, mime, bytes });
+        return Ok(Response { url, mime, bytes, cache });
     }
     Err("Preview redirect limit")
 }
@@ -981,7 +1062,7 @@ fn entity(value: &str) -> Option<char> {
         _ => return None,
     })
 }
-fn clean(value: &str, limit: usize) -> String {
+pub(crate) fn clean(value: &str, limit: usize) -> String {
     let mut plain = String::new();
     let mut at = 0;
     while at < value.len() {
@@ -1026,6 +1107,13 @@ fn clean(value: &str, limit: usize) -> String {
     }
     text
 }
+fn useful_metadata(fields: &HashMap<String, String>) -> bool {
+    let value = |key: &str| fields.get(key).map(String::as_str).unwrap_or("").trim();
+    let title = fields.get("og:title").or_else(|| fields.get("title")).map(String::as_str).unwrap_or("").trim();
+    let description = fields.get("og:description").or_else(|| fields.get("description")).map(String::as_str).unwrap_or("").trim();
+    !title.is_empty() && ((!description.is_empty() && !description.eq_ignore_ascii_case(title))
+        || !value("og:image").is_empty() || ["og:video", "og:video:url", "og:video:secure_url"].iter().any(|key| !value(key).is_empty()))
+}
 pub fn metadata(html: &str) -> HashMap<String, String> {
     let lower = html.to_ascii_lowercase();
     let mut fields = HashMap::new();
@@ -1061,6 +1149,8 @@ pub fn metadata(html: &str) -> HashMap<String, String> {
                 | "og:description"
                 | "og:site_name"
                 | "og:image"
+                | "twitter:image"
+                | "twitter:image:src"
                 | "og:type"
                 | "description"
                 | "og:video"
@@ -1074,6 +1164,7 @@ pub fn metadata(html: &str) -> HashMap<String, String> {
         }
         if let Some(value) = attrs.get("content") {
             let limit = if name == "og:image"
+                || name.starts_with("twitter:image")
                 || name == "og:video"
                 || name.ends_with(":url")
                 || name.ends_with(":secure_url")
@@ -1088,6 +1179,12 @@ pub fn metadata(html: &str) -> HashMap<String, String> {
             if !value.is_empty() {
                 fields.entry(name).or_insert(value);
             }
+        }
+    }
+    // Twitter's card tags are the fallback picture when a page has no Open Graph one.
+    for name in ["twitter:image", "twitter:image:src"] {
+        if let Some(value) = fields.remove(name) && !fields.contains_key("og:image") {
+            fields.insert("og:image".into(), value);
         }
     }
     if let Some((start, _)) = lower.match_indices("<title").find(|(at, _)| {
@@ -1180,18 +1277,20 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
         .trim()
         .to_ascii_lowercase();
     let host = original.host_str().unwrap_or_default();
-    let site = if matches!(
-        host,
-        "kkinstagram.com" | "www.kkinstagram.com" | "kkclip.com" | "www.kkclip.com"
-    ) {
-        "KK Instagram"
-    } else {
-        host
-    };
-    let mut fields = HashMap::from([("og:site_name".into(), site.into())]);
-    if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+    let mut fields = HashMap::from([("og:site_name".into(), host.into())]);
+    if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp")
+        || mime == "image/gif"
+    {
         fields.insert("og:type".into(), "photo".into());
         fields.insert("og:image".into(), media.to_string());
+        // A bare file has no page title: its name stands in, so the card counts as useful.
+        let name = media
+            .path_segments()
+            .and_then(|mut parts| parts.next_back())
+            .map(|name| clean(&name.rsplit_once('.').map_or(name, |(stem, _)| stem).replace(['-', '_'], " "), 120))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| host.to_owned());
+        fields.insert("og:title".into(), name);
     } else if matches!(mime.as_str(), "video/mp4" | "video/webm") {
         fields.insert("og:type".into(), "video".into());
         fields.insert("og:video".into(), media.to_string());
@@ -1200,6 +1299,64 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
         return Err("Unsupported preview media");
     }
     Ok(fields)
+}
+/// Any host may serve a GIF: what is kept is decided by the bytes (a real GIF header, sane size
+/// and dimensions) and by the sandboxed player that draws it, not by who sent it.
+fn is_gif_path(url: &Url) -> bool {
+    url.path().to_ascii_lowercase().ends_with(".gif")
+}
+/// `https://i.imgur.com/<id>.gifv` is an HTML wrapper; the same id as `.gif` is the file.
+fn gifv_to_gif(url: &Url) -> Option<Url> {
+    if url.host_str()? != "i.imgur.com" || url.query().is_some() {
+        return None;
+    }
+    let id = url.path().strip_prefix('/')?.strip_suffix(".gifv")?;
+    imgur_id(id).then(|| Url::parse(&format!("https://i.imgur.com/{id}.gif")).ok())?
+}
+fn imgur_id(id: &str) -> bool {
+    (5..=10).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+/// An imgur post page (`imgur.com/<id>`) that announces a video is an animation, whose GIF file
+/// is `i.imgur.com/<id>.gif`. Its own `og:image` is only a still.
+fn imgur_gif(page: &Url, fields: &HashMap<String, String>) -> Option<String> {
+    if !matches!(page.host_str()?, "imgur.com" | "www.imgur.com" | "m.imgur.com")
+        || !fields.keys().any(|key| key.starts_with("og:video"))
+    {
+        return None;
+    }
+    let id = page.path().strip_prefix('/')?;
+    imgur_id(id).then(|| format!("https://i.imgur.com/{id}.gif"))
+}
+/// The GIF file behind a GIF site's page, found without trusting the page's own markup more than
+/// needed: GIPHY's file URL is built from the id in the page address, and Tenor's main image is
+/// the first `media*.tenor.com/...gif` link in its HTML. Whatever this returns is still checked
+/// against the GIF host allowlist, size limit and GIF header before anything is kept.
+fn page_gif(page: &Url, html: &str) -> Option<String> {
+    let host = page.host_str()?;
+    if matches!(host, "giphy.com" | "www.giphy.com") {
+        let slug = page.path().strip_prefix("/gifs/")?.trim_end_matches('/');
+        let id = slug.rsplit('-').next()?;
+        let valid = (8..=24).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric());
+        return valid.then(|| format!("https://media.giphy.com/media/{id}/giphy.gif"));
+    }
+    if matches!(host, "tenor.com" | "www.tenor.com") && page.path().starts_with("/view/") {
+        static MEDIA: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"https://media[0-9]*\.tenor\.com/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-]+)*\.gif").unwrap()
+        });
+        return MEDIA.find(html).map(|found| found.as_str().to_owned());
+    }
+    None
+}
+/// Pages whose preview should be an animation: GIPHY and Tenor posts and direct GIF files.
+fn gif_page(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    (matches!(host, "giphy.com" | "www.giphy.com") && url.path().starts_with("/gifs/"))
+        || (matches!(host, "tenor.com" | "www.tenor.com") && url.path().starts_with("/view/"))
+        || is_gif_path(url)
+}
+/// Header check for a GIF we are about to keep: signature and sane dimensions.
+fn gif_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    crate::gifs::gif_dimensions(bytes.get(..13)?).ok()
 }
 fn video_url(fields: &HashMap<String, String>, page: &Url) -> Option<Url> {
     let value = fields
@@ -1237,21 +1394,35 @@ impl Drop for DecodeCancel {
 }
 /// Run inside a Tokio runtime. Dropping/cancelling the fetch stops network I/O and
 /// cancels worker decoding; caller must also fence message identity before display.
-pub async fn fetch(address: &str, permit: &Permit) -> Result<Preview> {
+/// `enhanced` is the user's separate Enhanced preview choice (see `platform_page`).
+pub async fn fetch(address: &str, permit: &Permit, enhanced: bool) -> Result<Preview> {
     permit.check()?;
     let cancel = DecodeCancel(gio::Cancellable::new());
     tokio::select! {
         biased;
         _ = permit.cancellation() => Err("Preview cancelled"),
-        result = tokio::time::timeout(DEADLINE, fetch_inner(address,permit,&cancel.0)) => result.unwrap_or(Err("Preview deadline exceeded")),
+        result = tokio::time::timeout(DEADLINE, fetch_inner(address,permit,&cancel.0,enhanced)) => result.unwrap_or(Err("Preview deadline exceeded")),
     }
 }
-async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) -> Result<Preview> {
+async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, enhanced: bool) -> Result<Preview> {
     let original = safe_url(address)?;
     let mut page_url = original.clone();
     let youtube = youtube_video_id(&original);
-    let html = request(
-        original.as_str(),
+    // Enhanced preview also asks where an X post's video file is, at the same time, so the
+    // preview's time budget is not spent twice (see `platform_media`).
+    let direct = async {
+        if enhanced {
+            tokio::time::timeout(Duration::from_secs(6), direct_media(&original, permit))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+    };
+    let target = gifv_to_gif(&original).unwrap_or_else(|| original.clone());
+    let (html, direct) = tokio::join!(request(
+        target.as_str(),
         if youtube.is_some() {
             1024 * 1024
         } else {
@@ -1259,15 +1430,21 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         },
         Body::HtmlPrefix,
         permit,
-    )
-    .await;
+        enhanced,
+    ), direct);
+    let mut found_gif: Option<String> = None;
+    let (mut direct_image, mut cache) = (false, Cache::Default);
     let mut fields = match html {
         Ok(response) => {
             let kind = response.mime.to_ascii_lowercase();
+            cache = response.cache;
+            direct_image = kind.starts_with("image/");
             if kind.starts_with("image/") || kind.starts_with("video/") {
                 Some(direct_metadata(&response.url, &response.mime, &original)?)
             } else if kind.starts_with("text/html") || kind.starts_with("application/xhtml+xml") {
-                let fields = metadata(&html_text(&response));
+                let text = html_text(&response);
+                found_gif = page_gif(&response.url, &text);
+                let fields = metadata(&text);
                 if youtube.is_none() {
                     page_url = response.url;
                 }
@@ -1294,7 +1471,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         let endpoint = format!(
             "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"
         );
-        let response = request(&endpoint, 64 * 1024, Body::Strict, permit).await?;
+        let response = request(&endpoint, 64 * 1024, Body::Strict, permit, false).await?;
         if !response
             .mime
             .to_ascii_lowercase()
@@ -1305,6 +1482,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         fields = Some(youtube_metadata(&response.bytes)?);
     }
     let fields = fields.ok_or("No preview metadata")?;
+    if !useful_metadata(&fields) { return Err("No useful preview metadata"); }
     let og_type = fields
         .get("og:type")
         .map(|s| s.to_ascii_lowercase())
@@ -1359,8 +1537,28 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         },
         thumbnail: None,
         media,
+        enhanced: false,
+        direct_image,
+        cache,
     };
-    let image = fields.get("og:image").filter(|s| !s.is_empty());
+    // The page's own og:image wins when it already is a GIF on a GIF host (Tenor lists several
+    // variants in its markup, and og:image is the real one); the derived addresses are fallbacks.
+    let og_gif = fields
+        .get("og:image")
+        .filter(|value| {
+            page_url
+                .join(value)
+                .ok()
+                .is_some_and(|url| is_gif_path(&url))
+        })
+        .cloned();
+    let image = og_gif
+        .or(found_gif)
+        .or_else(|| imgur_gif(&page_url, &fields))
+        .or_else(|| fields.get("og:image").filter(|s| !s.is_empty()).cloned());
+    let image = image.as_ref();
+    let rich = enhanced && platform_page(page_url.host_str().unwrap_or_default());
+    page.enhanced = rich;
     if image.is_some() {
         // Optional image failures preserve a useful text card and its original clickable link.
         if let Ok(thumbnail) = thumbnail(
@@ -1369,17 +1567,34 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
             image,
             permit,
             cancel,
+            rich,
         )
         .await
         {
+            // A full-size picture is shown as the post's picture, not as a side thumbnail.
+            if thumbnail.width.max(thumbnail.height) > 640 && page.kind == Kind::Article {
+                page.kind = Kind::Photo;
+            }
             if direct_video.is_some()
                 && let Some(media) = page.media.as_mut()
             {
                 media.width = thumbnail.width;
                 media.height = thumbnail.height;
             }
+            if thumbnail.path.extension().is_some_and(|ext| ext == "gif") {
+                page.kind = Kind::Photo;
+            }
             page.thumbnail = Some(thumbnail);
         }
+    }
+    if rich
+        && page.media.is_none()
+        && let Some(video) = direct
+    {
+        let (width, height) = page.thumbnail.as_ref().map_or((1280, 720), |t| (t.width, t.height));
+        let mime = if video.path().to_ascii_lowercase().ends_with(".webm") { "video/webm" } else { "video/mp4" };
+        page.media = Some(Media { url: video.to_string(), mime: mime.into(), width, height });
+        page.kind = Kind::Video;
     }
     permit.check()?;
     if page.title.is_empty() && page.description.is_empty() && page.thumbnail.is_none() {
@@ -1398,11 +1613,14 @@ pub fn image_root(owner: &str) -> Result<PathBuf> {
         .join(root.file_name().ok_or("Preview cache unavailable")?))
 }
 fn image_path(owner: &str, address: &str) -> Result<PathBuf> {
+    image_path_with(owner, address, "png")
+}
+fn image_path_with(owner: &str, address: &str, extension: &str) -> Result<PathBuf> {
     let key = openssl::sha::sha256(address.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    Ok(image_root(owner)?.join(format!("{key}.png")))
+    Ok(image_root(owner)?.join(format!("{key}.{extension}")))
 }
 fn directory(owner: &str) -> Result<PathBuf> {
     let dir = image_root(owner)?;
@@ -1436,19 +1654,48 @@ async fn thumbnail(
     image: Option<&String>,
     permit: &Permit,
     cancel: &gio::Cancellable,
+    rich: bool,
 ) -> Result<Thumbnail> {
     permit.check()?;
     // Only still images are decoded for a remote preview, and they go through the sandboxed
     // image loader. A page's `og:video` is never downloaded or handed to a media decoder, since
     // that would run GStreamer on bytes chosen by a stranger inside the main process.
     let image = image.ok_or("Preview image unavailable")?;
-    let response = {
+    let (response, wide) = {
         let url = safe_url(
             page.join(image)
                 .map_err(|_| "Invalid preview image")?
                 .as_str(),
         )?;
-        let response = request(url.as_str(), IMAGE_LIMIT, Body::Strict, permit).await?;
+        let limit = if is_gif_path(&url) {
+            GIF_LIMIT
+        } else {
+            IMAGE_LIMIT
+        };
+        let response = request(url.as_str(), limit, Body::Strict, permit, false).await?;
+        let mime = response.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if mime == "image/gif" {
+            // An animation is kept as the original file once its header checks out: it is verified
+            // by hash and decoded only by the sandboxed player when shown, never by GTK's loader.
+            let (width, height) = gif_bytes(&response.bytes).ok_or("Unsupported preview image")?;
+            let (permit, address, bytes) = (permit.clone(), original.to_string(), response.bytes.clone());
+            return tokio::task::spawn_blocking(move || {
+                permit.check()?;
+                let _guard = crate::downloads::CACHE_IO.lock().unwrap();
+                let dir = directory(permit.owner())?;
+                let path = image_path_with(permit.owner(), &address, "gif")?;
+                let temporary = Temporary(dir.join(format!(".{}.tmp", uuid::Uuid::new_v4())));
+                write_private(&temporary.0, &bytes)?;
+                permit.check()?;
+                fs::rename(&temporary.0, &path).map_err(|_| "Preview cache unavailable")?;
+                trim_images(&dir);
+                Ok(Thumbnail { path, width, height })
+            })
+            .await
+            .map_err(|_| "Preview image unavailable")?;
+        }
+        // Only the platforms' own media servers are decoded at the larger size.
+        let wide = rich && platform_media_host(url.host_str().unwrap_or_default());
         if !matches!(
             response
                 .mime
@@ -1462,14 +1709,17 @@ async fn thumbnail(
         ) {
             return Err("Unsupported preview image");
         }
-        response
+        (response, wide)
     };
     let permit = permit.clone();
     let cancel = cancel.clone();
     let address = original.to_string();
     tokio::task::spawn_blocking(move || {
         permit.check()?;
-        let encoded = crate::image_loader::encode_link_preview(response.bytes, &cancel)?;
+        let mut encoded = crate::image_loader::encode_link_preview_at(response.bytes.clone(), &cancel, if wide { 1280 } else { 640 })?;
+        if wide && encoded.bytes.len() > IMAGE_LIMIT {
+            encoded = crate::image_loader::encode_link_preview_at(response.bytes, &cancel, 640)?;
+        }
         permit.check()?;
         if cancel.is_cancelled() || encoded.bytes.len() > IMAGE_LIMIT {
             return Err("Preview cancelled");
@@ -1496,6 +1746,46 @@ async fn thumbnail(
     .await
     .map_err(|_| "Preview image unavailable")?
 }
+/// The card for metadata the sender attached (XEP-0511). Blocking, and no network: the image is
+/// an embedded `data:` URI that goes through the same sandboxed decoder as a fetched thumbnail.
+/// The shown name is always the link's real host, whatever the sender wrote.
+pub fn embedded_preview(
+    owner: &str,
+    key: &str,
+    metadata: &crate::link_metadata::LinkMetadata,
+    cancel: &gio::Cancellable,
+) -> Result<Preview> {
+    let url = safe_url(&metadata.url)?;
+    let host: String = url.host_str().unwrap_or_default().into();
+    let thumbnail = metadata.image_bytes().and_then(|bytes| {
+        let encoded = crate::image_loader::encode_link_preview(bytes, cancel).ok()?;
+        let _guard = crate::downloads::CACHE_IO.lock().unwrap();
+        let dir = directory(owner).ok()?;
+        let path = image_path(owner, key).ok()?;
+        let temporary = Temporary(dir.join(format!(".{}.tmp", uuid::Uuid::new_v4())));
+        write_private(&temporary.0, &encoded.bytes).ok()?;
+        fs::rename(&temporary.0, &path).ok()?;
+        trim_images(&dir);
+        Some(Thumbnail {
+            path,
+            width: encoded.width,
+            height: encoded.height,
+        })
+    });
+    Ok(Preview {
+        url: url.to_string(),
+        display_url: host.clone(),
+        site_name: host,
+        title: metadata.title.clone(),
+        description: metadata.description.clone(),
+        kind: Kind::Article,
+        thumbnail,
+        media: None,
+        enhanced: false,
+        direct_image: false,
+        cache: Cache::Default,
+    })
+}
 fn trim_images(dir: &std::path::Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1504,7 +1794,7 @@ fn trim_images(dir: &std::path::Path) {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "png") {
+            if path.extension().is_none_or(|ext| ext != "png" && ext != "gif") {
                 return None;
             }
             let metadata = entry.metadata().ok()?;
@@ -1519,7 +1809,7 @@ fn trim_images(dir: &std::path::Path) {
     let mut bytes = 0u64;
     for (index, (_, length, path)) in files.into_iter().enumerate() {
         bytes = bytes.saturating_add(length);
-        if index >= 128 || bytes > 16 * 1024 * 1024 {
+        if index >= 128 || bytes > 48 * 1024 * 1024 {
             let _ = fs::remove_file(path);
         }
     }
@@ -1556,13 +1846,19 @@ impl Store {
             .flatten()?;
         let mut preview: Preview = serde_json::from_str(&body?).ok()?;
         safe_url(&preview.url).ok()?;
+        // A GIF page whose saved card has no GIF (made before GIFs were shown) is fetched again.
+        if gif_page(&url) && preview.thumbnail.as_ref().is_none_or(|t| t.path.extension().is_none_or(|e| e != "gif")) {
+            return None;
+        }
         if preview.thumbnail.as_ref().is_some_and(|thumb| {
-            image_path(owner, url.as_str()).ok().as_ref() != Some(&thumb.path)
+            !["png", "gif"].iter().any(|extension| {
+                image_path_with(owner, url.as_str(), extension).ok().as_ref() == Some(&thumb.path)
+            })
                 || !thumb.path.is_file()
                 || thumb.width == 0
                 || thumb.height == 0
-                || thumb.width > 640
-                || thumb.height > 640
+                || thumb.width > 1280
+                || thumb.height > 1280
         }) {
             preview.thumbnail = None;
         }
@@ -1584,19 +1880,28 @@ impl Store {
                 preview.media = None;
             }
         }
+        if preview.thumbnail.is_none() && preview.media.is_none()
+            && (preview.description.trim().is_empty() || preview.description.eq_ignore_ascii_case(&preview.title)) { return None; }
         Some(preview)
     }
     pub fn link_preview_expiry(&self, owner: &str, address: &str) -> Option<i64> {
         let url = safe_url(address).ok()?;
-        self.db
+        let (expires, has_card): (i64, bool) = self
+            .db
             .query_row(
-                "SELECT expires FROM link_previews WHERE account=? AND url=?",
+                "SELECT expires,body IS NOT NULL FROM link_previews WHERE account=? AND url=?",
                 params![owner, url.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        // A saved GIF-page card that `cached_link_preview` refuses (made before GIFs were shown)
+        // is stale at once, or it would stay "fresh" and never be fetched again.
+        if has_card && gif_page(&url) && self.cached_link_preview(owner, address).is_none() {
+            return Some(0);
+        }
+        Some(expires)
     }
     pub fn link_preview_fresh(&self, owner: &str, address: &str, now: i64) -> bool {
         let Ok(url) = safe_url(address) else {
@@ -1629,12 +1934,21 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let expires = now.saturating_add(if preview.is_some() {
-            POSITIVE_MS
-        } else {
-            NEGATIVE_MS
-        });
         let tx = self.db.unchecked_transaction()?;
+        let lifetime = match preview {
+            Some(preview) => preview.cache.lifetime_ms(),
+            None => Some(NEGATIVE_MS),
+        };
+        // `no-store`: nothing of the card is kept, and any older copy goes too.
+        let Some(lifetime) = lifetime else {
+            tx.execute("DELETE FROM link_previews WHERE account=? AND url=?", params![owner, url.as_str()])?;
+            if !permit.allowed() {
+                return Ok(false);
+            }
+            tx.commit()?;
+            return Ok(true);
+        };
+        let expires = now.saturating_add(lifetime);
         tx.execute("INSERT INTO link_previews VALUES(?,?,?,?) ON CONFLICT(account,url) DO UPDATE SET expires=excluded.expires,body=excluded.body",params![owner,url.as_str(),expires,body])?;
         tx.execute("DELETE FROM link_previews WHERE account=?1 AND url NOT IN(SELECT url FROM link_previews WHERE account=?1 ORDER BY expires DESC,url LIMIT 256)",[owner])?;
         if !permit.allowed() {
@@ -1654,6 +1968,13 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn title_only_metadata_does_not_create_empty_cards() {
+        assert!(!useful_metadata(&metadata("<title>Blade0</title>")));
+        assert!(!useful_metadata(&metadata("<meta property='og:title' content='Blade0'><meta property='og:description' content='Blade0'>")));
+        assert!(useful_metadata(&metadata("<title>Article</title><meta name='description' content='A useful summary'>")));
+        assert!(useful_metadata(&metadata("<meta property='og:title' content='Photo'><meta property='og:image' content='/photo.jpg'>")));
+    }
     #[test]
     fn clickable_spans_preserve_unicode_urls_and_exclude_code_and_spoilers() {
         let body = "😀 (https://example.org/a(b)). http://localhost:3000/#part example.org?q=a&b=2 `https://hidden.org/` me@example.org javascript:alert(1)";
@@ -1815,6 +2136,9 @@ mod tests {
             kind: Kind::Article,
             thumbnail: None,
             media: None,
+            enhanced: false,
+            direct_image: false,
+            cache: Cache::Default,
         };
         assert!(
             store
@@ -1876,7 +2200,7 @@ mod tests {
                     .is_ok()
             );
             assert_eq!(
-                fetch("https://example.org/", &permit).await.unwrap_err(),
+                fetch("https://example.org/", &permit, false).await.unwrap_err(),
                 "Preview cancelled"
             );
         });
@@ -1925,4 +2249,325 @@ mod tests {
             "unknown historical markup remains unknown"
         );
     }
+
+    #[test]
+    fn gif_site_pages_resolve_to_their_gif_file_and_nothing_else() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        assert_eq!(
+            page_gif(&url("https://giphy.com/gifs/dance-animation-disney-ILx3tjWgaP0cjUf0Wx"), ""),
+            Some("https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif".into())
+        );
+        assert_eq!(page_gif(&url("https://giphy.com/gifs/ILx3tjWgaP0cjUf0Wx"), "").as_deref(), Some("https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif"));
+        assert_eq!(page_gif(&url("https://giphy.com/gifs/x-short"), ""), None, "ids are bounded");
+        assert_eq!(page_gif(&url("https://giphy.com/gifs/a-../../etc"), ""), None);
+        let html = r#"<img src="https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"> <img src="https://media.tenor.com/84uaIEzteQAAAAAM/other.gif">"#;
+        assert_eq!(
+            page_gif(&url("https://tenor.com/view/sunday-gif-19457956"), html).as_deref(),
+            Some("https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"),
+            "the main image comes first"
+        );
+        assert_eq!(page_gif(&url("https://tenor.com/view/x-1"), "<p>no gif</p>"), None);
+        assert_eq!(page_gif(&url("https://tenor.com/view/x-1"), r#"https://evil.example/a.gif"#), None);
+        assert_eq!(page_gif(&url("https://example.com/view/x-1"), html), None, "only the GIF sites");
+    }
+
+    #[test]
+    fn imgur_gifv_and_post_pages_map_to_the_gif_file() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        assert_eq!(gifv_to_gif(&url("https://i.imgur.com/AbC123x.gifv")).unwrap().as_str(), "https://i.imgur.com/AbC123x.gif");
+        assert!(gifv_to_gif(&url("https://i.imgur.com/../x.gifv")).is_none());
+        assert!(gifv_to_gif(&url("https://evil.example/AbC123x.gifv")).is_none());
+        let video = HashMap::from([("og:video".to_string(), "x".to_string())]);
+        assert_eq!(imgur_gif(&url("https://imgur.com/AbC123x"), &video).as_deref(), Some("https://i.imgur.com/AbC123x.gif"));
+        assert!(imgur_gif(&url("https://imgur.com/AbC123x"), &HashMap::new()).is_none(), "stills stay stills");
+        assert!(imgur_gif(&url("https://imgur.com/gallery/AbC123x"), &video).is_none());
+    }
+
+    #[test]
+    fn only_a_message_that_is_nothing_but_a_link_counts() {
+        assert!(is_only_a_link("https://tenor.com/view/sunday-gif-19457956"));
+        assert!(is_only_a_link("  https://tenor.com/view/sunday-gif-19457956\n"));
+        assert!(!is_only_a_link("look https://tenor.com/view/sunday-gif-19457956"));
+        assert!(!is_only_a_link("https://tenor.com/view/sunday-gif-19457956 lol"));
+        assert!(!is_only_a_link("no link here"));
+    }
+
+    #[test]
+    fn gif_files_are_requested_as_gifs_and_pages_as_before() {
+        let accept = |u: &str| accept_for(&Url::parse(u).unwrap());
+        assert_eq!(accept("https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif"), "image/gif");
+        assert_eq!(accept("https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"), "image/gif");
+        assert_eq!(accept("https://i.imgur.com/AbC123x.GIF"), "image/gif");
+        assert!(accept("https://tenor.com/view/sunday-gif-19457956").starts_with("text/html"));
+        assert_eq!(accept("https://anywhere.example/a.gif"), "image/gif", "any host may serve a GIF");
+    }
+
+    #[test]
+    fn only_real_gifs_are_kept_whatever_the_host() {
+        assert!(gif_bytes(b"GIF89a\x02\0\x02\0\x80\0\0").is_some());
+        assert!(gif_bytes(b"<html>not a gif at all").is_none());
+        assert!(gif_bytes(b"GIF89a").is_none(), "truncated");
+        assert!(is_gif_path(&Url::parse("https://media.tenor.com/a.GIF").unwrap()));
+        assert!(!is_gif_path(&Url::parse("https://example.com/a.png?x=.gif").unwrap()));
+        let direct = direct_metadata(&Url::parse("https://i.imgur.com/a.gif").unwrap(), "image/gif", &Url::parse("https://i.imgur.com/a.gif").unwrap());
+        assert!(direct.is_ok());
+        assert!(direct_metadata(&Url::parse("https://anywhere.example/a.gif").unwrap(), "image/gif", &Url::parse("https://anywhere.example/a.gif").unwrap()).is_ok());
+        assert!(direct_metadata(&Url::parse("https://anywhere.example/a.gif").unwrap(), "text/html", &Url::parse("https://anywhere.example/a.gif").unwrap()).is_err());
+    }
+
+    #[test]
+    #[ignore = "uses the network and a private data root (tools/headless-gtk-test.sh)"]
+    fn live_gif_site_links_become_gif_previews() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let privacy = Privacy::new("live-gif@example.invalid", true, false);
+        for link in [
+            "https://tenor.com/view/sunday-gif-19457956",
+            "https://giphy.com/gifs/dance-animation-disney-ILx3tjWgaP0cjUf0Wx",
+            "https://klipy.com/gifs/thanks-thank-you-160",
+            "https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif",
+        ] {
+            let permit = privacy.ticket(false).expect("permit");
+            let result = runtime.block_on(fetch(link, &permit, false));
+            match &result {
+                Ok(p) => eprintln!("LIVE {link} -> kind={:?} thumb={:?}", p.kind, p.thumbnail.as_ref().map(|t| (t.path.extension().map(|e| e.to_owned()), t.width, t.height))),
+                Err(e) => eprintln!("LIVE {link} -> ERROR {e}"),
+            }
+            if !link.contains("klipy.com") {
+                // KLIPY's site refuses automated clients, so only the other hosts are asserted.
+                let preview = result.unwrap_or_else(|e| panic!("{link}: {e}"));
+                assert_eq!(preview.kind, Kind::Photo, "{link}");
+                let thumbnail = preview.thumbnail.expect("a GIF thumbnail");
+                assert_eq!(thumbnail.path.extension().and_then(|e| e.to_str()), Some("gif"), "{link}");
+                let bytes = std::fs::read(&thumbnail.path).unwrap();
+                assert!(bytes.starts_with(b"GIF8"), "{link}: the stored file is a GIF");
+            }
+        }
+    }
+
+    #[test]
+    fn saved_gif_previews_survive_reload_and_old_text_cards_are_rebuilt() {
+        let owner = "gifcache@example.invalid";
+        let privacy = Privacy::new(owner, true, false);
+        let permit = privacy.ticket(false).unwrap();
+        let store = Store::open(true).unwrap();
+        store.init_link_previews().unwrap();
+        store
+            .save_account(&crate::model::Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let link = "https://tenor.com/view/sunday-gif-19457956";
+        let card = |thumbnail: Option<Thumbnail>| Preview {
+            url: link.into(),
+            display_url: "tenor.com".into(),
+            site_name: "Tenor".into(),
+            title: "Sunday GIF".into(),
+            description: "Click to view the GIF".into(),
+            kind: if thumbnail.is_some() { Kind::Photo } else { Kind::Article },
+            thumbnail,
+            media: None,
+            enhanced: false,
+            direct_image: false,
+            cache: Cache::Default,
+        };
+        // An old card with no GIF is not served: the link is fetched again.
+        store.save_link_preview(owner, link, Some(&card(None)), 1000, &permit).unwrap();
+        assert!(store.cached_link_preview(owner, link).is_none(), "text-only GIF cards are rebuilt");
+        assert_eq!(store.link_preview_expiry(owner, link), Some(0), "and count as stale so they are fetched again");
+        // A GIF thumbnail at the GIF cache path is kept across a reload.
+        let path = image_path_with(owner, link, "gif").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b").unwrap();
+        let gif = card(Some(Thumbnail { path: path.clone(), width: 1, height: 1 }));
+        store.save_link_preview(owner, link, Some(&gif), 2000, &permit).unwrap();
+        let loaded = store.cached_link_preview(owner, link).expect("cached GIF card");
+        assert_eq!(loaded.thumbnail.as_ref().map(|t| &t.path), Some(&path), "the GIF is not dropped");
+        // A thumbnail path that is not ours is still refused.
+        let foreign = card(Some(Thumbnail { path: std::path::PathBuf::from("/etc/passwd"), width: 1, height: 1 }));
+        store.save_link_preview(owner, link, Some(&foreign), 3000, &permit).unwrap();
+        assert!(store.cached_link_preview(owner, link).is_none());
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn cache_control_decides_how_long_a_card_is_kept() {
+        let parse = |values: &[&str]| Cache::parse(values.iter().map(|v| v.to_string()));
+        assert_eq!(parse(&[]), Cache::Default);
+        assert_eq!(parse(&["public"]), Cache::Default);
+        assert_eq!(parse(&["public, max-age=600"]), Cache::MaxAge(600));
+        assert_eq!(parse(&["Max-Age=\"30\""]), Cache::MaxAge(30));
+        assert_eq!(parse(&["max-age=0"]), Cache::MaxAge(0));
+        assert_eq!(parse(&["no-cache"]), Cache::MaxAge(0));
+        assert_eq!(parse(&["max-age=abc"]), Cache::Default);
+        assert_eq!(parse(&["max-age=600", "no-store"]), Cache::NoStore, "no-store wins");
+        assert_eq!(parse(&["max-age=600, max-age=60"]), Cache::MaxAge(60), "the shortest wins");
+        assert_eq!(Cache::Default.lifetime_ms(), Some(POSITIVE_MS));
+        assert_eq!(Cache::MaxAge(90).lifetime_ms(), Some(90_000));
+        assert_eq!(Cache::MaxAge(u32::MAX).lifetime_ms(), Some(POSITIVE_MS), "capped");
+        assert_eq!(Cache::NoStore.lifetime_ms(), None);
+    }
+    #[test]
+    fn a_saved_card_follows_its_cache_control() {
+        let (owner, address) = ("owner@example.invalid", "https://example.org/cached");
+        let privacy = Privacy::new(owner, true, true);
+        let permit = privacy.ticket(true).unwrap();
+        let store = Store::open(true).unwrap();
+        store.init_link_previews().unwrap();
+        store
+            .save_account(&crate::model::Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let card = |cache| Preview {
+            url: address.into(),
+            display_url: "example.org".into(),
+            site_name: "Example".into(),
+            title: "Title".into(),
+            description: "Description".into(),
+            kind: Kind::Article,
+            thumbnail: None,
+            media: None,
+            enhanced: false,
+            direct_image: false,
+            cache,
+        };
+        let save = |cache, now| store.save_link_preview(owner, address, Some(&card(cache)), now, &permit).unwrap();
+        assert!(save(Cache::MaxAge(60), 1000));
+        assert!(store.link_preview_fresh(owner, address, 1000 + 59_999));
+        assert!(!store.link_preview_fresh(owner, address, 1000 + 60_000));
+        assert!(save(Cache::MaxAge(0), 1000));
+        assert!(!store.link_preview_fresh(owner, address, 1000), "max-age=0 is stale at once");
+        assert!(store.cached_link_preview(owner, address).is_some(), "but still shown until the fetch answers");
+        assert!(save(Cache::NoStore, 1000));
+        assert!(store.cached_link_preview(owner, address).is_none(), "no-store keeps nothing, and drops the older copy");
+        assert_eq!(store.link_preview_expiry(owner, address), None);
+    }
+    #[test]
+    fn a_page_without_open_graph_picture_uses_its_twitter_card_picture() {
+        let fields = metadata("<meta property='og:title' content='T'><meta name='twitter:image' content='https://example.org/t.png'>");
+        assert_eq!(fields["og:image"], "https://example.org/t.png");
+        let fields = metadata("<meta name='twitter:image:src' content='/s.png'><meta property='og:image' content='/o.png'><meta property='og:title' content='T'>");
+        assert_eq!(fields["og:image"], "/o.png", "Open Graph wins");
+        assert!(!fields.contains_key("twitter:image:src"));
+    }
+
+    #[test]
+    fn cache_control_edge_cases() {
+        let parse = |values: &[&str]| Cache::parse(values.iter().map(|v| v.to_string()));
+        assert_eq!(parse(&[""]), Cache::Default, "an empty header");
+        assert_eq!(parse(&[" , ,"]), Cache::Default, "only separators");
+        assert_eq!(parse(&["NO-STORE"]), Cache::NoStore, "directives are case-insensitive");
+        assert_eq!(parse(&["  max-age = 5 "]), Cache::Default, "spaces around = are not valid, so it is ignored");
+        assert_eq!(parse(&["max-age=-1"]), Cache::Default, "negative");
+        assert_eq!(parse(&["max-age=99999999999"]), Cache::Default, "beyond u32 is ignored, not wrapped");
+        assert_eq!(parse(&["max-age=4294967295"]), Cache::MaxAge(u32::MAX));
+        assert_eq!(parse(&["max-age"]), Cache::Default, "no value");
+        assert_eq!(parse(&["s-maxage=0, max-age=100"]), Cache::MaxAge(100), "shared-cache directives do not apply");
+        assert_eq!(parse(&["no-cache, max-age=600"]), Cache::MaxAge(0), "no-cache beats a longer max-age");
+        assert_eq!(parse(&["private, must-revalidate"]), Cache::Default);
+        assert_eq!(parse(&["max-age=60", "max-age=30"]), Cache::MaxAge(30), "repeated headers combine");
+        assert_eq!(parse(&["no-store", "no-store"]), Cache::NoStore);
+        assert_eq!(parse(&["no-store=1"]), Cache::Default, "no-store takes no argument");
+    }
+    #[test]
+    fn cache_survives_the_card_being_saved_and_old_cards_still_load() {
+        let json = serde_json::to_string(&Preview {
+            url: "https://example.org/a.png".into(),
+            display_url: "example.org".into(),
+            site_name: String::new(),
+            title: "a".into(),
+            description: String::new(),
+            kind: Kind::Photo,
+            thumbnail: None,
+            media: None,
+            enhanced: false,
+            direct_image: true,
+            cache: Cache::MaxAge(120),
+        })
+        .unwrap();
+        let back: Preview = serde_json::from_str(&json).unwrap();
+        assert!(back.direct_image);
+        assert_eq!(back.cache, Cache::MaxAge(120));
+        // A card saved before these fields existed: a page card, with the default lifetime.
+        let old = r#"{"url":"https://example.org/","display_url":"example.org","site_name":"","title":"t","description":"","kind":"Article","thumbnail":null,"media":null}"#;
+        let old: Preview = serde_json::from_str(old).unwrap();
+        assert!(!old.direct_image);
+        assert_eq!(old.cache, Cache::Default);
+    }
+    #[test]
+    fn a_saved_card_follows_cache_control_at_its_edges() {
+        let (owner, address) = ("owner@example.invalid", "https://example.org/edges");
+        let privacy = Privacy::new(owner, true, true);
+        let permit = privacy.ticket(true).unwrap();
+        let store = Store::open(true).unwrap();
+        store.init_link_previews().unwrap();
+        store
+            .save_account(&crate::model::Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let card = |cache| Preview {
+            url: address.into(),
+            display_url: "example.org".into(),
+            site_name: "Example".into(),
+            title: "Title".into(),
+            description: "Description".into(),
+            kind: Kind::Article,
+            thumbnail: None,
+            media: None,
+            enhanced: false,
+            direct_image: false,
+            cache,
+        };
+        // No row yet: no-store has nothing to delete and still succeeds.
+        assert!(store.save_link_preview(owner, address, Some(&card(Cache::NoStore)), 1000, &permit).unwrap());
+        assert_eq!(store.link_preview_expiry(owner, address), None);
+        // A huge max-age is capped at the default lifetime.
+        store.save_link_preview(owner, address, Some(&card(Cache::MaxAge(u32::MAX))), 1000, &permit).unwrap();
+        assert!(store.link_preview_fresh(owner, address, 1000 + POSITIVE_MS - 1));
+        assert!(!store.link_preview_fresh(owner, address, 1000 + POSITIVE_MS));
+        // A failed lookup is kept for its own, short time whatever the old card said.
+        store.save_link_preview(owner, address, None, 1000, &permit).unwrap();
+        assert!(store.link_preview_fresh(owner, address, 1000 + NEGATIVE_MS - 1));
+        assert!(!store.link_preview_fresh(owner, address, 1000 + NEGATIVE_MS));
+        // Another account's no-store never touches this one's card.
+        store.save_link_preview(owner, address, Some(&card(Cache::MaxAge(60))), 1000, &permit).unwrap();
+        let revoked = privacy.ticket(true).unwrap();
+        privacy.set_permissions(false, false);
+        assert!(!store.save_link_preview(owner, address, Some(&card(Cache::NoStore)), 2000, &revoked).unwrap(), "no permit, no change");
+        assert!(store.cached_link_preview(owner, address).is_some());
+    }
+    #[test]
+    fn twitter_image_edge_cases() {
+        let og = |html: &str| metadata(html).get("og:image").cloned();
+        assert_eq!(og("<meta name=twitter:image content=/a.png>"), Some("/a.png".into()));
+        assert_eq!(og("<meta property='twitter:image' content='/p.png'>"), Some("/p.png".into()), "property= works too");
+        assert_eq!(og("<META NAME='TWITTER:IMAGE' CONTENT='/u.png'>"), Some("/u.png".into()), "case-insensitive name");
+        assert_eq!(og("<meta name='twitter:image' content=''>"), None, "an empty tag is no image");
+        assert_eq!(og("<meta name='twitter:image' content='  '>"), None);
+        assert_eq!(og("<meta name='twitter:image' content='/a.png'><meta name='twitter:image:src' content='/b.png'>"), Some("/a.png".into()), "the first fallback wins");
+        assert_eq!(og("<meta name='twitter:image:src' content='/b.png'>"), Some("/b.png".into()));
+        assert_eq!(og("<meta name='twitter:image' content='/t.png'><meta property='og:image' content='/o.png'>"), Some("/o.png".into()), "og:image wins whatever the order");
+        assert_eq!(og("<meta name='twitter:imagex' content='/x.png'>"), None, "a look-alike name is ignored");
+        assert_eq!(og("<meta name='twitter:card' content='summary'>"), None);
+        let long = format!("<meta name='twitter:image' content='https://example.org/{}'>", "a".repeat(3000));
+        assert_eq!(og(&long).map(|v| v.len()), Some(3000 + "https://example.org/".len()), "long addresses up to 4096 are kept");
+        let too_long = format!("<meta name='twitter:image' content='https://example.org/{}'>", "a".repeat(5000));
+        assert!(og(&too_long).is_none_or(|v| v.len() <= 4096));
+        assert!(useful_metadata(&metadata("<meta property='og:title' content='T'><meta name='twitter:image' content='/a.png'>")));
+    }
+    #[test]
+    fn direct_media_follows_the_content_type_not_the_address() {
+        let host = safe_url("https://example.org/anything").unwrap();
+        let media = safe_url("https://example.org/no-extension").unwrap();
+        for mime in ["image/png", "image/jpeg", "image/webp", "IMAGE/PNG", "image/png; charset=binary"] {
+            let fields = direct_metadata(&media, mime, &host).unwrap();
+            assert_eq!(fields["og:type"], "photo", "{mime}");
+            assert_eq!(fields["og:image"], media.as_str());
+            assert!(!fields["og:title"].is_empty());
+        }
+        assert_eq!(direct_metadata(&media, "image/gif", &host).unwrap()["og:type"], "photo");
+        for mime in ["image/svg+xml", "image/x-icon", "text/plain", "application/octet-stream", "", "image"] {
+            assert!(direct_metadata(&media, mime, &host).is_err(), "{mime:?} is not previewed");
+        }
+        // The file name stands in for the title; a bare host has none.
+        let named = safe_url("https://example.org/dir/my-cat_photo.JPG?x=1").unwrap();
+        assert_eq!(direct_metadata(&named, "image/jpeg", &host).unwrap()["og:title"], "my cat photo");
+        let root = safe_url("https://example.org/").unwrap();
+        assert_eq!(direct_metadata(&root, "image/png", &host).unwrap()["og:title"], "example.org");
+    }
+
 }

@@ -4,8 +4,8 @@
 }) { inherit pkgs; } }:
 let
   src = monogramSrc;
-  # Keep the GPU clip-state fix private to this app until GTK includes it.
-  gtk4Fixed = gtk4.overrideAttrs (old: {
+  # GTK 4.24 replaces the first-node optimization with render-pass clip stacks.
+  gtk4Fixed = if lib.versionAtLeast gtk4.version "4.24" then gtk4 else gtk4.overrideAttrs (old: {
     patches = (old.patches or []) ++ [ ./native/gtk-gpu-clip-restore.patch ];
   });
   fontConfig = makeFontsConf { fontDirectories = [ adwaita-fonts ]; };
@@ -35,8 +35,8 @@ let
   cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
   cargoArtifacts = craneLib.buildDepsOnly ((builtins.removeAttrs commonArgs [ "src" ]) // {
     inherit dummySrc cargoVendorDir;
-    cargoCheckExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview${hdrFeatureArgs}";
-    cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview${hdrFeatureArgs}";
+    cargoCheckExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
+    cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
   });
 in craneLib.buildPackage (commonArgs // {
   # Decoder/sink additions do not invalidate the unchanged Rust dependency build.
@@ -44,7 +44,7 @@ in craneLib.buildPackage (commonArgs // {
   MONOGRAM_MATH_HELPER = "${mathRenderer}/bin/monogram-math-renderer";
   MONOGRAM_BWRAP = "${bubblewrap}/bin/bwrap";
   inherit cargoArtifacts cargoVendorDir;
-  cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview${hdrFeatureArgs}";
+  cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
   passthru = { inherit cargoArtifacts gtk4Fixed mathRenderer; };
   nativeCheckInputs = [ weston dbus prosody openssl python3 gnome-keyring ];
   postCheck = ''
@@ -64,11 +64,14 @@ in craneLib.buildPackage (commonArgs // {
     export MONOGRAM_EPOXY_LIBRARY=${libepoxy}/lib/libepoxy.so.0
     export WAYLAND_DISPLAY=monogram-test GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=none G_DEBUG=fatal-criticals
     export FONTCONFIG_FILE=${fontConfig}
+    export TZDIR=${pkgs.tzdata}/share/zoneinfo
     export GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}/glib-2.0/schemas
-    export XDG_DATA_DIRS=${gtk4}/share/gsettings-schemas/${gtk4.name}:''${XDG_DATA_DIRS:-}
+    export XDG_DATA_DIRS=${glycin-loaders}/share:${pkgs.shared-mime-info}/share:${gtk4}/share/gsettings-schemas/${gtk4.name}:''${XDG_DATA_DIRS:-}
+  '';
+  postCheck = ''
     crypto_test=
     for candidate in target/${stdenv.hostPlatform.rust.rustcTarget}/release/deps/monogram_desktop-*; do
-      if [ -f "$candidate" ] && [ -x "$candidate" ] && "$candidate" --list 2>/dev/null | grep -Fqx 'crypto::lifecycle::tests::isolated_identity_lifecycle: test'; then
+      if [ -f "$candidate" ] && [ -x "$candidate" ] && "$candidate" --list 2>/dev/null | grep -Fx 'crypto::lifecycle::tests::isolated_identity_lifecycle: test' >/dev/null; then
         crypto_test=$candidate
         break
       fi
@@ -97,12 +100,14 @@ in craneLib.buildPackage (commonArgs // {
     mv $out/bin/monogram-sticker-renderer $out/libexec/monogram-sticker-renderer
     mv $out/bin/monogram-media-author $out/libexec/monogram-media-author
     mv $out/bin/monogram-audio-preview $out/libexec/monogram-audio-preview
+    mv $out/bin/monogram-video-preview $out/libexec/monogram-video-preview
     gappsWrapperArgs+=(
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ gtk4Fixed ]}
       --set MONOGRAM_MATH_HELPER ${mathRenderer}/bin/monogram-math-renderer
       --set MONOGRAM_LOTTIE_HELPER $out/libexec/monogram-sticker-renderer
       --set MONOGRAM_MEDIA_AUTHOR_HELPER $out/libexec/monogram-media-author
       --set MONOGRAM_AUDIO_PREVIEW_HELPER $out/libexec/monogram-audio-preview
+      --set MONOGRAM_VIDEO_PREVIEW_HELPER $out/libexec/monogram-video-preview
       --set MONOGRAM_BWRAP ${bubblewrap}/bin/bwrap
       --prefix XDG_DATA_DIRS : $out/share
       --set MONOGRAM_ASSET_DIR $out/share/monogram-desktop
