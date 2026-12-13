@@ -62,6 +62,13 @@ pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
         .build();
     let stage = gtk::Box::new(gtk::Orientation::Vertical, 4);
     stage.set_visible(false);
+    // Media opens in another app, so the card must not offer to play it in place.
+    play.set_visible(!crate::focus_pause::previews_off());
+    let stage_ref = stage.downgrade();
+    play.connect_map(move |button| {
+        let playing = stage_ref.upgrade().is_some_and(|stage| stage.is_visible());
+        button.set_visible(!playing && !crate::focus_pause::previews_off());
+    });
     column.append(&play);
     column.append(&stage);
     let height = (f64::from(STAGE_WIDTH) * f64::from(media.height.max(1)) / f64::from(media.width.max(1)))
