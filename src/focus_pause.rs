@@ -18,6 +18,11 @@ thread_local! {
 }
 
 thread_local! {
+    /// Open viewers (photo/video and story). What a person opened on purpose plays, whatever the
+    /// "previews off" state of the chat behind it.
+    static VIEWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Players the person started by clicking them.
+    static EXPLICIT: RefCell<Vec<glib::WeakRef<gtk::MediaStream>>> = const { RefCell::new(Vec::new()) };
     static BLURRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PREVIEWS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -34,7 +39,7 @@ pub(crate) fn set_previews_off(off: bool) {
     if PREVIEWS_OFF.replace(off) == off || !off {
         return;
     }
-    let playing: Vec<_> = STREAMS.with_borrow(|all| all.iter().filter_map(|weak| weak.upgrade()).filter(|m| m.is_playing()).collect());
+    let playing: Vec<_> = STREAMS.with_borrow(|all| all.iter().filter_map(|weak| weak.upgrade()).filter(|m| m.is_playing() && held(m)).collect());
     for media in playing {
         media.pause();
     }
@@ -48,7 +53,41 @@ pub(crate) fn previews_off() -> bool {
 /// True while video and animation must not advance: the window is not active (and the setting
 /// asks to pause), or previews are off. Every animation loop checks this before each frame.
 pub(crate) fn frozen() -> bool {
-    BLURRED.get() || PREVIEWS_OFF.get()
+    BLURRED.get() || (PREVIEWS_OFF.get() && VIEWERS.get() == 0)
+}
+
+/// Whether `media` must not play right now. A player the person started, and anything shown in
+/// an open viewer, is not held by "previews off"; an unfocused window still holds everything.
+pub(crate) fn held(media: &gtk::MediaStream) -> bool {
+    BLURRED.get() || (PREVIEWS_OFF.get() && VIEWERS.get() == 0 && !is_explicit(media))
+}
+
+/// The person clicked this player to play it: "previews off" does not apply to it any more.
+pub(crate) fn mark_explicit(media: &gtk::MediaStream) {
+    EXPLICIT.with_borrow_mut(|all| {
+        all.retain(|weak| weak.upgrade().is_some());
+        if !all.iter().any(|weak| weak.upgrade().as_ref() == Some(media)) {
+            all.push(media.downgrade());
+        }
+    });
+}
+
+fn is_explicit(media: &gtk::MediaStream) -> bool {
+    EXPLICIT.with_borrow(|all| all.iter().any(|weak| weak.upgrade().as_ref() == Some(media)))
+}
+
+/// Held by a viewer for as long as it exists.
+pub(crate) struct ViewerGuard;
+impl ViewerGuard {
+    pub(crate) fn new() -> Self {
+        VIEWERS.set(VIEWERS.get() + 1);
+        Self
+    }
+}
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        VIEWERS.set(VIEWERS.get().saturating_sub(1));
+    }
 }
 
 /// Remembers a player so that a lost focus or disabled previews can stop it.
@@ -58,11 +97,11 @@ pub(crate) fn track(media: &gtk::MediaStream) {
         all.push(media.downgrade());
     });
     media.connect_playing_notify(|media| {
-        if frozen() && media.is_playing() {
+        if held(media) && media.is_playing() {
             media.pause();
         }
     });
-    if frozen() {
+    if held(media) {
         media.pause();
     }
 }
@@ -82,7 +121,7 @@ pub(crate) fn resume_all() {
     BLURRED.set(false);
     let stopped = STOPPED.with_borrow_mut(std::mem::take);
     for media in stopped.into_iter().filter_map(|weak| weak.upgrade()) {
-        if !media.is_playing() && !frozen() {
+        if !media.is_playing() && !held(&media) {
             media.play();
         }
     }
@@ -309,6 +348,72 @@ mod tests {
         assert!(wait(&|| ui.window.is_active()));
         assert!(wait(&|| !frozen()), "and thawed when focus came back");
         other.close();
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn a_video_the_person_clicked_plays_even_while_previews_are_off() {
+        let (auto, clicked) = pair();
+        let (auto, clicked): (&gtk::MediaStream, &gtk::MediaStream) = (auto.upcast_ref(), clicked.upcast_ref());
+        track(auto);
+        track(clicked);
+        set_previews_off(true);
+        mark_explicit(clicked);
+        mark_explicit(clicked); // twice is the same as once
+        auto.play();
+        clicked.play();
+        assert!(!auto.is_playing(), "autoplay stays held");
+        assert!(clicked.is_playing(), "a click is honoured");
+        set_previews_off(false);
+        set_previews_off(true);
+        assert!(clicked.is_playing(), "turning previews off later does not stop what was clicked");
+        set_previews_off(false);
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn an_open_viewer_plays_while_previews_are_off_and_the_hold_returns_when_it_closes() {
+        let (a, _) = pair();
+        let a: &gtk::MediaStream = a.upcast_ref();
+        track(a);
+        set_previews_off(true);
+        assert!(frozen());
+        let first = ViewerGuard::new();
+        let second = ViewerGuard::new();
+        assert!(!frozen(), "a viewer lifts the hold");
+        a.play();
+        assert!(a.is_playing());
+        drop(first);
+        assert!(!frozen(), "one viewer closing leaves the other open");
+        drop(second);
+        assert!(frozen(), "the hold is back when none is left");
+        drop(ViewerGuard::new());
+        assert!(frozen());
+        set_previews_off(false);
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn an_unfocused_window_holds_even_clicked_media_and_viewers() {
+        let (a, _) = pair();
+        let a: &gtk::MediaStream = a.upcast_ref();
+        track(a);
+        mark_explicit(a);
+        let _viewer = ViewerGuard::new();
+        a.play();
+        stop_all();
+        assert!(frozen() && !a.is_playing(), "focus loss pauses it");
+        a.play();
+        assert!(!a.is_playing(), "and nothing can restart it meanwhile");
+        resume_all();
+        assert!(a.is_playing(), "it plays again on focus");
+    }
+    #[gtk::test]
+    #[ignore = "requires a GTK display (tools/headless-gtk-test.sh)"]
+    fn closing_the_last_viewer_does_not_underflow() {
+        let guard = ViewerGuard::new();
+        drop(guard);
+        drop(ViewerGuard::new());
+        set_previews_off(true);
+        assert!(frozen());
+        set_previews_off(false);
     }
     #[test]
     fn previews_follow_the_setting_and_the_build() {

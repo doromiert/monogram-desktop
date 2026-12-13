@@ -68,6 +68,12 @@ mod external_tests {
         ui.store.set_pref(OPEN_EXTERNALLY, "false").unwrap();
         ui.media_viewer(Some(tile.upcast()));
         assert!(ui.active_media.borrow().is_some(), "default still opens the viewer");
+        // A viewer someone opened is a preview they asked for: previews being off does not hold it.
+        crate::focus_pause::set_previews_off(true);
+        assert!(!crate::focus_pause::frozen(), "an open viewer lifts the previews-off hold");
+        ui.active_media.borrow_mut().take();
+        assert!(crate::focus_pause::frozen(), "the hold is back once the viewer is gone");
+        crate::focus_pause::set_previews_off(false);
         let _ = std::fs::remove_file(path);
     }
     #[gtk::test]
@@ -1076,6 +1082,7 @@ pub struct MediaViewer {
     controls_mount: gtk::Box,
     replay_mount: gtk::Box,
     motion_button: gtk::Button,
+    _open: crate::focus_pause::ViewerGuard,
     motions: RefCell<HashMap<String,Rc<crate::motion_photo_ui::MotionPhoto>>>,
     active_video: RefCell<Option<Rc<crate::video_ui::Playback>>>,
     playbacks: RefCell<HashMap<String, Rc<crate::video_ui::Playback>>>,
@@ -1324,6 +1331,7 @@ impl MediaViewer {
             replay_mount,
             motion_button,
             motions: RefCell::new(HashMap::new()),
+            _open: crate::focus_pause::ViewerGuard::new(),
             active_video: RefCell::new(None),
             playbacks: RefCell::new(HashMap::new()),
             progressive: ui.progressive.viewer(),
@@ -2401,6 +2409,7 @@ pub struct StoryViewer {
     load_revision: Cell<u64>,
     load_cancel: RefCell<Option<gio::Cancellable>>,
     player: RefCell<Option<Rc<crate::video_ui::Playback>>>,
+    _open: crate::focus_pause::ViewerGuard,
     status: gtk::Label,
     spinner: gtk::Spinner,
     retry: gtk::Button,
@@ -2545,6 +2554,7 @@ impl StoryViewer {
         root.add_overlay(&next);
         let v = Rc::new(Self {
             root,
+            _open: crate::focus_pause::ViewerGuard::new(),
             ui: Rc::downgrade(ui),
             index: Cell::new(index),
             picture,

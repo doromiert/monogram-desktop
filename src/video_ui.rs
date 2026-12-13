@@ -667,6 +667,7 @@ impl Ui {
                             }
                             let playing = player.media.is_muted() || !player.media.is_playing();
                             player.inline_interactive.set(true);
+                            crate::focus_pause::mark_explicit(&player.media);
                             player.media.set_muted(false);
                             player.media.set_loop(false);
                             if player.media.is_ended() {
