@@ -1720,9 +1720,7 @@ impl MediaViewer {
                         let status = ui.downloads.borrow().status(&viewer.owner, &file);
                         viewer.preview_status.set_text(&crate::attachment_ui::download_status(status.as_ref()));
                         viewer.preview_status.set_visible(true);
-                        if !file.round_named() {
-                            viewer.progressive.offer(&ui, &viewer.owner, &id, &file, &viewer.root, &picture, &viewer.preview_status);
-                        }
+                        viewer.progressive.offer(&ui, &viewer.owner, &id, &file, &viewer.root, &picture, &viewer.preview_status);
                     }
                     return glib::ControlFlow::Continue;
                 };
