@@ -1,0 +1,10 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: clippy (optional)
+        continue-on-error: true
+        run: cargo clippy
