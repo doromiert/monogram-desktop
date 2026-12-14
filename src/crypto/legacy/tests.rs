@@ -369,7 +369,7 @@ fn live_legacy_service_and_independent_send_preference() {
     let history = crate::storage::Store::open(false).unwrap();
     fn wait(
         rx: &mpsc::Receiver<Envelope>,
-        predicate: impl Fn(&BackendEvent) -> bool,
+        mut predicate: impl FnMut(&BackendEvent) -> bool,
     ) -> BackendEvent {
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
@@ -394,24 +394,26 @@ fn live_legacy_service_and_independent_send_preference() {
         history.save_account(&account).unwrap();
         let (tx, rx) = mpsc::channel();
         let session = Session::start(account, "fixture-password".into(), 17, tx);
-        let BackendEvent::LegacyStatus(status) = wait(
-            &rx,
-            |event| matches!(event, BackendEvent::LegacyStatus(s) if s.ready),
-        ) else {
-            unreachable!()
-        };
-        (session, rx, status.fingerprint)
+        // A fresh login must publish all profiles, without an Enable command.
+        // Status events from the three workers can arrive in any order.
+        let mut legacy = None;
+        let mut pq = None;
+        let mut classic = false;
+        wait(&rx, |event| {
+            match event {
+                BackendEvent::LegacyStatus(s) if s.ready => legacy = Some(s.fingerprint.clone()),
+                BackendEvent::PqCrypto(s) if s.ready => pq = Some(s.fingerprint.clone()),
+                BackendEvent::CryptoStatus(s) if s.ready => classic = true,
+                _ => {}
+            }
+            legacy.is_some() && pq.is_some() && classic
+        });
+        (session, rx, legacy.unwrap(), pq.unwrap())
     };
-    let (sender, sent, fingerprint) = start(SENDER);
-    let (receiver, received, _) = start(RECEIVER);
-    history.set_blind_trust(RECEIVER, SENDER, true).unwrap();
-    for (session, rx) in [(&sender, &sent), (&receiver, &received)] {
-        session.send(Command::Crypto(crate::crypto::service::Request::Enable));
-        wait(
-            rx,
-            |event| matches!(event, BackendEvent::CryptoStatus(s) if s.ready),
-        );
-    }
+    let (sender, sent, fingerprint, _) = start(SENDER);
+    let (receiver, received, _, pq_fingerprint) = start(RECEIVER);
+    assert!(history.blind_trust(SENDER, RECEIVER).unwrap());
+    assert!(history.blind_trust(RECEIVER, SENDER).unwrap());
     sender.send(Command::Legacy(service::Request::Review(RECEIVER.into())));
     let BackendEvent::LegacyReview { rows, errors, .. } = wait(
         &sent,
@@ -421,8 +423,7 @@ fn live_legacy_service_and_independent_send_preference() {
     };
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].trust, "Undecided");
-    history.set_blind_trust(SENDER, RECEIVER, true).unwrap();
+    assert_eq!(rows[0].trust, "Trusted");
     let (tx, mut result) = tokio::sync::oneshot::channel();
     sender.send(Command::ChooseEncryption {
         peer: RECEIVER.into(),
@@ -433,7 +434,7 @@ fn live_legacy_service_and_independent_send_preference() {
     loop {
         match result.try_recv() {
             Ok(probed) => {
-                assert_eq!(probed.unwrap(), Mode::Omemo2);
+                assert_eq!(probed.unwrap(), Mode::Pq);
                 break;
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) if Instant::now() < deadline => {
@@ -487,6 +488,37 @@ fn live_legacy_service_and_independent_send_preference() {
         &received,
         |e| matches!(e, BackendEvent::CryptoAliases { peer, aliases, .. } if peer == SENDER && aliases.iter().any(|id| id.starts_with("archive:"))),
     );
+
+    // Reply using OMEMO 2 to the sender that just used Legacy.
+    let id = new_id();
+    let mut reply = Message {
+        id: id.clone(),
+        wire_id: id.clone(),
+        text: "PQ reply to a Legacy message".into(),
+        sender: RECEIVER.into(),
+        own: true,
+        ..Default::default()
+    };
+    reply.set_encryption(Mode::Pq, pq_fingerprint.clone());
+    receiver.send(Command::Send {
+        peer: SENDER.into(),
+        message: reply,
+        quote: String::new(),
+    });
+    let event = wait(&sent, |event| {
+        matches!(event, BackendEvent::PqEncrypted { message, .. } if message.wire_id == id)
+    });
+    let BackendEvent::PqEncrypted { peer, message, token, .. } = event else {
+        unreachable!()
+    };
+    assert_eq!(peer, RECEIVER);
+    assert_eq!(message.text, "PQ reply to a Legacy message");
+    assert_eq!(message.fingerprint, pq_fingerprint);
+    assert_eq!(message.mode(), Mode::Pq);
+    let mut state = State::live(SENDER, vec![]);
+    state.chat_for(RECEIVER).messages.push(message);
+    history.save(&state).unwrap();
+    sender.send(Command::PqCrypto(crate::crypto::pq::service::Request::Accepted(token)));
 }
 
 #[test]fn legacy_inline_artwork_is_inside_authenticated_ciphertext(){

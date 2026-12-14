@@ -55,8 +55,10 @@ ciphertext that contains no key for it.
 
 Verification includes independent Java Smack/Signal exchange in both directions,
 local authenticated payload and journal regressions, and disposable Prosody over
-TLS. The live fixture selects Legacy automatically when OMEMO 2 is untrusted,
-then sends and decrypts a direct message and deduplicates its MAM copy.
+TLS. The live fixture starts two new accounts with blind trust enabled and
+checks that both publish their keys at login. With automatic selection preferring
+OMEMO 2 (PQ), it sends an explicit Legacy message, verifies decryption and MAM
+deduplication, and checks that the original sender can read an OMEMO 2 reply.
 
 Nonanonymous, members-only MUCs now support encrypted text and replies using
 Android’s Legacy wire format. Automatic selects Legacy here; classical OMEMO 2
