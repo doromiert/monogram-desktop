@@ -767,6 +767,7 @@ impl Rooms {
             }
         }
         let mut message = Message {
+            sender_client: crate::sender_client::parse(xml),
             kind: if attachment.is_some() { "file" } else { "text" }.into(),
             attachment,
             unsupported_attachment: xml

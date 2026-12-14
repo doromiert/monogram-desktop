@@ -442,6 +442,7 @@ impl Ui {
                     continue;
                 };
                 current.set_encryption(mode, fingerprint.clone());
+                current.sender_client = Some(ui.local_sender(mode));
                 current.outbox_pending = false;
                 current.delivery = "sending".into();
                 if current.upload.is_some() {
@@ -465,6 +466,7 @@ impl Ui {
                             ..Default::default()
                         };
                         caption.set_encryption(mode, fingerprint.clone());
+                        caption.sender_client = current.sender_client.clone();
                         if ui
                             .store
                             .save_outbox_pair(&owner, &peer, &current, &caption)

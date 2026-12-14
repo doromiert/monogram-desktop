@@ -2142,6 +2142,19 @@ impl Ui {
                     .build(),
             )
         }
+        if let Some(client) = &m.sender_client {
+            let platform = if client.platform == "mobile" { "Mobile" } else { "Desktop" };
+            let app = format!("Monogram {platform} {}",client.version);
+            for (title,value) in [
+                ("Sending App (Self-Reported)", Some(app)),
+                ("Device Number", client.device.map(|id|id.to_string())),
+                ("Operating System", Some(client.os.clone())),
+            ] {
+                if let Some(value) = value {
+                    g.add(&adw::ActionRow::builder().title(title).subtitle(value).use_markup(false).build());
+                }
+            }
+        }
         if m.own && !m.skipped_members.is_empty() {
             g.add(
                 &adw::ActionRow::builder()

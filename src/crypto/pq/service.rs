@@ -1014,6 +1014,7 @@ impl Worker {
                     .1
             };
             message.set_encryption(crate::encryption_policy::Mode::Pq, received.fingerprint);
+            message.sender_client = outer.sender_client.take();
             message.markable_id = outer.markable_id.clone();
             message.unavailable = false;
             message.aliases.append(&mut outer.aliases);

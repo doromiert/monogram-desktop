@@ -16,6 +16,8 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Message {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub sender_client: Option<crate::sender_client::SenderClient>,
     pub formatting: Option<crate::formatting::Markup>,
     pub markable_id: String,
     #[serde(default)]
@@ -74,6 +76,7 @@ pub struct Message {
 impl Default for Message {
     fn default() -> Self {
         Self {
+            sender_client: None,
             formatting: None,
             preview_spoilers: Some(crate::spoilers::Context::clear()),
             inline_emoji: None,

@@ -289,6 +289,7 @@ fn normalize_content(
         text
     };
     let mut m = Message {
+        sender_client: if encrypted { None } else { crate::sender_client::parse(xml) },
         attachment,
         unsupported_attachment: xml.get_child("file-sharing", "urn:xmpp:sfs:0").is_some()
             || xml.get_child("x", "jabber:x:oob").is_some(),
@@ -1388,7 +1389,7 @@ impl Session {
                                 && xml.is("message",NS) && xml.attr("type")==Some("groupchat")
                                 && xml.attr("to")==Some(peer.as_str()) && xml.attr("from")==Some(owner.as_str())
                                 && ((legacy_ready && xml.get_child("encrypted",legacy::NS).is_some()) || (pq_ready && xml.get_child("encrypted",crate::crypto::pq::NS).is_some()));
-                            let _=reply.send(allowed && send(&mut client,xml).await);
+                            let _=reply.send(allowed && send(&mut client,crate::sender_client::decorate(xml,None)).await);
                         },
                         Some(Command::JoinRoom{peer,nick})=>{
                             if !online {continue}
@@ -1439,7 +1440,7 @@ impl Session {
                                 let _ = reply.send(result);
                             });
                         },
-                        Some(Command::Wire{xml,reply})=>{let ok=online && !blocking.blocked(xml.attr("to").unwrap_or("")) && send(&mut client,xml).await;let _=reply.send(ok);},
+                        Some(Command::Wire{xml,reply})=>{let ok=online && !blocking.blocked(xml.attr("to").unwrap_or("")) && send(&mut client,crate::sender_client::decorate(xml,None)).await;let _=reply.send(ok);},
                         Some(Command::Iq{to,kind,payload,reply})=>{
                             if !online{let _=reply.send(Err(crate::iq::Error::Closed));continue}
                             let to=if payload.is("query","http://jabber.org/protocol/disco#info") {contacts.available_resource(&to).unwrap_or(to)} else {to};if let Some(root)=iq.start(to,kind,payload,reply){let id=root.attr("id").unwrap().to_string();if !send(&mut client,root).await{iq.fail(&id)}}
@@ -1454,7 +1455,7 @@ impl Session {
                                     continue;
                                 }
                                 match rooms.outgoing(&peer,&message,&quote){
-                                    Ok(root)=>{let ok=send(&mut client,root).await;emit(if ok{BackendEvent::Sent{peer,id:message.wire_id}}else{BackendEvent::Failed{peer,id:message.wire_id,reason:"the server connection dropped".into()}});}
+                                    Ok(root)=>{let ok=send(&mut client,crate::sender_client::decorate(root,message.sender_client.as_ref())).await;emit(if ok{BackendEvent::Sent{peer,id:message.wire_id}}else{BackendEvent::Failed{peer,id:message.wire_id,reason:"the server connection dropped".into()}});}
                                     Err(error)=>{emit(BackendEvent::Failed{peer,id:message.wire_id,reason:error.to_string()});}
                                 }
                                 continue;
@@ -1466,7 +1467,7 @@ impl Session {
                                 Mode::Plain => {},
                             }
                             let root=outgoing(&peer,&message,&quote);
-                            let ok=send(&mut client,root).await;emit(if ok{BackendEvent::Sent{peer,id:message.wire_id}}else{BackendEvent::Failed{peer,id:message.wire_id,reason:"the server connection dropped".into()}});
+                            let ok=send(&mut client,crate::sender_client::decorate(root,message.sender_client.as_ref())).await;emit(if ok{BackendEvent::Sent{peer,id:message.wire_id}}else{BackendEvent::Failed{peer,id:message.wire_id,reason:"the server connection dropped".into()}});
                         },
                         Some(Command::PreviewHistory{peer,start,end,reply})=>{
                             if reply.is_closed(){continue}
@@ -1718,7 +1719,7 @@ impl Session {
                                     }
                                     continue;
                                 }
-                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
+                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::sender_client::NS,crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
                             }
                         }
                     }},

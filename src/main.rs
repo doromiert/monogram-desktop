@@ -116,6 +116,7 @@ mod rooms;
 mod send_policy_ui;
 mod selection_actions;
 mod send_queue;
+mod sender_client;
 mod send_animation;
 mod message_gestures;
 mod pack_editor;
@@ -286,6 +287,7 @@ fn finish_startup(
             let ui=reconnect.clone();
             gtk::glib::idle_add_local_once(move || ui.toggle_media());
         }
+        crate::sender_client::prepare();
         if !reconnect.smoke {
             // Let the interface paint before restoring the account and transport.
             gtk::glib::idle_add_local_once(move || reconnect.reconnect_saved());

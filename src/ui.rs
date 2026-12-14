@@ -2205,6 +2205,7 @@ impl Ui {
             message.formatting=formatting;message.inline_emoji=inline;
             if live {
                 message.set_encryption(mode, fingerprint);
+                message.sender_client = Some(self.local_sender(mode));
             }
             if kind == "text" {
                 message.poll = None;
@@ -2315,6 +2316,7 @@ impl Ui {
             message.formatting=Some(authored.clone());message.preview_spoilers=Some(authored.spoiler_context());
             if live {
                 message.set_encryption(mode, fingerprint);
+                message.sender_client = Some(self.local_sender(mode));
             }
             if let Some(ref r) = reply {
                 message.reply = format!("{} · {}", r.author, r.reply_preview());

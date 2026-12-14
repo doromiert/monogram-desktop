@@ -338,6 +338,7 @@ impl Ui {
         draft.error = None;
         message.upload = Some(draft.clone());
         message.set_encryption(mode, fingerprint.clone());
+        message.sender_client = Some(self.local_sender(mode));
         message.delivery = "sending".into();
         if !self.upload_row(&owner, peer, message) {
             return;

@@ -1043,6 +1043,7 @@ impl Worker {
             }
             let (_, mut message, _) = protocol::normalize_protected(&content, &self.owner, None)
                 .ok_or(Error::Invalid("legacy body"))?;
+            message.sender_client = metadata.sender_client.clone();
             if room.is_none() {
                 message.markable_id = metadata.markable_id.clone();
             }

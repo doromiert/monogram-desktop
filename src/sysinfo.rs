@@ -146,7 +146,7 @@ fn disks(root: &Path) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-fn distribution(root: &Path) -> String {
+pub(crate) fn distribution(root: &Path) -> String {
     let text = read(root, "etc/os-release").or_else(|| read(root, "usr/lib/os-release")).unwrap_or_default();
     let field = |key: &str| {
         text.lines().find_map(|line| {

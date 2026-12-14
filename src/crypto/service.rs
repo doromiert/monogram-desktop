@@ -816,6 +816,7 @@ impl Worker {
             let (_, mut message, _) = protocol::normalize_protected(&content, &self.owner, None)
                 .ok_or(Error::Invalid("unsupported encrypted message"))?;
             message.encrypted = true;
+            message.sender_client = metadata.sender_client.take();
             message.markable_id = metadata.markable_id.clone();
             message.unavailable = false;
             message.fingerprint = lifecycle::hex(&received.fingerprint);
