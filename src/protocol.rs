@@ -1495,6 +1495,9 @@ impl Session {
                                 emit(archive::failed(peer));
                                 continue;
                             }
+                            if !room && before.is_empty() {
+                                legacy.send(legacy::service::Request::DiscoverIfStale(peer.clone()));
+                            }
                             let (id,root,page)=archive::Page::query(peer,room,before);
                             if send(&mut client,root).await {
                                 mam.insert(id,page);
@@ -1504,6 +1507,9 @@ impl Session {
                         },
                         Some(Command::Typing{peer,composing})=>{
                             if online && (!rooms.known(&peer) || rooms.is_joined(&peer)) {
+                                if composing && !rooms.known(&peer) {
+                                    legacy.send(legacy::service::Request::DiscoverIfStale(peer.clone()));
+                                }
                                 let kind=if rooms.known(&peer){"groupchat"}else{"chat"};
                                 send(&mut client,Element::builder("message",NS).attr("type".try_into().expect("static XML attribute"),kind).attr("to".try_into().expect("static XML attribute"),peer).append(el(if composing{"composing"}else{"paused"},crate::chat_states::NS)).append(el("no-store","urn:xmpp:hints")).build()).await;
                             }
@@ -1591,6 +1597,9 @@ impl Session {
                                 }
                                 if let Some((peer,ids))=crate::crypto::legacy::device_list_event(&root) {
                                     legacy.send(legacy::service::Request::DeviceList{peer,ids}); continue;
+                                }
+                                if let Some(peer)=crate::crypto::legacy::device_list_hint(&root) {
+                                    legacy.send(legacy::service::Request::DeviceListHint(peer.into())); continue;
                                 }
                                 if let Some(story_owner)=crate::stories::changed(&root,&owner){emit(BackendEvent::StoriesChanged{owner:story_owner});}
                                 rooms.configuration_changed(&root);

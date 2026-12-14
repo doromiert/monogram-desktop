@@ -28,9 +28,27 @@ use wire::{Envelope, attr, element};
 
 pub const NS: &str = "eu.siacs.conversations.axolotl";
 const DEVICES: &str = "eu.siacs.conversations.axolotl.devicelist";
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) fn device_list_event(root: &Element) -> Option<(String,BTreeSet<u32>)> {
     let (peer,list)=pep::device_list_event(root,DEVICES)?;
     Some((peer,wire::device_ids(list.as_ref()).ok()?))
+}
+/// Smack publishes Legacy lists without specifying the PEP item ID. A server-assigned
+/// ID is a reason to check the latest list, not authority to replace it with an old item.
+pub(crate) fn device_list_hint(root: &Element) -> Option<&str> {
+    let (peer, update) = pep::notification(root, DEVICES)?;
+    if update.name() != "items" || update.children().count() != 1 {
+        return None;
+    }
+    let item = update.children().next()?;
+    if !item.is("item", "http://jabber.org/protocol/pubsub#event")
+        || item.attr("id") == Some("current")
+        || item.children().count() != 1
+    {
+        return None;
+    }
+    wire::device_ids(item.children().next()).ok()?;
+    Some(peer)
 }
 const MAX_WIRE: usize = 1024 * 1024;
 const NO_DEVICES: &str = "No eligible Legacy OMEMO devices";
@@ -60,6 +78,13 @@ const MISSING_KEYS: &str = "A participant has no usable encryption keys yet. The
 struct CachedDevices {
     time: u64,
     ids: BTreeSet<u32>,
+    #[serde(default)]
+    needs_refresh: bool,
+}
+impl CachedDevices {
+    fn expired(&self) -> bool {
+        now().checked_sub(self.time).is_none_or(|age| age >= DISCOVERY_INTERVAL.as_millis() as u64)
+    }
 }
 
 pub struct Device {
@@ -374,10 +399,28 @@ impl Legacy {
             Ok(Some(cached))
         })
     }
-    fn save_devices(&mut self, peer: &str, ids: &BTreeSet<u32>) -> Result<()> {
-        let bytes = serde_json::to_vec(&CachedDevices { time: now(), ids: ids.clone() })
-            .map_err(|_| Error::Incomplete)?;
+    fn write_devices(&mut self, peer: &str, cache: &CachedDevices) -> Result<()> {
+        let bytes = serde_json::to_vec(cache).map_err(|_| Error::Incomplete)?;
         self.store.transaction(|tx| tx.save(crate::crypto::records::DEVICES, peer, 0, Some(&bytes)))
+    }
+    fn save_devices(&mut self, peer: &str, ids: &BTreeSet<u32>) -> Result<()> {
+        self.write_devices(peer, &CachedDevices { time: now(), ids: ids.clone(), needs_refresh: false })
+    }
+    // Never add a sender to the recipient list just because it has a session.
+    // It may already have been removed. Only a fresh publication can include it.
+    fn recheck_devices(&mut self, peer: &str, sender: Option<u32>) -> Result<()> {
+        if let Some(mut cache) = self.cached_devices(peer)? {
+            if !cache.needs_refresh && sender.is_none_or(|id| !cache.ids.contains(&id)) {
+                cache.needs_refresh = true;
+                self.write_devices(peer, &cache)?;
+            }
+        }
+        Ok(())
+    }
+    async fn refresh_devices(&mut self, peer: &str) -> Result<BTreeSet<u32>> {
+        let ids = self.published_ids(peer).await?;
+        self.save_devices(peer, &ids)?;
+        Ok(ids)
     }
     pub(crate) fn device_list_changed(&mut self, peer: &str, mut ids: BTreeSet<u32>) -> Result<bool> {
         if peer!=self.store.owner && self.cached_devices(peer)?.is_none() {return Ok(true);}
@@ -397,6 +440,7 @@ impl Legacy {
     }
     fn session_targets(&mut self,peer:&str)->Result<Option<Vec<(Device,Option<Bundle>)>>> {
         let Some(cached)=self.cached_devices(peer)? else{return Ok(None);};
+        if cached.needs_refresh { return Ok(None); }
         let mut targets=vec![];
         for id in cached.ids {
             if self.blocked(peer,id)? {continue;}
@@ -405,11 +449,17 @@ impl Legacy {
         }
         Ok(Some(targets))
     }
-    async fn sending_ids(&mut self, peer: &str, _conversation: Option<&str>) -> Result<BTreeSet<u32>> {
-        if let Some(cache)=self.cached_devices(peer)? {return Ok(cache.ids);}
-        let ids=self.published_ids(peer).await?;
-        self.save_devices(peer,&ids)?;
-        Ok(ids)
+    async fn sending_ids(&mut self, peer: &str) -> Result<BTreeSet<u32>> {
+        if let Some(cache) = self.cached_devices(peer)? {
+            // Older versions could receive from a new phone indefinitely while
+            // sending only to its predecessors. Reconcile those persisted gaps.
+            if !cache.needs_refresh && (!cache.expired() || !self.store.transaction(|tx| {
+                Ok(tx.peer_ids(SESSION, peer)?.iter().any(|id| !cache.ids.contains(id)))
+            })?) {
+                return Ok(cache.ids);
+            }
+        }
+        self.refresh_devices(peer).await
     }
     async fn devices(
         &mut self,
@@ -418,11 +468,7 @@ impl Legacy {
     ) -> Result<Vec<(Device, Option<Bundle>)>> {
         let mut entries = vec![];
         let mut missing = false;
-        let ids=if force {
-            let ids=self.published_ids(peer).await?;
-            self.save_devices(peer,&ids)?;
-            ids
-        }else {self.sending_ids(peer,conversation).await?};
+        let ids = if force { self.refresh_devices(peer).await? } else { self.sending_ids(peer).await? };
         for id in ids {
             if self.blocked(peer,id)? {continue;}
             if !force {
@@ -471,7 +517,7 @@ impl Legacy {
         conversation: Option<&str>,
     ) -> Result<(Vec<Device>, Vec<(u32, Error)>)> {
         let (mut entries, mut errors) = (vec![], vec![]);
-        for id in self.published_ids(peer).await? {
+        for id in self.refresh_devices(peer).await? {
             match self.observe_bundle(peer, id, conversation).await {
                 Ok((device, _)) => entries.push(device),
                 Err(error) => errors.push((id, error)),
@@ -778,14 +824,24 @@ impl Legacy {
         sent_time: i64,
         context: Option<Context>,
     ) -> Result<Received> {
-        receive_for(
+        let live = context.as_ref().is_some_and(|c| !c.historical && c.archive.is_none())
+            && outer.get_child("delay", "urn:xmpp:delay").is_none();
+        let received = receive_for(
             &mut self.store,
             &self.journal,
             outer,
             envelope,
             sent_time,
             context,
-        )
+        )?;
+        if live {
+            // Decryption already committed. A metadata write failure must not
+            // replace successfully decrypted content with a failure placeholder.
+            if self.recheck_devices(&envelope.peer, Some(envelope.sender)).is_err() {
+                eprintln!("Monogram Legacy could not mark a changed device list for refresh");
+            }
+        }
+        Ok(received)
     }
     pub fn pending(&mut self) -> Result<Vec<Received>> {
         self.journal.pending(&mut self.store)
@@ -1441,6 +1497,72 @@ mod bundle_tests {
                 )
                 .build(),
         )
+    }
+
+    #[test]
+    fn new_phone_reconciles_before_reply_and_a_failed_refresh_keeps_sessions() {
+        use super::tests::{approve, device, fixture};
+        const A: &str = "alice@example.invalid";
+        let (mut store, journal, alice) = fixture(A, 101);
+        let (mut phone, phone_journal, new) = fixture(CAROL, 303);
+        let (_, _, old) = fixture(CAROL, 202);
+        approve(&mut store, CAROL, 202, &old);
+        approve(&mut store, CAROL, 303, &new);
+        approve(&mut phone, A, 101, &alice);
+        encrypt_for(&mut store, CAROL, "old", "old", &[(device(CAROL, 202, &old), Some(old))]).unwrap();
+        let (network, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut legacy = Legacy {
+            store, journal, pep: Pep::new(iq::Client::new(network), A, 101).unwrap(),
+            history_path: PathBuf::new(), _lock: File::open("/dev/null").unwrap(),
+            repairs: BTreeMap::new(), pending_repairs: BTreeMap::new(), unreachable: BTreeMap::new(),
+        };
+        legacy.save_devices(A, &BTreeSet::new()).unwrap();
+        legacy.save_devices(CAROL, &BTreeSet::from([202])).unwrap();
+        let first = attr(encrypt_for(&mut phone, A, "new", "new", &[(device(A, 101, &alice), Some(alice))]).unwrap(), "from", CAROL);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            legacy.receive(&first, 1, Some(Context::default())).await.unwrap();
+            let cache = legacy.cached_devices(CAROL).unwrap().unwrap();
+            assert!(cache.needs_refresh);
+            assert_eq!(cache.ids, BTreeSet::from([202]));
+            assert!(legacy.session_targets(CAROL).unwrap().is_none());
+            for retry in [false, true] {
+                let serve = async {
+                    let Some(Command::Iq { to, payload, reply, .. }) = requests.recv().await else { panic!() };
+                    assert_eq!(to, CAROL);
+                    assert_eq!(payload.children().next().unwrap().attr("node"), Some(DEVICES));
+                    reply.send(if retry { Ok(Some(device_list(303))) } else { Err(iq::Error::Timeout) }).unwrap();
+                };
+                let (sent, _) = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(legacy.encrypt(CAROL, "reply", "reply"), serve)
+                }).await.unwrap();
+                assert!(legacy.session_device(CAROL, 202).unwrap().is_some());
+                assert!(legacy.session_device(CAROL, 303).unwrap().is_some());
+                if !retry {
+                    assert!(sent.is_err());
+                    assert!(legacy.cached_devices(CAROL).unwrap().unwrap().needs_refresh);
+                    continue;
+                }
+                let wire = attr(sent.unwrap(), "from", A);
+                assert!(Envelope::parse(&wire, CAROL, 202).is_err());
+                let env = Envelope::parse(&wire, CAROL, 303).unwrap();
+                let content = receive_for(&mut phone, &phone_journal, &wire, &env, 2, None).unwrap().content.unwrap();
+                assert_eq!(content.get_child("body", payload::CLIENT).unwrap().text(), "reply");
+                assert!(legacy.encrypt(CAROL, "warm", "warm").await.is_ok());
+                assert!(requests.try_recv().is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn smack_generated_item_ids_are_refresh_hints_only_for_live_bare_pep() {
+        let event: Element = format!("<message xmlns='jabber:client' from='{CAROL}' type='headline'><event xmlns='http://jabber.org/protocol/pubsub#event'><items node='{DEVICES}'><item id='server-item'><list xmlns='{NS}'><device id='303'/></list></item></items></event></message>").parse().unwrap();
+        assert!(device_list_event(&event).is_none());
+        assert_eq!(device_list_hint(&event), Some(CAROL));
+        let mut delayed = event.clone();
+        delayed.append_child(element("delay", "urn:xmpp:delay"));
+        assert_eq!(device_list_hint(&delayed), None);
+        assert_eq!(device_list_hint(&attr(event, "from", format!("{CAROL}/client"))), None);
     }
 
     /// `encrypt` to Carol against a server that lists device 7 and answers the bundle request with

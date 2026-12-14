@@ -239,6 +239,9 @@ fn split_fallback(outer: &Element, body: &str) -> Option<(String, String)> {
 pub enum Request {
     Online(bool),
     DeviceList { peer:String, ids:BTreeSet<u32> },
+    DeviceListHint(String),
+    DiscoverIfStale(String),
+    Discovered { peer: String, started: std::time::Instant, cached_at: u64, ids: BTreeSet<u32> },
     Enable,
     Review(String),
     ReviewRoom {
@@ -319,7 +322,7 @@ impl Handle {
         let repair_tx = handle.tx.downgrade();
         thread::Builder::new().name("monogram-legacy-omemo".into()).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Legacy OMEMO runtime");
-            let mut worker = Worker { owner, generation, network, events, root: lifecycle::root(), local: None, online: false, ready: false, repair_tx: Some(repair_tx) };
+            let mut worker = Worker { owner, generation, network, events, root: lifecycle::root(), local: None, online: false, ready: false, repair_tx: Some(repair_tx), discovery: BTreeMap::new() };
             runtime.block_on(async move {
                 tokio::select! {
                     _ = stopped => {},
@@ -416,6 +419,7 @@ struct Worker {
     online: bool,
     ready: bool,
     repair_tx: Option<channel::WeakUnboundedSender<Request>>,
+    discovery: BTreeMap<String, std::time::Instant>,
 }
 fn archive(frame: &Frame) -> Option<(&str, &str)> {
     frame
@@ -1280,10 +1284,55 @@ impl Worker {
             let _ = reply.send(Request::RepairComplete { repair, bundle });
         });
     }
+    // A missed PEP notification should not pin a contact to the same phones forever.
+    // Fetch just the list in the background, without stalling encryption or the inbox.
+    fn discover_if_stale(&mut self, peer: String) {
+        if !self.online || !self.ready || peer == self.owner { return; }
+        self.discovery.retain(|_, started| started.elapsed() < super::DISCOVERY_INTERVAL);
+        if self.discovery.contains_key(&peer) || self.discovery.len() >= 512 { return; }
+        let Some(local) = self.local.as_mut() else { return };
+        let Ok(Some(cache)) = local.cached_devices(&peer) else { return };
+        if !cache.expired() || cache.needs_refresh { return; }
+        let Some(reply) = self.repair_tx.as_ref().and_then(|tx| tx.upgrade()) else { return };
+        let Ok(pep) = crate::crypto::pep::Pep::new(iq::Client::new(self.network.clone()), &self.owner, local.device()) else { return };
+        let started = std::time::Instant::now();
+        self.discovery.insert(peer.clone(), started);
+        tokio::spawn(async move {
+            let Ok(list) = pep.item(&peer, super::DEVICES, None).await else { return };
+            let Ok(ids) = super::wire::device_ids(list.as_ref()) else { return };
+            let _ = reply.send(Request::Discovered { peer, started, cached_at: cache.time, ids });
+        });
+    }
     async fn process(&mut self, request: Request) {
         match request {
+            Request::DiscoverIfStale(peer) => self.discover_if_stale(peer),
+            Request::Discovered { peer, started, cached_at, ids } => {
+                if self.online && self.discovery.get(&peer) == Some(&started) {
+                    if let Some(local) = self.local.as_mut() {
+                        // A newer publication, review or authenticated sender wins.
+                        if let Ok(Some(cache)) = local.cached_devices(&peer) {
+                            if cache.time == cached_at && !cache.needs_refresh {
+                                if let Err(error) = local.save_devices(&peer, &ids) {
+                                    self.status(Some(describe(&error)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Request::DeviceListHint(peer) => {
+                if self.online {
+                    self.discovery.remove(&peer);
+                    if let Some(local) = self.local.as_mut() {
+                        if let Err(error) = local.recheck_devices(&peer, None) {
+                            self.status(Some(describe(&error)));
+                        }
+                    }
+                }
+            }
             Request::DeviceList {peer,ids}=>{
                 if self.online {
+                    self.discovery.remove(&peer);
                     if let Some(local)=self.local.as_mut() {
                         match local.device_list_changed(&peer,ids) {
                             Ok(false)=>{self.ready=false; self.status(Some("Your Legacy device list changed; retry setup".into()));}
@@ -1295,6 +1344,7 @@ impl Worker {
             }
             Request::Online(online) => {
                 self.online = online;
+                self.discovery.clear();
                 if online {
                     if let Err(error) = self.initialize().await {
                         self.status(Some(describe(&error)));
@@ -1489,7 +1539,7 @@ mod tests {
             let envelope=if group {Envelope::parse_room(&outer,owner,202,&room_sender)} else {Envelope::parse(&outer,owner,202)}.unwrap();
             let received=receive_for(&mut receiver,&journal,&outer,&envelope,1795555200000,context).unwrap();
             let (events,result)=mpsc::channel();let (network,_requests)=channel::unbounded_channel();
-            let mut worker=Worker{owner:owner.into(),generation:1,network,events,root:PathBuf::new(),local:None,online:false,ready:false,repair_tx:None};
+            let mut worker=Worker{owner:owner.into(),generation:1,network,events,root:PathBuf::new(),local:None,online:false,ready:false,repair_tx:None,discovery:BTreeMap::new()};
             runtime.block_on(worker.deliver(received,None,alias(envelope.digest))).unwrap();
             let (_,_,BackendEvent::LegacyEncryptedMessage{message:control,..})=result.recv().unwrap() else {panic!("missing decrypted correction")};
             assert_eq!(control.text,correction.text);assert_eq!(control.action,correction.action);assert_eq!(control.mode(),Mode::Legacy);
@@ -1600,6 +1650,7 @@ mod tests {
                 online: false,
                 ready: false,
                 repair_tx: None,
+                discovery: BTreeMap::new(),
             };
             runtime
                 .block_on(worker.deliver(received, None, authenticated_alias))
@@ -1757,7 +1808,7 @@ mod tests {
             let envelope=Envelope::parse_room(&outer,owner,202,&room_sender).unwrap();
             let received=receive_for(&mut receiver,&journal,&outer,&envelope,1795981257000,context).unwrap();
             let (events,result)=mpsc::channel();let (network,_requests)=channel::unbounded_channel();
-            let mut worker=Worker{owner:owner.into(),generation:1,network,events,root:PathBuf::new(),local:None,online:false,ready:false,repair_tx:None};
+            let mut worker=Worker{owner:owner.into(),generation:1,network,events,root:PathBuf::new(),local:None,online:false,ready:false,repair_tx:None,discovery:BTreeMap::new()};
             runtime.block_on(worker.deliver(received,None,alias(envelope.digest))).unwrap();
             let (_,_,BackendEvent::LegacyEncryptedMessage{message:control,..})=result.recv().unwrap() else{panic!("missing decrypted room retraction")};
             assert!(matches!(&control.action,Some(Action::Retract{target,..}) if target==reference));
@@ -1906,6 +1957,7 @@ mod tests {
             online: false,
             ready: false,
             repair_tx: None,
+            discovery: BTreeMap::new(),
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

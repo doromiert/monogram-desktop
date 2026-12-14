@@ -502,7 +502,8 @@ fn expired_discovery_cache_and_manual_trust_send_without_key_iq() {
         pending_repairs:BTreeMap::new(),unreachable:BTreeMap::new()};
     legacy.store.transaction(|tx|{
         for (peer,ids) in [(A,BTreeSet::new()),(B,BTreeSet::from([202]))] {
-            let bytes=serde_json::to_vec(&CachedDevices{time:0,ids}).unwrap();
+            // Original on-disk format, before the refresh marker was added.
+            let bytes=serde_json::to_vec(&serde_json::json!({"time":0, "ids":ids})).unwrap();
             tx.save(crate::crypto::records::DEVICES,peer,0,Some(&bytes))?;
         }
         Ok(())
