@@ -143,11 +143,71 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests;
 
-// Keyrings can become available after login/auto-start. Retry local loading on
-// crypto workers; existing profile/pin checks still forbid replacing identities.
-pub(super) fn keyring_recovery_timer() -> tokio::time::Interval {
-    let delay = std::time::Duration::from_secs(5);
-    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + delay, delay);
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    timer
+// Local keyring availability and remote key publication fail independently.
+// Preserve the deadline across incoming frames so a busy chat cannot starve a retry.
+#[derive(Default)]
+pub(super) struct SetupRetry {
+    deadline: Option<tokio::time::Instant>,
+    publishing: bool,
+    delay: u64,
+}
+
+impl SetupRetry {
+    fn next(
+        &mut self,
+        now: tokio::time::Instant,
+        online: bool,
+        loaded: bool,
+        ready: bool,
+    ) -> Option<tokio::time::Instant> {
+        if !online || ready {
+            *self = Self::default();
+            return None;
+        }
+        if self.publishing != loaded || self.delay == 0 {
+            self.publishing = loaded;
+            self.delay = if loaded { 30 } else { 5 };
+            self.deadline = None;
+        }
+        Some(*self.deadline.get_or_insert(now + std::time::Duration::from_secs(self.delay)))
+    }
+
+    fn fired(&mut self) {
+        self.deadline = None;
+        if self.publishing {
+            self.delay = (self.delay * 2).min(3600);
+        }
+    }
+
+    pub(super) async fn wait(&mut self, online: bool, loaded: bool, ready: bool) {
+        let Some(deadline) = self.next(tokio::time::Instant::now(), online, loaded, ready) else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(deadline).await;
+        self.fired();
+    }
+}
+
+#[cfg(test)]
+mod setup_retry_tests {
+    use super::SetupRetry;
+    use std::time::Duration;
+
+    #[test]
+    fn loaded_keys_still_retry_publication_until_ready() {
+        let now = tokio::time::Instant::now();
+        let mut retry = SetupRetry::default();
+        assert_eq!(retry.next(now, true, false, false), Some(now + Duration::from_secs(5)));
+        let first = Some(now + Duration::from_secs(30));
+        assert_eq!(retry.next(now, true, true, false), first);
+        assert_eq!(retry.next(now + Duration::from_secs(29), true, true, false), first);
+        for seconds in [60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            retry.fired();
+            assert_eq!(retry.next(now, true, true, false), Some(now + Duration::from_secs(seconds)));
+        }
+        assert_eq!(retry.next(now, true, true, true), None);
+        assert_eq!(retry.next(now, true, true, false), first);
+        assert_eq!(retry.next(now, false, true, false), None);
+        assert_eq!(retry.next(now, true, true, false), first);
+    }
 }

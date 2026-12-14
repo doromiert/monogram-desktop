@@ -100,9 +100,14 @@ impl Handle {
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().expect("crypto runtime");
             runtime.block_on(async move{tokio::select!{_=stopped=>{},_=async move {
                 let mut worker=Worker{root:lifecycle::root(),owner,generation,network,events,local:None,online:false,ready:false,reviews:BTreeMap::new()};
-                let mut recovery = super::keyring_recovery_timer();
+                let mut recovery = super::SetupRetry::default();
                 loop {tokio::select! {biased;
-                    _ = recovery.tick(), if worker.online && worker.local.is_none() => { if crate::crypto::vault::unlocked().await { worker.process(Request::Enable).await; } },request=rx.recv()=>{let Some(request)=request else{break};worker.process(request).await;},frame=incoming.recv()=>{let Some(frame)=frame else{break};worker.process(Request::Incoming(frame)).await;},request=preview_frames.recv()=>{let Some(request)=request else{break};worker.process(request).await;}}}
+                    _ = recovery.wait(worker.online, worker.local.is_some(), worker.ready) => {
+                        if worker.local.is_some() || crate::crypto::vault::unlocked().await {
+                            worker.process(Request::Enable).await;
+                        }
+                    },
+                    request=rx.recv()=>{let Some(request)=request else{break};worker.process(request).await;},frame=incoming.recv()=>{let Some(frame)=frame else{break};worker.process(Request::Incoming(frame)).await;},request=preview_frames.recv()=>{let Some(request)=request else{break};worker.process(request).await;}}}
             }=>{}}});
         }).expect("crypto thread");
         Self {
@@ -947,7 +952,7 @@ impl Worker {
                         let known=peer==self.owner || records::cached_devices(&mut local.engine.store,&peer).ok().flatten().is_some();
                         if known {
                             if peer==self.owner && !ids.contains(&local.engine.store.device) {
-                                self.ready=false;self.status(Some("Your OMEMO 2 device list changed; retry setup".into()));
+                                self.ready=false;self.status(Some("Your OMEMO 2 device list changed. Retrying publication automatically.".into()));
                             } else if let Err(error)=records::remember_devices(&mut local.engine.store,&peer,&ids) {self.status(Some(error.to_string()));}
                         }
                     }

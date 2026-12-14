@@ -358,13 +358,17 @@ impl Worker {
         mut frames: channel::Receiver<Request>, mut preview: channel::Receiver<Request>,
         review_results: channel::UnboundedSender<Request>) {
         let mut worker=self;
-                    let mut recovery = crate::crypto::keyring_recovery_timer();
+                    let mut recovery = crate::crypto::SetupRetry::default();
                     let mut reviews = tokio::task::JoinSet::new();
                     let mut pending_reviews = BTreeMap::<String, Request>::new();
                     let mut review_revisions = BTreeMap::<String,u64>::new();
                     let mut review_revision = 0u64;
                     loop { tokio::select! { biased;
-                        _ = recovery.tick(), if worker.online && worker.local.is_none() => { if crate::crypto::vault::unlocked().await { worker.process(Request::Online(true)).await; } },
+                        _ = recovery.wait(worker.online, worker.local.is_some(), worker.ready && !worker.publication_pending) => {
+                            if worker.local.is_some() || crate::crypto::vault::unlocked().await {
+                                worker.process(Request::Enable).await;
+                            }
+                        },
                         request = requests.recv() => {
                             let Some(request) = request else { break };
                             if worker.ready {
@@ -545,12 +549,35 @@ impl Worker {
         let key=format!("cached-devices/{}",native::peer_key(peer,1)?);
         let value=serde_json::to_vec(ids).map_err(|_|Error::Incomplete)?;
         let tx=self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
-        if tx.get(&key)?.as_deref().map(|v|v.as_slice())!=Some(value.as_slice()) {tx.put(&key,Some(&value))?;tx.commit()?;}
+        let refresh = format!("{key}/refresh");
+        let stale = tx.get(&refresh)?.is_some();
+        if stale || tx.get(&key)?.as_deref().map(|v|v.as_slice())!=Some(value.as_slice()) {
+            tx.put(&key,Some(&value))?;
+            if stale { tx.put(&refresh, None)?; }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+    // A verified sender proves that the cached list may be stale. Only a
+    // successful PEP read can turn that sender into an outgoing recipient.
+    fn authenticated_sender(&mut self, peer: &str, sender: u32) -> Result<()> {
+        let known = match self.lists.get(peer) {
+            Some((_, ids)) => ids.contains(&sender),
+            None => self.remembered_devices(peer)?.is_none_or(|ids| ids.contains(&sender)),
+        };
+        if !known {
+            self.lists.remove(peer);
+            let refresh = format!("cached-devices/{}/refresh", native::peer_key(peer, 1)?);
+            let tx = self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
+            tx.put(&refresh, Some(&[1]))?;
+            tx.commit()?;
+        }
         Ok(())
     }
     fn remembered_devices(&mut self, peer: &str) -> Result<Option<BTreeSet<u32>>> {
         let key=format!("cached-devices/{}",native::peer_key(peer,1)?);
         let tx=self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
+        if tx.get(&format!("{key}/refresh"))?.is_some() { return Ok(None); }
         let Some(value)=tx.get(&key)? else{return Ok(None);};
         let ids:BTreeSet<u32>=serde_json::from_slice(&value).map_err(|_|Error::Incomplete)?;
         if ids.len()>128 {return Err(Error::Incomplete);}
@@ -977,6 +1004,16 @@ impl Worker {
             blind,
         )
         .await?;
+        if !received.context.historical && received.context.archive.is_none()
+            && frame.xml.get_child("delay", "urn:xmpp:delay").is_none()
+            && let Some(sid) = frame.xml.get_child("encrypted", NS)
+                .and_then(|e| e.get_child("header", NS))
+                .and_then(|h| bundle::positive(h.attr("sid")).ok())
+            && let Err(error) = self.authenticated_sender(&sender, sid)
+        {
+            // The journal committed. A failed metadata update must not hide plaintext.
+            self.status(Some(describe(&error)));
+        }
         self.deliver(received).await
     }
     async fn deliver(&mut self, received: wire::Received) -> Result<()> {
@@ -1116,7 +1153,7 @@ impl Worker {
                     let known=peer==self.owner || self.remembered_devices(&peer).ok().flatten().is_some();
                     if known {
                         if peer==self.owner && !ids.contains(&self.local.as_ref().unwrap().id) {
-                            self.ready=false; self.status(Some("Your PQ device list changed; retry setup".into()));
+                            self.ready=false; self.status(Some("Your PQ device list changed. Retrying publication automatically.".into()));
                         }else if let Err(error)=self.remember_devices(&peer,&ids) {self.status(Some(error.to_string()));}
                         else {self.lists.insert(peer,(Instant::now(),ids));}
                     }
@@ -1396,6 +1433,30 @@ mod actor_tests {
             assert!(probe_available(Ok(Some(vec![]))).unwrap());
         });
     }
+    #[test]
+    fn new_pq_sender_requires_a_fresh_list_without_granting_a_recipient() {
+        const OWNER: &str = "owner@example.invalid";
+        const PEER: &str = "peer@example.invalid";
+        let (network, _) = channel::unbounded_channel();
+        let (events, _) = mpsc::channel();
+        let mut worker = Worker {
+            owner: OWNER.into(), generation: 1, network, events, root: Default::default(),
+            local: Some(Device::memory(OWNER, 81).unwrap()), online: true, ready: true,
+            publication_pending: false, bundles: BTreeMap::new(), lists: BTreeMap::new(),
+        };
+        let old = BTreeSet::from([82]);
+        worker.remember_devices(PEER, &old).unwrap();
+        worker.lists.insert(PEER.into(), (Instant::now(), old.clone()));
+        worker.authenticated_sender(PEER, 82).unwrap();
+        assert_eq!(worker.remembered_devices(PEER).unwrap(), Some(old.clone()));
+        worker.authenticated_sender(PEER, 83).unwrap();
+        assert!(!worker.lists.contains_key(PEER));
+        assert!(worker.remembered_devices(PEER).unwrap().is_none());
+        // A server-confirmed removal remains authoritative, even after a list mismatch.
+        worker.remember_devices(PEER, &old).unwrap();
+        assert_eq!(worker.remembered_devices(PEER).unwrap(), Some(old));
+    }
+
     #[test]
     fn stale_own_bundle_does_not_block_conversation_blind_trust() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{

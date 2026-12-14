@@ -292,28 +292,31 @@ fn smack_signal_interoperability() {
     let bob = wire::parse_bundle(&bundle_xml).unwrap();
     let (mut alice, journal, _) = fixture(A, 101);
     approve(&mut alice, B, 202, &bob);
-    let rust = encrypt_for(
-        &mut alice,
-        B,
-        "From Rust 🌿",
-        "wire",
-        &[(device(B, 202, &bob), Some(bob))],
-    )
-    .unwrap();
-    let frame = Envelope::parse(&rust, B, 202).unwrap();
-    assert!(frame.keys[0].prekey);
     let mut input = child.stdin.take().unwrap();
-    writeln!(
-        input,
-        "{} {} {}",
-        STANDARD.encode(&frame.keys[0].bytes),
-        STANDARD.encode(&frame.iv),
-        STANDARD.encode(frame.ciphertext.as_ref().unwrap())
-    )
-    .unwrap();
-    drop(input);
+    let mut send = |store: &mut Store, index: usize| {
+        let rust = encrypt_for(
+            store,
+            B,
+            &format!("From Rust 🌿 {index}"),
+            &format!("wire-{index}"),
+            &[(device(B, 202, &bob), (index == 0).then(|| bob.clone()))],
+        )
+        .unwrap();
+        let frame = Envelope::parse(&rust, B, 202).unwrap();
+        assert_eq!(frame.keys[0].prekey, index < 3);
+        writeln!(
+            input,
+            "{} {} {}",
+            STANDARD.encode(&frame.keys[0].bytes),
+            STANDARD.encode(&frame.iv),
+            STANDARD.encode(frame.ciphertext.as_ref().unwrap())
+        )
+        .unwrap();
+    };
+    for index in 0..3 {
+        send(&mut alice, index);
+    }
     let reply = lines.next().unwrap().unwrap();
-    assert!(child.wait().unwrap().success());
     let reply: Vec<_> = reply.split_ascii_whitespace().collect();
     assert_eq!(reply.len(), 4);
     let key = wire::key_xml(101, reply[0] == "true", &STANDARD.decode(reply[1]).unwrap());
@@ -337,6 +340,11 @@ fn smack_signal_interoperability() {
             .text(),
         "From Smack 🌙"
     );
+    for index in 3..6 {
+        send(&mut alice, index);
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

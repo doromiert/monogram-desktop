@@ -15,12 +15,18 @@ the APK after user action. Desktop opens the official release page and directs
 packaged installations to the package manager. Until the first stable desktop
 release is published, a manual check reports that no release is available.
 
-Desktop Legacy OMEMO rechecks a stale device list in the background when a
-conversation opens. A live authenticated sender missing from the list or a
-server-assigned PEP item ID can require reconciliation before a reply. The
-client keeps old keys and sessions without treating them as proof that a
-recipient is still active. Android 0.2.271 accepts the Classic OMEMO 2 device
-list and versioned snapshot in separate slots during startup.
+Desktop and Android 0.2.271 publish Legacy and OMEMO 2 (PQ) keys on login
+and continue to support Classic OMEMO 2. A failed publication retries
+independently, starting after 30 seconds and backing off to one hour. The
+chat's send mode only controls outgoing encryption. Incoming messages use
+the envelope's own protocol and the contact's trust policy even while a
+publication is pending. Explicitly rejected devices remain blocked.
+
+Both clients recheck stale Legacy and PQ device lists before replying when
+a live authenticated sender is missing. Only the server's published list
+can add recipients. Existing keys and sessions survive this check. Android
+also accepts the Classic device list and versioned snapshot in separate
+storage slots during startup.
 
 Desktop now opens local storage in a worker and shows the most recent messages
 while older history loads. It reuses conversation rows and message widgets and

@@ -21,10 +21,14 @@ OMEMO second. The checks discard their ciphertext. A failed connection, timeout
 or storage operation does not select plaintext. The per-conversation result
 expires after 24 hours or when its trust or sending policy changes.
 
-Each protocol has its own fingerprint review. Contact and room blind trust are on by default after their account-scoped one-time upgrades; later opt-outs remain in force. Blind trust applies to
-both standard versions for the selected contact. It keeps explicit blocks and
-never approves other devices on your own account. Compare and approve those
-fingerprints on each device to read encrypted copies of sent messages.
+Each protocol has its own fingerprint review. Contact and room blind trust
+default to on after the one-time account upgrade. Later opt-outs and explicit
+blocks remain in force. Both clients publish Legacy and OMEMO 2 keys at
+login regardless of the sending preference. Incoming messages use the
+profile named by their encrypted envelope. A new live sender can trigger
+a device-list refresh, but a stored session alone never adds a recipient.
+If a message arrived without a key for this device, changing the sending
+preference cannot recover its contents.
 
 Legacy protects the message body. Quoted reply text and forwarding fallback
 text can travel inside that body. Outer reply, poll and action metadata do not

@@ -80,6 +80,8 @@ struct CachedDevices {
     ids: BTreeSet<u32>,
     #[serde(default)]
     needs_refresh: bool,
+    #[serde(default)]
+    checked_sessions: bool,
 }
 impl CachedDevices {
     fn expired(&self) -> bool {
@@ -392,9 +394,17 @@ impl Legacy {
             let Some(bytes) = tx.load(crate::crypto::records::DEVICES, peer, 0)? else {
                 return Ok(None);
             };
-            let cached: CachedDevices = serde_json::from_slice(&bytes).map_err(|_| Error::Incomplete)?;
+            let mut cached: CachedDevices = serde_json::from_slice(&bytes).map_err(|_| Error::Incomplete)?;
             if cached.ids.len() > 500 || cached.ids.iter().any(|id| address(peer, *id).is_err()) {
                 return Err(Error::Incomplete);
+            }
+            // Older clients never invalidated a warm list after authenticated
+            // traffic from a new phone. Check that gap once, even before expiry.
+            if !cached.checked_sessions {
+                cached.needs_refresh |= tx.peer_ids(SESSION, peer)?.iter().any(|id| !cached.ids.contains(id));
+                cached.checked_sessions = true;
+                let bytes = serde_json::to_vec(&cached).map_err(|_| Error::Incomplete)?;
+                tx.save(crate::crypto::records::DEVICES, peer, 0, Some(&bytes))?;
             }
             Ok(Some(cached))
         })
@@ -404,7 +414,7 @@ impl Legacy {
         self.store.transaction(|tx| tx.save(crate::crypto::records::DEVICES, peer, 0, Some(&bytes)))
     }
     fn save_devices(&mut self, peer: &str, ids: &BTreeSet<u32>) -> Result<()> {
-        self.write_devices(peer, &CachedDevices { time: now(), ids: ids.clone(), needs_refresh: false })
+        self.write_devices(peer, &CachedDevices { time: now(), ids: ids.clone(), needs_refresh: false, checked_sessions: true })
     }
     // Never add a sender to the recipient list just because it has a session.
     // It may already have been removed. Only a fresh publication can include it.
