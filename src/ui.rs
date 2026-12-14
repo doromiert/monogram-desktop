@@ -37,6 +37,7 @@ pub struct Ui {
     pub uploads: RefCell<crate::upload_ui::Uploads>,
     pub downloads: RefCell<crate::downloads::Downloads>,
     pub window: adw::ApplicationWindow,
+    pub(crate) updates: RefCell<crate::app_updates::Updates>,
     pub toast: adw::ToastOverlay,
     pub(crate) feedback: RefCell<crate::toast_routing::Feedback>,
     pub overlay: gtk::Overlay,
@@ -332,6 +333,7 @@ impl Ui {
             uploads: RefCell::new(Default::default()),
             downloads: RefCell::new(Default::default()),
             window,
+            updates: RefCell::new(Default::default()),
             toast,
             feedback: RefCell::new(crate::toast_routing::Feedback::default()),
             overlay,
@@ -999,6 +1001,7 @@ impl Ui {
         self.action("new-chat", |s| s.new_chat());
         self.action("accounts", |s| s.accounts_dialog());
         self.action("preferences", |s| s.preferences());
+        self.action("check-updates", |s| crate::app_updates::check(s, true));
         self.action("about", |s| s.about());
         self.action("device-sync", |s| crate::lan_sync_ui::show(s));
         self.action("shortcuts", |s| s.shortcuts());
@@ -1097,6 +1100,7 @@ impl Ui {
             ("Accounts", "accounts"),
             ("Preferences", "preferences"),
             ("Keyboard Shortcuts", "shortcuts"),
+            ("Check for Updates", "check-updates"),
             ("About Monogram", "about"),
         ] {
             section.append(Some(title), Some(&format!("win.{action}")))

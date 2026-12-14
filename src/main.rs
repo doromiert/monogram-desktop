@@ -3,6 +3,7 @@ mod account_deletion;
 mod adhoc;
 mod adhoc_ui;
 mod action_store;
+mod app_updates;
 mod attachment_ui;
 mod audio_ui;
 mod avatar;
@@ -288,6 +289,7 @@ fn finish_startup(
             gtk::glib::idle_add_local_once(move || ui.toggle_media());
         }
         crate::sender_client::prepare();
+        crate::app_updates::install(&reconnect);
         if !reconnect.smoke {
             // Let the interface paint before restoring the account and transport.
             gtk::glib::idle_add_local_once(move || reconnect.reconnect_saved());
