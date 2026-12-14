@@ -1284,6 +1284,9 @@ mod tests {
                 })
                 .unwrap();
         }
+        // This scenario exercises manual verification and later approval.
+        history.set_blind_trust("carol@localhost", "dave@localhost", false).unwrap();
+        history.set_blind_trust("dave@localhost", "carol@localhost", false).unwrap();
         let (alice, a) = start("carol");
         let (bob, b) = start("dave");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1361,7 +1364,8 @@ mod tests {
             BackendEvent::Message { message, .. } => message,
             _ => unreachable!(),
         };
-        assert!(unavailable.unavailable && !unavailable.encrypted);
+        assert!(unavailable.unavailable && unavailable.encrypted);
+        assert_eq!(unavailable.mode(), crate::encryption_policy::Mode::Omemo2);
         assert!(!unavailable.ciphertext.is_empty());
         assert!(!unavailable.text.contains("Live encrypted"));
         let mut state = State::live("dave@localhost", vec![]);
@@ -1450,7 +1454,14 @@ mod tests {
                             .attr("id".try_into().unwrap(), "current").append(list).build()).build()).build()
             };
             let merged = pep::add_own(Some(&original), 999).unwrap();
+            let ids = pep::ids(Some(&merged)).unwrap();
             requests.request(owner, Kind::Set, publish_list(merged)).await.unwrap();
+            // The test publishes directly over IQ. Deliver the corresponding PEP
+            // event before probing so the cached list includes the new device.
+            assert!(alice.send(Command::Crypto(Request::DeviceList {
+                peer: owner.into(),
+                ids,
+            })));
             let send = |body: &str| {
                 let wire_id = new_id();
                 assert!(alice.send(Command::Send {
@@ -1480,9 +1491,13 @@ mod tests {
             assert_eq!(aux_rows[0].trust, "Undecided");
             history.set_blind_trust(owner, peer, false).unwrap();
             assert!(matches!(probe(&alice, peer).await, Err(Error::OwnDeviceTrustRequired)));
-            let (reply, selected) = oneshot::channel();
-            assert!(alice.send(Command::ChooseEncryption { peer: peer.into(), reply, skip_unreachable: false }));
-            assert!(matches!(tokio::time::timeout(Duration::from_secs(15), selected).await.unwrap().unwrap(), Err(Error::OwnDeviceTrustRequired)));
+            // Automatic selection probes PQ and Legacy. Exercise this Classic
+            // identity with an explicit Classic send as well as the probe.
+            let blocked = send("Do not omit an undecided own device");
+            let result = wait(&a, |event| matches!(event,
+                BackendEvent::Failed { id, .. } | BackendEvent::Sent { id, .. } if id == &blocked
+            ));
+            assert!(matches!(result, BackendEvent::Failed { .. }));
             history.set_blind_trust(owner, peer, true).unwrap();
             assert!(probe(&alice, peer).await.unwrap(), "Conversation blind trust approves authenticated own-device copies");
 

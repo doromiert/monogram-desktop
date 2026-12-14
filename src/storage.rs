@@ -150,12 +150,22 @@ impl Store {
         let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Immediate)?;
         let excluded:String=tx.query_row("SELECT COALESCE((SELECT value FROM preferences WHERE key=?),'')",[format!("lan-sync-excluded:{}",a.jid)],|r|r.get(0))?;
         if excluded=="true"{return Err(rusqlite::Error::InvalidQuery);}
-        tx.execute("INSERT INTO accounts VALUES (?,?) ON CONFLICT(jid) DO UPDATE SET config=excluded.config",rusqlite::params![a.jid,serde_json::to_string(a).unwrap()])?;tx.commit()
+        self.write_account(a)?;
+        tx.commit()
     }
     pub fn save_account(&self, a: &Account) -> rusqlite::Result<()> {
+        // Account switching already holds an immediate transaction.
+        let tx = self.db.is_autocommit().then(|| self.db.unchecked_transaction()).transpose()?;
         self.db.execute("DELETE FROM preferences WHERE key=?",[format!("lan-sync-excluded:{}",a.jid)])?;
-        self.db.execute("INSERT INTO accounts VALUES (?,?) ON CONFLICT(jid) DO UPDATE SET config=excluded.config",params![a.jid,serde_json::to_string(a).unwrap()])?;
+        self.write_account(a)?;
+        if let Some(tx) = tx { tx.commit()?; }
         Ok(())
+    }
+    fn write_account(&self, a: &Account) -> rusqlite::Result<()> {
+        self.db.execute("INSERT INTO accounts VALUES (?,?) ON CONFLICT(jid) DO UPDATE SET config=excluded.config",params![a.jid,serde_json::to_string(a).unwrap()])?;
+        // Finish the one-time defaults before the first user choice. Otherwise
+        // another worker opening the new account can reset a fresh opt-out.
+        self.apply_chat_defaults(&a.jid)
     }
     pub fn pref(&self, key: &str, default: &str) -> String {
         self.db
