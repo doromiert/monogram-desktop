@@ -1,5 +1,27 @@
 # Feature parity ledger
 
+Desktop and Android 0.2.271 attach [sender diagnostics](PROPOSED_XEP_SENDER_CLIENT.md)
+to new chat and room messages. Message details can show the self-reported
+platform, version, OS and public protocol device number even when the text
+cannot be decrypted. The fields travel outside encryption and remain optional
+for older messages. They have no role in trust or key selection.
+
+Both clients check their own GitHub releases at startup and hourly during
+active use. They check on return when due and retry failures after 15 minutes.
+Manual checks bypass the schedule. Automatic prompts wait while the user is
+typing. Dismissing a reminder requires an explicit acknowledgment each time.
+Update stays available without checking the box. Android downloads and verifies
+the APK after user action. Desktop opens the official release page and directs
+packaged installations to the package manager. Until the first stable desktop
+release is published, a manual check reports that no release is available.
+
+Desktop Legacy OMEMO rechecks a stale device list in the background when a
+conversation opens. A live authenticated sender missing from the list or a
+server-assigned PEP item ID can require reconciliation before a reply. The
+client keeps old keys and sessions without treating them as proof that a
+recipient is still active. Android 0.2.271 accepts the Classic OMEMO 2 device
+list and versioned snapshot in separate slots during startup.
+
 Desktop now opens local storage in a worker and shows the most recent messages
 while older history loads. It reuses conversation rows and message widgets and
 persists drafts, settings and outgoing messages separately. These changes are
