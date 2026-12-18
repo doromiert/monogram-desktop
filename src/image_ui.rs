@@ -269,13 +269,14 @@ impl Ui {
             file.clone(),
             mime.to_owned(),
         );
-        gio::spawn_blocking(move || {
-            let Ok(db) = rusqlite::Connection::open(path) else {
-                return;
-            };
-            let _ = db.busy_timeout(std::time::Duration::from_millis(250));
-            let store = crate::storage::Store { db };
-            let _ = store.remember_image(&owner, &peer, &id, &file, &mime, width, height, animated);
+        glib::MainContext::default().spawn_local(async move {
+            let _ = crate::storage::Store::retry_blocking(std::sync::Arc::new(move || {
+                let db = rusqlite::Connection::open(&path)?;
+                let _ = db.busy_timeout(std::time::Duration::from_millis(250));
+                let store = crate::storage::Store { db };
+                store.remember_image(&owner, &peer, &id, &file, &mime, width, height, animated)
+            }))
+            .await;
         });
     }
     pub(crate) fn attachment_is_current(
@@ -341,6 +342,7 @@ impl Ui {
         let stage = gtk::Overlay::builder().child(&button).halign(gtk::Align::Start).build();
         let motion_button = crate::motion_photo_ui::button();
         stage.add_overlay(&motion_button);
+        let star = crate::gif_star::Star::attach(&stage);
         content.append(&stage);
         let motion = Rc::new(RefCell::new(None::<Rc<crate::motion_photo_ui::MotionPhoto>>));
         let click_motion = motion.clone();
@@ -361,6 +363,7 @@ impl Ui {
         let fallback = controls.downgrade();
         let location = content.downgrade();
         let badge = motion_button.downgrade();
+        let preview = file.gif_candidate().then(crate::gif_progressive_ui::GifPreview::default);
         let load = move || {
             let (Some(ui), Some(picture), Some(button)) =
                 (weak.upgrade(), p.upgrade(), b.upgrade())
@@ -370,7 +373,7 @@ impl Ui {
             if ui.state.borrow().account != owner {
                 return glib::ControlFlow::Break;
             }
-            if picture.paintable().is_some() {
+            if picture.paintable().is_some() && !preview.as_ref().is_some_and(|p| p.showing()) {
                 return glib::ControlFlow::Break;
             }
             let Some(location) = location.upgrade() else {
@@ -383,6 +386,12 @@ impl Ui {
                 return glib::ControlFlow::Break;
             }
             let ready = ui.cached_image_source(&file);
+            if ready.is_none()
+                && let (Some(preview), Some(controls)) = (preview.as_ref(), fallback.upgrade())
+            {
+                let running = ui.downloads.borrow().progressive(&owner, &file);
+                preview.tick(&ui, running, &picture, &button, &controls);
+            }
             let source = ready.clone().or_else(|| {
                 crate::downloads::account_root(&owner)
                     .ok()
@@ -393,6 +402,11 @@ impl Ui {
                 let priority = if ui.in_chat_viewport(&location) { 2 } else { 0 };
                 match ui.image_with_priority(&file, &path, edge, priority, ready.is_some()) {
                     Some(Ok(image)) => {
+                        if let Some(preview) = preview.as_ref() {
+                            preview.stop();
+                            button.set_can_target(true);
+                            button.set_focusable(true);
+                        }
                         ui.remember_media_metadata(
                             &owner,
                             &peer,
@@ -417,6 +431,9 @@ impl Ui {
                         }
                         if let Some(controls) = fallback.upgrade() {
                             crate::widgets::reveal_media(&controls, &image.texture);
+                        }
+                        if image.mime == "image/gif" && !sticker {
+                            bind_gif_star(&star, &owner, &path, file.name.trim_end_matches(".gif"));
                         }
                         if image.animated {
                             let weak = Rc::downgrade(&ui);
@@ -821,4 +838,63 @@ impl Ui {
         self.media_mode.replace("shared-media".into());
         self.utility.set_show_sidebar(true);
     }
+}
+
+/// Whether the account's GIF favorites already hold the bytes of this downloaded file.
+pub(crate) async fn gif_is_favorite(owner: &str, path: std::path::PathBuf) -> bool {
+    match crate::gifs::Library::open(owner).await {
+        Ok(library) => matches!(library.favorite_for_file(path).await, Ok(Some(_))),
+        Err(_) => false,
+    }
+}
+/// Save or remove a downloaded GIF in the account's favorites. Saving copies the file into the
+/// private library after the usual GIF validation.
+pub(crate) async fn set_gif_favorite(
+    owner: &str,
+    path: std::path::PathBuf,
+    title: String,
+    want: bool,
+) -> Result<(), crate::gifs::Error> {
+    let library = crate::gifs::Library::open(owner).await?;
+    match (want, library.favorite_for_file(path.clone()).await?) {
+        (true, None) => {
+            library
+                .import_local(path, title, crate::gifs::Request::new())
+                .await?;
+        }
+        (false, Some(item)) => {
+            library
+                .set_favorite(item, false, crate::gifs::Request::new())
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// Wire the hover star over a chat GIF to the account's GIF favorites.
+pub(crate) fn bind_gif_star(star: &crate::gif_star::Star, owner: &str, path: &std::path::Path, title: &str) {
+    star.set_eligible(true);
+    let title = title.to_owned();
+    let (owner, path) = (owner.to_owned(), path.to_owned());
+    {
+        let (star, owner, path) = (star.clone(), owner.clone(), path.clone());
+        glib::spawn_future_local(async move {
+            star.set_saved(gif_is_favorite(&owner, path).await);
+        });
+    }
+    star.connect_requested(move |star, want| {
+        star.set_busy(true);
+        let (star, owner, path, title) = (star.clone(), owner.clone(), path.clone(), title.clone());
+        glib::spawn_future_local(async move {
+            let result = set_gif_favorite(&owner, path, title, want).await;
+            star.set_busy(false);
+            match result {
+                Ok(()) => star.button().set_tooltip_text(None),
+                Err(error) => {
+                    star.set_saved(!want);
+                    star.button().set_tooltip_text(Some(&error.to_string()));
+                }
+            }
+        });
+    });
 }

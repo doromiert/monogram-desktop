@@ -2,11 +2,25 @@ use crate::{
     history_window::{PAGE, SCREENS, Side, retained},
     messages::ScrollTarget,
     model::{Message, MessagePreview},
+    storage::Store,
     ui::Ui,
 };
 use adw::prelude::*;
 use gtk::glib;
 use std::{collections::HashSet, rc::Rc};
+
+/// The newest page, or the page around the message being jumped to.
+fn read_timeline(
+    store: &Store,
+    account: &str,
+    peer: &str,
+    target: Option<&str>,
+) -> rusqlite::Result<Vec<Message>> {
+    match target {
+        Some(id) => store.history_around(account, peer, id),
+        None => store.try_history(account, peer, None, PAGE),
+    }
+}
 
 impl Ui {
     pub fn timeline_scope_changed(&self) {
@@ -161,6 +175,7 @@ impl Ui {
                 limit,
             )
         };
+        let edge = boundary.clone();
         let Some(revision) = self.history_window.begin() else {
             return;
         };
@@ -180,10 +195,13 @@ impl Ui {
             if !ui.finish_history_query(&owner, &peer, generation, revision) {
                 return;
             }
-            if ui.history_window.content_revision() != content {
-                ui.schedule_history_maintenance();
-                return;
-            }
+            // Read a stale page again here, where no message can arrive in between. Retrying
+            // in the background never finishes while history sync keeps saving messages.
+            let result = if ui.history_window.content_revision() != content {
+                ui.store.history_side(&owner, &peer, (&edge.0, &edge.1), side, limit)
+            } else {
+                result
+            };
             match result {
                 Ok(mut page) => {
                     ui.history_window.end(side, page.len() < limit as usize);
@@ -250,21 +268,17 @@ impl Ui {
             let (account, chat, id) = (owner.clone(), peer.clone(), target.clone());
             let result = ui
                 .store
-                .read_snapshot(move |store| {
-                    if let Some(id) = id {
-                        store.history_around(&account, &chat, &id)
-                    } else {
-                        store.try_history(&account, &chat, None, PAGE)
-                    }
-                })
+                .read_snapshot(move |store| read_timeline(store, &account, &chat, id.as_deref()))
                 .await;
             if !ui.finish_history_query(&owner, &peer, generation, revision) {
                 return;
             }
-            if ui.history_window.content_revision() != content {
-                ui.load_timeline(target);
-                return;
-            }
+            // As in `page_timeline`: starting over would never land during a history sync.
+            let result = if ui.history_window.content_revision() != content {
+                read_timeline(&ui.store, &owner, &peer, target.as_deref())
+            } else {
+                result
+            };
             match result {
                 Ok(page) if page.is_empty() && target.is_some() => {
                     ui.history_window.end(Side::Newer, was_newest);
@@ -402,11 +416,13 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{Account, State};
     use gtk::{gdk, gio};
     use std::time::{Duration, Instant};
+
+    thread_local!(pub(crate) static DISK_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
     #[track_caller]
     fn wait(ui: &Ui, mut condition: impl FnMut() -> bool) {
@@ -730,5 +746,110 @@ mod tests {
         wait(&ui, || ui.selected.borrow().len() == 24);
         assert_eq!(ui.store.history(OWNER, PEER, None, 100).len(), 25);
         ui.window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn jump_to_unloaded_message_survives_archive_replay() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.JumpReplayFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        // A throwaway directory: this test must never open the person's real history.
+        let state_home = std::env::temp_dir().join(format!("monogram-jump-{}", std::process::id()));
+        // SAFETY: GTK tests run alone, one per process, and no other thread has started.
+        unsafe { std::env::set_var("XDG_STATE_HOME", &state_home) };
+        DISK_STORE.set(true);
+        let ui = Ui::new(&app, true);
+        DISK_STORE.set(false);
+        assert!(ui.store.on_disk_under(&state_home));
+        let owner = "alice@fixture.invalid";
+        let peer = "busy@fixture.invalid";
+        ui.store
+            .save_account(&Account {
+                jid: owner.into(),
+                host: String::new(),
+                port: 5222,
+                direct_tls: false,
+            })
+            .unwrap();
+        let mut fixture = State::live(owner, vec![]);
+        fixture.active = fixture.chat_for("other@fixture.invalid").id.clone();
+        let chat = fixture.chat_for(peer);
+        for n in 0..300 {
+            chat.messages.push(Message {
+                id: format!("m-{n:03}"),
+                wire_id: format!("m-{n:03}"),
+                sender: peer.into(),
+                text: format!("Message {n}{}", "\nline".repeat(n % 5)),
+                timestamp: format!("2026-11-12T{:02}:{:02}:00Z", 10 + n / 60, n % 60),
+                ..Default::default()
+            });
+        }
+        let chat_id = chat.id.clone();
+        ui.store.save(&fixture).unwrap();
+        ui.activate_state(ui.store.load_windowed(owner));
+        ui.window.set_default_size(900, 520);
+        ui.window.present();
+        wait(&ui, || ui.timeline.is_mapped());
+        let replay = ui.store.history(owner, peer, None, 50);
+        // m-150 is far from the loaded window; m-285 shares the newest page.
+        for target in ["m-150", "m-285"] {
+            ui.select_chat("other@fixture.invalid");
+            wait(&ui, || !ui.history_window.busy());
+            ui.select_chat(&chat_id);
+            // Like the backend pump: a timer that is due again as soon as a slow event returns.
+            // It exists before the load, so GLib dispatches it ahead of the load's completion.
+            let landed = Rc::new(std::cell::Cell::new(false));
+            let source = {
+                let (ui, landed, replay) = (ui.clone(), landed.clone(), replay.clone());
+                let mut pending = replay.into_iter().cycle().take(100);
+                let source = Rc::new(std::cell::Cell::new(true));
+                let running = source.clone();
+                crate::ui::repeat_after_gap(Duration::from_millis(30), move || {
+                    let (top, height, _) = ui.history_bounds();
+                    let in_view = ui.bubbles.borrow().get(target)
+                        .and_then(|bubble| bubble.compute_bounds(&ui.timeline))
+                        .is_some_and(|b| f64::from(b.y()) >= top - 1. && f64::from(b.y()) < top + height);
+                    landed.set(landed.get() || in_view && ui.timeline.opacity() > 0.99);
+                    match pending.next() {
+                        Some(message) => {
+                            ui.receive_message(owner, peer.into(), message, true, None);
+                            std::thread::sleep(Duration::from_millis(60));
+                            glib::ControlFlow::Continue
+                        }
+                        None => {
+                            running.set(false);
+                            glib::ControlFlow::Break
+                        }
+                    }
+                });
+                source
+            };
+            ui.highlight(target);
+            // The first event is already due when the main loop next runs.
+            std::thread::sleep(Duration::from_millis(60));
+            let until = Instant::now() + Duration::from_secs(20);
+            while source.get() && Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let landed_during_replay = landed.get();
+            assert!(landed_during_replay, "{target} was never shown while history kept arriving");
+            wait(&ui, || !ui.history_window.busy() && ui.message_scroll.borrow().is_none());
+            let (top, height, _) = ui.history_bounds();
+            let bubble = ui.bubbles.borrow().get(target).cloned();
+            let y = bubble
+                .and_then(|bubble| bubble.compute_bounds(&ui.timeline))
+                .map(|bounds| f64::from(bounds.y()));
+            assert!(
+                y.is_some_and(|y| y >= top - 1. && y < top + height),
+                "{target} must stay in view: y={y:?} viewport={top}+{height}"
+            );
+        }
+        ui.window.close();
+        let _ = std::fs::remove_dir_all(state_home);
     }
 }

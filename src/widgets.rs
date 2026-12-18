@@ -739,6 +739,9 @@ mod image_imp {
         pub max_height: Cell<i32>,
         pub borderless: Cell<bool>,
         pub circular: Cell<bool>,
+        /// `invalidate-contents` and `invalidate-size` of `paintable`, so an animated paintable
+        /// (a video sink, a media stream) is redrawn on every frame.
+        pub signals: RefCell<Vec<glib::SignalHandlerId>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for AspectImage {
@@ -746,7 +749,11 @@ mod image_imp {
         type Type = super::AspectImage;
         type ParentType = gtk::Widget;
     }
-    impl ObjectImpl for AspectImage {}
+    impl ObjectImpl for AspectImage {
+        fn dispose(&self) {
+            self.obj().watch(None);
+        }
+    }
     impl WidgetImpl for AspectImage {
         fn request_mode(&self) -> gtk::SizeRequestMode {
             gtk::SizeRequestMode::HeightForWidth
@@ -902,8 +909,39 @@ impl AspectImage {
                 self.queue_resize();
             }
         }
+        self.watch(paintable.as_ref());
         self.imp().paintable.replace(paintable);
         self.queue_draw();
+    }
+    /// Follows `paintable`'s changes instead of the old paintable's.
+    fn watch(&self, paintable: Option<&gdk::Paintable>) {
+        let old = self.imp().paintable.borrow().clone();
+        if old.as_ref() == paintable {
+            return;
+        }
+        let signals = self.imp().signals.take();
+        if let Some(old) = old {
+            for signal in signals {
+                old.disconnect(signal);
+            }
+        }
+        let Some(paintable) = paintable else { return };
+        let image = self.downgrade();
+        let contents = paintable.connect_invalidate_contents(move |_| {
+            if let Some(image) = image.upgrade() {
+                image.queue_draw();
+            }
+        });
+        let image = self.downgrade();
+        let size = paintable.connect_invalidate_size(move |paintable| {
+            let Some(image) = image.upgrade() else { return };
+            let ratio = paintable.intrinsic_aspect_ratio();
+            if !image.imp().cover.get() && !image.imp().circular.get() && ratio > 0. && (image.imp().ratio.replace(ratio) - ratio).abs() > 0.001 {
+                image.queue_resize();
+            }
+            image.queue_draw();
+        });
+        self.imp().signals.replace(vec![contents, size]);
     }
     pub fn thumbnail(width: i32, borderless: bool) -> Self {
         let obj: Self = glib::Object::new();
@@ -1071,14 +1109,19 @@ pub(crate) fn texture_from_pixbuf(pixbuf: &gtk::gdk_pixbuf::Pixbuf) -> gdk::Text
     )
     .upcast()
 }
-pub fn reveal_media(controls: &gtk::Box, paintable: &impl IsA<gdk::Paintable>) {
-    controls.remove_css_class("media-preview-error");
-    controls.set_tooltip_text(None);
+/// Give the bubble's placeholder the picture's proportions, keeping the controls.
+pub fn set_media_ratio(controls: &gtk::Box, paintable: &impl IsA<gdk::Paintable>) {
     if let Some(overlay) = controls.parent().and_downcast::<gtk::Overlay>()
         && let Some(placeholder) = overlay.child().and_downcast::<AspectImage>()
     {
         placeholder.set_ratio(paintable.intrinsic_aspect_ratio());
     }
+}
+pub fn reveal_media(controls: &gtk::Box, paintable: &impl IsA<gdk::Paintable>) {
+    controls.remove_css_class("media-preview-error");
+    controls.remove_css_class("progressive-preview");
+    controls.set_tooltip_text(None);
+    set_media_ratio(controls, paintable);
     controls.set_visible(false);
 }
 
@@ -1128,6 +1171,9 @@ mod gif_imp {
                 let Some(obj) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
+                if crate::focus_pause::frozen() {
+                    return glib::ControlFlow::Continue;
+                }
                 if let Some(ref iter) = *obj.imp().frame.borrow() {
                     iter.advance(std::time::SystemTime::now());
                 }
@@ -1294,21 +1340,63 @@ pub fn transfer_progress_ring(
 
 /// Standard model-backed menu, matching Nautilus's PopoverMenu/GMenu pattern.
 pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
-    let model=gio::Menu::new();
-    for (title,key) in items {
+    context_menu_with(items,&[],activate)
+}
+
+/// Adds the `destructive-item` class to the menu buttons labelled with one of `titles`.
+fn mark_destructive(widget:&gtk::Widget, titles:&[String]) {
+    if widget.css_name()=="modelbutton" && widget.find_property("text").is_some() {
+        let text=widget.property::<Option<String>>("text").unwrap_or_default();
+        if titles.contains(&text) {widget.add_css_class("destructive-item");}
+    }
+    let mut child=widget.first_child();
+    while let Some(w)=child {mark_destructive(&w,titles);child=w.next_sibling();}
+}
+
+/// Like `context_menu`, with native GMenu submenus (Nautilus "Open With" pattern) after the flat
+/// items. Submenu entries use the same `context.activate` action; empty submenus are skipped.
+pub(crate) fn context_menu_with(items:&[(String,String)], submenus:&[(String,Vec<(String,String,String)>)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
+    fn entry(title:&str,key:&str)->gio::MenuItem {
         let item=gio::MenuItem::new(Some(title),None);
         item.set_action_and_target_value(Some("context.activate"),Some(&key.to_variant()));
-        model.append_item(&item);
+        item
+    }
+    let model=gio::Menu::new();
+    for (title,key) in items {model.append_item(&entry(title,key));}
+    for (title,entries) in submenus {
+        if entries.is_empty() {continue;}
+        let sub=gio::Menu::new();
+        for (title,key,icon) in entries {
+            let item=entry(title,key);
+            if !icon.is_empty() {item.set_icon(&gio::ThemedIcon::new(icon));}
+            sub.append_item(&item);
+        }
+        model.append_submenu(Some(title),&sub);
     }
     let popup=gtk::PopoverMenu::from_model(Some(&model));
     popup.set_has_arrow(false);popup.set_halign(gtk::Align::Start);popup.set_width_request(200);
+    // GMenu has no per-item style, so mark destructive entries once the buttons exist.
+    let destructive:Vec<String>=items.iter().filter(|(_,key)|key.starts_with("folder-delete:")).map(|(title,_)|title.clone()).collect();
+    if !destructive.is_empty() {
+        popup.connect_map(move|popup|mark_destructive(popup.upcast_ref(),&destructive));
+    }
     let group=gio::SimpleActionGroup::new();
     let action=gio::SimpleAction::new("activate",Some(glib::VariantTy::STRING));
     let weak=popup.downgrade();
+    let activate=Rc::new(activate);
     action.connect_activate(move|_,value| {
-        let Some(key)=value.and_then(|value|value.str()) else{return};
-        if let Some(popup)=weak.upgrade() {popup.popdown();}
-        activate(key);
+        let Some(key)=value.and_then(|value|value.str()).map(str::to_owned) else{return};
+        let popup=weak.upgrade();
+        if let Some(popup)=&popup {popup.popdown();}
+        // The callback may rebuild the very list this popover is parented to (mute, pin, archive).
+        // Run it after the popover has let go of its parent, never while it still points at a row
+        // that is about to be destroyed: the idle below is queued behind the one `connect_closed`
+        // schedules, and unparents first in case that one has not run yet.
+        let activate=activate.clone();
+        glib::idle_add_local_once(move||{
+            if let Some(popup)=&popup {if popup.parent().is_some(){popup.unparent();}}
+            activate(&key);
+        });
     });
     group.add_action(&action);popup.insert_action_group("context",Some(&group));
     popup.connect_closed(|popup| {
@@ -1316,6 +1404,23 @@ pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'sta
         let popup=popup.clone();glib::idle_add_local_once(move||{if popup.parent().is_some(){popup.unparent();}});
     });
     popup
+}
+
+/// Hangs `popup` on `parent` and unparents it again when `parent` is destroyed.
+///
+/// A popover set on a widget with `set_parent` must be unparented by its owner before that
+/// widget goes away. When a menu choice rebuilds the widget (removing it from its container),
+/// the popover was left holding a pointer to the dead widget, and the idle in `context_menu`
+/// that cleans up read it: `assertion failed: instance_of::<Self>(ptr)`, a non-unwinding panic
+/// that aborted the app.
+pub(crate) fn attach_popover(popup:&gtk::PopoverMenu, parent:&gtk::Widget) {
+    popup.set_parent(parent);
+    let popup=popup.downgrade();
+    parent.connect_destroy(move|_| {
+        if let Some(popup)=popup.upgrade() {
+            if popup.parent().is_some() {popup.popdown();popup.unparent();}
+        }
+    });
 }
 
 pub(crate) fn style_context_button(button:&gtk::Button) {
@@ -1326,6 +1431,23 @@ pub(crate) fn style_context_button(button:&gtk::Button) {
 #[cfg(test)]
 mod context_menu_tests {
     use super::*;
+    #[gtk::test]
+    #[ignore="requires a private GTK display and D-Bus"]
+    fn an_action_that_destroys_the_popover_parent_does_not_crash() {
+        adw::init().unwrap();
+        let list=gtk::ListBox::new();let row=gtk::ListBoxRow::new();row.set_child(Some(&gtk::Label::new(Some("Chat"))));list.append(&row);
+        let window=gtk::Window::builder().default_width(300).default_height(300).child(&list).build();window.present();
+        let pump=||{let until=std::time::Instant::now()+std::time::Duration::from_millis(300);while std::time::Instant::now()<until{glib::MainContext::default().iteration(false);std::thread::sleep(std::time::Duration::from_millis(2));}};pump();
+        let ran=Rc::new(Cell::new(false));let seen=ran.clone();let target=list.clone();
+        // Like "chat-mute": the action rebuilds the list, destroying the row the popover hangs from.
+        let popup=context_menu(&[("Mute".into(),"mute".into())],move|_|{while let Some(child)=target.first_child(){target.remove(&child);}seen.set(true);});
+        popup.set_parent(&row);popup.popup();pump();
+        popup.activate_action("context.activate",Some(&"mute".to_variant())).unwrap();
+        drop(row);pump();
+        assert!(ran.get(),"the action must still run");
+        window.close();
+    }
+
     #[test]
     #[ignore="requires private GTK display, xdotool and D-Bus"]
     fn native_context_menu_is_compact_start_aligned_and_dispatches_before_cleanup() {
@@ -1358,5 +1480,132 @@ mod context_menu_tests {
         assert_eq!(chosen.borrow().as_str(),"pin","native menu action must survive menu close");assert!(popup.parent().is_none(),"closed popover must be cleaned up");
         let button=gtk::Button::with_label("Add to Favorites");style_context_button(&button);assert_eq!(button.child().and_downcast::<gtk::Label>().unwrap().xalign(),0.);
         window.close();
+    }
+}
+
+#[cfg(test)]
+mod submenu_tests {
+    use super::*;
+
+    fn anchored(popup:&gtk::PopoverMenu)->gtk::Window {
+        let anchor=gtk::Button::with_label("Anchor");
+        let window=gtk::Window::builder().child(&anchor).build();
+        attach_popover(popup,anchor.upcast_ref());
+        window
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn submenu_is_native_and_empty_submenus_are_skipped() {
+        adw::init().unwrap();
+        let popup=context_menu_with(
+            &[("Open".into(),"open".into())],
+            &[
+                ("Add to Group".into(),vec![("Work".into(),"w".into(),String::new()),("Family".into(),"f".into(),"starred-symbolic".into())]),
+                ("Empty".into(),vec![]),
+            ],
+            |_|{},
+        );
+        let window=anchored(&popup);
+        let model=popup.menu_model().unwrap();
+        assert_eq!(model.n_items(),2,"flat item plus one non-empty submenu");
+        assert!(model.item_link(0,"submenu").is_none());
+        let label=model.item_attribute_value(1,"label",None).unwrap();
+        assert_eq!(label.str(),Some("Add to Group"));
+        let sub=model.item_link(1,"submenu").expect("second entry is a submenu");
+        assert_eq!(sub.n_items(),2);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn submenu_action_calls_back_once_with_its_key() {
+        adw::init().unwrap();
+        let got=Rc::new(RefCell::new(Vec::<String>::new()));let sink=got.clone();
+        let popup=context_menu_with(
+            &[("Open".into(),"open".into())],
+            &[("Add to Group".into(),vec![("Work".into(),"w".into(),String::new()),("Family".into(),"f".into(),"starred-symbolic".into())])],
+            move|key|sink.borrow_mut().push(key.to_owned()),
+        );
+        let window=anchored(&popup);
+        assert!(got.borrow().is_empty());
+        popup.activate_action("context.activate",Some(&"f".to_variant())).unwrap();
+        assert_eq!(got.borrow().as_slice(),["f".to_owned()]);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn only_the_delete_entry_is_marked_destructive() {
+        adw::init().unwrap();
+        let popup=context_menu(&[("Rename".into(),"folder-rename:x".into()),("Delete folder…".into(),"folder-delete:x".into())],|_|{});
+        let window=anchored(&popup);
+        mark_destructive(popup.upcast_ref(),&["Delete folder…".to_owned()]);
+        fn marked(widget:&gtk::Widget,out:&mut Vec<String>) {
+            if widget.has_css_class("destructive-item") {out.push(widget.property::<Option<String>>("text").unwrap_or_default());}
+            let mut child=widget.first_child();
+            while let Some(w)=child {marked(&w,out);child=w.next_sibling();}
+        }
+        let mut found=Vec::new();
+        marked(popup.upcast_ref(),&mut found);
+        assert_eq!(found,["Delete folder…"]);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn plain_context_menu_stays_flat() {
+        adw::init().unwrap();
+        let popup=context_menu(&[("Open".into(),"open".into()),("Pin".into(),"pin".into())],|_|{});
+        let window=anchored(&popup);
+        let model=popup.menu_model().unwrap();
+        assert_eq!(model.n_items(),2);
+        for index in 0..2 {assert!(model.item_link(index,"submenu").is_none());}
+        window.destroy();
+    }
+}
+
+#[cfg(test)]
+mod aspect_image_tests {
+    use super::*;
+
+    mod growing {
+        use super::*;
+        /// A paintable that changes, as a video sink's does when its first frame arrives.
+        #[derive(Default)]
+        pub struct Growing(pub Cell<f64>);
+        #[glib::object_subclass]
+        impl ObjectSubclass for Growing {
+            const NAME: &'static str = "MonogramTestGrowingPaintable";
+            type Type = super::Growing;
+            type Interfaces = (gdk::Paintable,);
+        }
+        impl ObjectImpl for Growing {}
+        impl PaintableImpl for Growing {
+            fn snapshot(&self, _: &gdk::Snapshot, _: f64, _: f64) {}
+            fn intrinsic_aspect_ratio(&self) -> f64 {
+                self.0.get()
+            }
+        }
+    }
+    glib::wrapper! {pub struct Growing(ObjectSubclass<growing::Growing>) @implements gdk::Paintable;}
+
+    #[gtk::test]
+    fn aspect_image_follows_an_animated_paintable_and_lets_go_of_it() {
+        gtk::init().expect("GTK initializes");
+        let image = AspectImage::thumbnail(320, false);
+        let video: Growing = glib::Object::new();
+        image.set_paintable(Some(video.clone().upcast()));
+        assert_eq!(image.imp().signals.borrow().len(), 2, "watches contents and size");
+
+        video.imp().0.set(16. / 9.);
+        video.invalidate_size();
+        assert!((image.imp().ratio.get() - 16. / 9.).abs() < 0.001, "takes the new aspect ratio");
+
+        image.set_paintable(None);
+        assert!(image.imp().signals.borrow().is_empty(), "stops watching a replaced paintable");
+        video.imp().0.set(1.);
+        video.invalidate_size();
+        assert!((image.imp().ratio.get() - 16. / 9.).abs() < 0.001, "ignores a paintable it no longer shows");
     }
 }

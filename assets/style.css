@@ -5,11 +5,14 @@
 .chat-list row:selected { background: alpha(@window_fg_color, .10); color: @window_fg_color; }
 .chat-list row:hover { background: alpha(@window_fg_color, .05); }
 .chat-preview { font-size: 12px; opacity: .65; }
+.chat-preview.typing { color: @accent_color; opacity: 1; }
 .chat-time { font-size: 11px; opacity: .55; }
 .chat-name { font-weight: 650; }
 .unread-badge { background: @accent_bg_color; color: @accent_fg_color; border-radius: 20px; padding: 2px 6px; font-size: 10px; font-weight: bold; min-width: 10px; }
 .folder-bar { margin: 0 12px; }
 .folder-bar button { padding: 5px 12px; border-radius: 18px; min-height: 22px; }
+.folder-bar button.folder-add { padding: 0; min-width: 28px; min-height: 28px; }
+.folder-bar entry.folder-rename { min-height: 22px; padding: 0 8px; border-radius: 18px; background: @card_bg_color; color: @window_fg_color; }
 .folder-bar button.dragging-folder { background: @popover_bg_color; }
 .folder-bar button:checked { background: alpha(@window_fg_color,.10); color: @window_fg_color; }
 .conversation, .conversation-view, .conversation-view headerbar { background: @view_bg_color; }
@@ -56,6 +59,12 @@
 .attachment-preview-name { background: alpha(black,.64); border-radius: 9px; color: white; font-size: 11px; font-weight: 600; margin: 6px; padding: 2px 6px; }
 .attachment-preview-position { background: alpha(@accent_bg_color,.92); border-radius: 9px; color: white; font-size: 11px; font-weight: 700; margin: 6px; min-width: 18px; padding: 2px 6px; }
 .attachment-preview-remove { margin: 6px; background: alpha(black,.64); color: white; }
+.attachment-preview-note { background: alpha(black,.64); border-radius: 9px; color: white; font-size: 11px; font-weight: 600; padding: 2px 6px; }
+.attachment-preview-processing { background: alpha(@window_bg_color,.88); border-radius: 12px; padding: 8px; }
+.attachment-preview-error { background: alpha(@error_bg_color,.92); color: @error_fg_color; border-radius: 0 0 12px 12px; padding: 6px; }
+.attachment-preview-error button { color: @error_fg_color; background: alpha(black,.2); }
+.attachment-preview-remove.attachment-sd { margin-end: 0; padding-left: 6px; padding-right: 6px; font-size: 11px; font-weight: 800; }
+.attachment-preview-remove.attachment-sd:checked { background: @accent_bg_color; color: @accent_fg_color; }
 .poll-answer { background: alpha(@window_fg_color,.05); border-radius: 8px; padding: 6px 8px; min-height: 24px; }
 .poll-answer:checked { background: alpha(@accent_bg_color,.2); }
 .wallet-card { background: linear-gradient(120deg,#ff8a16,#f45100); color: white; border-radius: 22px; padding: 28px; min-height: 180px; box-shadow: 0 8px 20px alpha(#bf3600,.16); }
@@ -165,6 +174,20 @@
 .gif-library-item.loading { border-radius: 0; }
 .gif-library-item picture { min-height: 0; min-width: 0; }
 .gif-favorite { min-width: 24px; min-height: 24px; padding: 2px; border-radius: 50%; color: white; background: rgba(0,0,0,.55); }
+.gif-star { min-width: 24px; min-height: 24px; padding: 3px; color: white; background: none; box-shadow: none; -gtk-icon-shadow: 0 1px 2px rgba(0,0,0,.8), 0 0 4px rgba(0,0,0,.5); transition: color .12s; }
+.gif-star:hover, .gif-star:checked { background: none; }
+.gif-star-slide { background: none; }
+.gif-star.gif-star-hot, .gif-star:checked, .gif-star-toolbar.gif-star-hot, .gif-star-toolbar:checked { color: #f5c211; }
+.gif-category { min-width: 24px; min-height: 24px; padding: 3px; border-radius: 50%; color: white; background: rgba(0,0,0,.55); }
+.gif-landing { padding: 2px 0 6px; }
+.gif-landing-card { min-height: 96px; padding: 0; border-radius: 10px; color: white; }
+.gif-landing-card.favorites { background: alpha(@accent_bg_color, .9); }
+.gif-landing-card.recent { background: alpha(@window_fg_color, .14); }
+.gif-landing-card picture { opacity: .45; }
+.gif-landing-title { font-weight: 700; }
+.gif-landing-card image, .gif-landing-card label { color: white; text-shadow: 0 1px 3px rgba(0,0,0,.7); }
+.gif-landing-count { font-size: .8em; opacity: .85; }
+.gif-category-bar { padding: 2px 0; }
 .inline-emoji-text {
   background: transparent; padding: 0; box-shadow: none;
 }
@@ -285,9 +308,8 @@
 .message-editing textview { padding: 2px; }
 
 .picker-section-toggle { padding: 6px 2px; margin-top: 6px; border-radius: 6px; }
-.double-click-preview { padding: 20px; }
-.double-click-preview-bubble { border-radius: 20px; background: alpha(@view_bg_color, .7); border: 1px solid alpha(@view_fg_color,.1); }
 
+.picker-zoom-scrim { background: rgba(0, 0, 0, 0.6); }
 .picker-zoom { padding: 0; background: transparent; box-shadow: none; }
 
 .pack-editor-grid { background: transparent; }
@@ -300,12 +322,20 @@
 .hat-chip { min-height: 18px; }
 
 /* Voice messages: the recording bar replaces the message box while the microphone button is held. */
-.voice-button, .voice-button > fixed { overflow: visible; }
 .voice-bar { min-height: 36px; padding: 0 4px; }
 /* While recording the whole message box is the accent-coloured bar, with no focus ring. */
 .composer.voice-recording, .composer.voice-recording:focus-within { background-color: @accent_bg_color; color: white; outline-color: transparent; }
 .composer.voice-recording button { color: white; }
 .composer.voice-recording button:hover { background-color: alpha(white, 0.15); }
+/* About to cancel: the box turns red and the slot the microphone left is not drawn empty. */
+.composer.voice-recording { transition: outline-color 200ms ease, background-color 180ms ease; }
+.composer.voice-recording.voice-cancelling, .composer.voice-recording.voice-cancelling:focus-within { background-color: @destructive_bg_color; }
+.composer.voice-recording.voice-cancelling .voice-button, .composer.voice-recording.voice-cancelling .voice-button:hover, .composer.voice-recording.voice-cancelling .voice-button:active { background-color: transparent; }
+/* The padlock beside the microphone: swipe towards it while holding to lock. */
+.voice-lock { color: white; border-radius: 999px; padding: 6px; transition: background-color 150ms, opacity 150ms; }
+.voice-lock.ready { background-color: alpha(white, 0.28); }
+.composer.voice-recording .voice-send { color: white; border-radius: 999px; background-color: alpha(white, 0.2); }
+.composer.voice-recording .voice-send:hover { background-color: alpha(white, 0.32); }
 .voice-wave { color: white; }
 .voice-timer { font-weight: 600; color: white; }
 .voice-dot { color: white; }
@@ -313,14 +343,8 @@
 .voice-hint.error { color: white; opacity: 1; font-weight: 600; }
 /* The microphone, carried left while sliding to cancel, becomes white on red. */
 .voice-chip { border-radius: 999px; background-color: transparent; transition: background-color 180ms, box-shadow 180ms, color 180ms; }
-.voice-chip.armed { background-color: @destructive_bg_color; color: white; box-shadow: 0 0 0 7px @destructive_bg_color; }
-.presence-dot { min-width: 12px; min-height: 12px; border-radius: 999px; border: 2px solid @window_bg_color; background: @success_color; }
-.presence-dot.presence-away { background: @warning_color; }
-.presence-dot.presence-busy { background: @error_color; }
-.presence-dot.presence-unknown { background: mix(@window_fg_color, @window_bg_color, .5); }
-
-/* Participants panel: availability dot on a participant's avatar. */
-.presence-dot { min-width: 12px; min-height: 12px; border-radius: 999px; border: 2px solid @window_bg_color; background: @success_color; }
+.voice-chip.armed { background-color: shade(@destructive_bg_color, 0.78); color: white; box-shadow: 0 0 0 7px shade(@destructive_bg_color, 0.78); }
+.presence-dot { min-width: 0; min-height: 0; border-radius: 999px; border: 2px solid @window_bg_color; background: @success_color; }
 .presence-dot.presence-away { background: @warning_color; }
 .presence-dot.presence-busy { background: @error_color; }
 .presence-dot.presence-unknown { background: mix(@window_fg_color, @window_bg_color, .5); }
@@ -348,3 +372,10 @@
   outline-offset: -6px;
   background-color: alpha(@accent_bg_color, 0.08);
 }
+
+modelbutton.destructive-item { color: @destructive_color; }
+
+/* A GIF link preview is just the GIF: no card frame, bar or padding. */
+.gif-embed { margin: 7px 0 0; padding: 0; min-height: 0; background: none; box-shadow: none; border-radius: 12px; }
+.gif-embed:hover, .gif-embed:active { background: none; }
+.gif-embed .photo-tile { border-radius: 12px; }

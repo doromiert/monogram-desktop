@@ -31,14 +31,54 @@ const READY_UPLOAD_CAPTIONS: &str = "SELECT dependency.peer,caption.body
       AND COALESCE(json_extract(parent.body,'$.retracted'),0)=0
       AND COALESCE(json_type(parent.body,'$.upload'),'null')='null'
       AND json_type(parent.body,'$.attachment')='object'";
+/// Digests of the chat and message rows the last successful save wrote, so the next save can
+/// leave unchanged rows alone. Dropping it (or calling `clear`) simply makes the next save full.
+#[derive(Default)]
+pub struct SavedRows {
+    chats: std::collections::HashMap<(String, String), u64>,
+    messages: std::collections::HashMap<(String, String, String), u64>,
+}
+impl SavedRows {
+    fn digest(value: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+    pub fn clear(&mut self) {
+        self.chats.clear();
+        self.messages.clear();
+    }
+}
+
 impl Store {
     pub(crate) fn init_selection_actions(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS local_retractions(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,wire TEXT NOT NULL,attempted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,peer,wire));CREATE INDEX IF NOT EXISTS action_wire ON action_events(account,peer,own,wire);")
     }
 
+    /// Runs `job` on GLib's blocking pool, retrying up to 5 times (with back-off, without blocking
+    /// the main loop) while another connection holds the database lock.
+    pub(crate) async fn retry_blocking<T: Send + 'static>(
+        job: std::sync::Arc<dyn Fn() -> rusqlite::Result<T> + Send + Sync>,
+    ) -> rusqlite::Result<T> {
+        let mut attempt = 0u64;
+        loop {
+            let run = job.clone();
+            let result = gtk::gio::spawn_blocking(move || run())
+                .await
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            match result {
+                Err(e) if attempt < 4 && Self::transient(&e) => {
+                    attempt += 1;
+                    gtk::glib::timeout_future(std::time::Duration::from_millis(200 * attempt)).await;
+                }
+                result => return result,
+            }
+        }
+    }
     pub async fn write_snapshot<T: Send + 'static>(
         &self,
-        write: impl FnOnce(&Store) -> rusqlite::Result<T> + Send + 'static,
+        write: impl Fn(&Store) -> rusqlite::Result<T> + Send + Sync + 'static,
     ) -> rusqlite::Result<T> {
         let Some(path) = self
             .db
@@ -48,23 +88,79 @@ impl Store {
         else {
             return write(self);
         };
-        gtk::gio::spawn_blocking(move || {
+        Self::retry_blocking(std::sync::Arc::new(move || {
             let db = Connection::open_with_flags(
-                path,
+                &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             db.busy_timeout(std::time::Duration::from_millis(250))?;
             db.pragma_update(None, "foreign_keys", "ON")?;
             write(&Store { db })
-        })
+        }))
         .await
-        .map_err(|_| rusqlite::Error::InvalidQuery)?
     }
     pub fn init_link_previews(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS link_previews(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,url TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT,PRIMARY KEY(account,url));CREATE INDEX IF NOT EXISTS link_previews_expiry ON link_previews(account,expires);")
     }
+    #[cfg(test)]
+    pub(crate) fn on_disk_under(&self, root: &std::path::Path) -> bool {
+        self.db.path().is_some_and(|path| std::path::Path::new(path).starts_with(root))
+    }
+    pub(crate) fn transient(error: &rusqlite::Error) -> bool {
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(e, _)
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    }
+    /// Opens the store, retrying up to 5 times while another connection holds the lock.
     pub fn open(memory: bool) -> rusqlite::Result<Self> {
+        let mut attempt = 0u64;
+        loop {
+            match Self::open_once(memory) {
+                Err(e) if attempt < 4 && Self::transient(&e) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+                }
+                result => return result,
+            }
+        }
+    }
+    /// Runs `job` on a blocking thread without stalling the UI, retrying up to 5 times when the
+    /// database is busy or locked. Prefer this over `spawn_blocking(|| Store::open(..)?...)`.
+    pub async fn run<T: Send + 'static>(
+        job: impl Fn(&Store) -> rusqlite::Result<T> + Send + Sync + 'static,
+    ) -> rusqlite::Result<T> {
+        let job = std::sync::Arc::new(job);
+        // The backend runs on tokio; the GTK thread has no tokio context and uses GLib's pool.
+        let tokio_context = tokio::runtime::Handle::try_current().is_ok();
+        let mut attempt = 0u64;
+        loop {
+            let job = job.clone();
+            let work = move || job(&Store::open_once(false)?);
+            let result = if tokio_context {
+                tokio::task::spawn_blocking(work).await.map_err(|_| rusqlite::Error::InvalidQuery)?
+            } else {
+                gtk::gio::spawn_blocking(work).await.map_err(|_| rusqlite::Error::InvalidQuery)?
+            };
+            match result {
+                Err(e) if attempt < 4 && Self::transient(&e) => {
+                    attempt += 1;
+                    let wait = std::time::Duration::from_millis(200 * attempt);
+                    if tokio_context {
+                        tokio::time::sleep(wait).await;
+                    } else {
+                        gtk::glib::timeout_future(wait).await;
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+    fn open_once(memory: bool) -> rusqlite::Result<Self> {
+        static READY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        let mut ready_path = None;
         let db = if memory {
             Connection::open_in_memory()?
         } else {
@@ -78,6 +174,13 @@ impl Store {
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
             let path = root.join("history.sqlite3");
             let db = Connection::open(&path)?;
+            db.busy_timeout(std::time::Duration::from_millis(250))?;
+            if READY.lock().unwrap().contains(&path) {
+                // Schema and migrations already ran in this process: skip the write-lock work.
+                db.pragma_update(None, "foreign_keys", "ON")?;
+                return Ok(Self { db });
+            }
+            ready_path = Some(path.clone());
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
             // Media history readers must not block foreground message writes.
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -95,10 +198,14 @@ impl Store {
         store.init_stories()?;
         store.init_contact_details()?;
         store.init_link_previews()?;
+        store.init_scheduled()?;
         store.init_message_failures()?;
         for account in store.accounts(){store.migrate_chat_defaults(&account.jid)?;}
         store.db.execute_batch("CREATE INDEX IF NOT EXISTS queued_outbox ON messages(account,timestamp,id) WHERE json_extract(body,'$.outbox_pending')=1;")?;
         store.db.execute_batch("CREATE TABLE IF NOT EXISTS upload_captions(account TEXT NOT NULL,peer TEXT NOT NULL,id TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(account,peer,id),FOREIGN KEY(account,peer,id) REFERENCES messages(account,peer,id) ON DELETE CASCADE);CREATE INDEX IF NOT EXISTS upload_caption_parent ON upload_captions(account,peer,parent);")?;
+        if let Some(path) = ready_path {
+            READY.lock().unwrap().push(path);
+        }
         Ok(store)
     }
     pub fn accounts(&self) -> Vec<Account> {
@@ -159,6 +266,20 @@ impl Store {
         peer: &str,
         conversation: Option<&str>,
     ) -> rusqlite::Result<bool> {
+        // A contact's explicit opt-out wins over any room setting.
+        if owner != peer
+            && self
+                .db
+                .query_row(
+                    "SELECT value='true' FROM preferences WHERE key=?",
+                    [format!("blind-trust:{owner}\n{peer}")],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                == Some(false)
+        {
+            return Ok(false);
+        }
         Ok(self.blind_trust(owner, peer)?
             || conversation
                 .map(|scope| self.blind_trust(owner, scope))
@@ -177,16 +298,40 @@ impl Store {
     pub fn save(&self,s:&State)->rusqlite::Result<()>{self.save_state(s,true)}
     pub(crate)fn save_chat_state(&self,s:&State)->rusqlite::Result<()>{self.save_state(s,false)}
     fn save_state(&self, s: &State,folders_changed:bool) -> rusqlite::Result<()> {
+        self.save_state_delta(s, folders_changed, &mut SavedRows::default())
+    }
+    /// Like `save_chat_state`, but skips every chat and message whose serialized form matches
+    /// what `saved` recorded after the previous successful save. A full save costs several SQL
+    /// statements per loaded message; this keeps the hot paths (draft, reply, send) proportional
+    /// to what changed instead of to the whole loaded history.
+    pub(crate) fn save_chat_state_delta(&self, s: &State, saved: &mut SavedRows) -> rusqlite::Result<()> {
+        self.save_state_delta(s, false, saved)
+    }
+    pub(crate) fn save_delta(&self, s: &State, saved: &mut SavedRows) -> rusqlite::Result<()> {
+        self.save_state_delta(s, true, saved)
+    }
+    fn save_state_delta(&self, s: &State, folders_changed: bool, saved: &mut SavedRows) -> rusqlite::Result<()> {
         if s.account.is_empty() {
             return Ok(());
         }
+        let mut chat_updates = Vec::new();
+        let mut message_updates = Vec::new();
         let tx = self.db.unchecked_transaction()?;
         for c in &s.chats {
-            let mut body = serde_json::to_value(c).unwrap();
-            body.as_object_mut().unwrap().remove("messages");
-            tx.execute("INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET body=excluded.body",params![s.account,c.jid,body.to_string()])?;
+            let body = crate::model::chat_meta_value(c).to_string();
+            let key = (s.account.clone(), c.jid.clone());
+            let digest = SavedRows::digest(&body);
+            if saved.chats.get(&key) != Some(&digest) {
+                tx.execute("INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET body=excluded.body",params![s.account,c.jid,body])?;
+                chat_updates.push((key, digest));
+            }
             for m in &c.messages {
-                self.upsert_message(&s.account, &c.jid, m)?;
+                let digest = SavedRows::digest(&serde_json::to_string(m).unwrap());
+                let key = (s.account.clone(), c.jid.clone(), m.id.clone());
+                if saved.messages.get(&key) != Some(&digest) {
+                    self.upsert_message(&s.account, &c.jid, m)?;
+                    message_updates.push((key, digest));
+                }
             }
         }
         tx.execute(
@@ -203,7 +348,10 @@ impl Store {
             params![format!("folders:{}", s.account), folders.to_string()],
         )?;
         }
-        tx.commit()
+        tx.commit()?;
+        saved.chats.extend(chat_updates);
+        saved.messages.extend(message_updates);
+        Ok(())
     }
     pub fn save_chat_message(
         &self,
@@ -212,8 +360,7 @@ impl Store {
         message: Option<&Message>,
     ) -> rusqlite::Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        let mut metadata = serde_json::to_value(chat).unwrap();
-        metadata.as_object_mut().unwrap().remove("messages");
+        let metadata = crate::model::chat_meta_value(chat);
         tx.execute("INSERT INTO chats VALUES (?,?,?) ON CONFLICT(account,peer) DO UPDATE SET body=excluded.body",
             params![account, chat.jid, metadata.to_string()])?;
         if let Some(message) = message {
@@ -221,7 +368,32 @@ impl Store {
         }
         tx.commit()
     }
+    /// Saves a queued row. Another connection (a history sync, a snapshot write) can hold the write
+    /// lock for longer than the 250 ms busy timeout; that is not a failure to save, so retry a
+    /// couple of times before reporting it. Any other error is returned at once.
     pub(crate) fn save_outbox_row(
+        &self,
+        account: &str,
+        peer: &str,
+        message: &Message,
+    ) -> rusqlite::Result<()> {
+        let mut attempt = 0;
+        loop {
+            match self.save_outbox_row_once(account, peer, message) {
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if attempt < 2
+                        && matches!(
+                            error.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) =>
+                {
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+    fn save_outbox_row_once(
         &self,
         account: &str,
         peer: &str,
@@ -887,6 +1059,64 @@ pub fn same_source(old: &Message, new: &Message) -> bool {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_persist_cost() {
+        let dir = std::env::temp_dir().join(format!("monogram-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
+        let store = Store::open(false).unwrap();
+        let owner = "me@fixture.invalid";
+        store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let mut state = State::live(owner, vec![]);
+        for c in 0..20 {
+            let chat = state.chat_for(&format!("peer{c}@fixture.invalid"));
+            for n in 0..200 {
+                chat.messages.push(Message { id: format!("m{c}-{n}"), wire_id: format!("m{c}-{n}"), own: n % 2 == 0, text: "hello world, a typical chat message".into(), kind: "text".into(), timestamp: format!("2026-01-01T00:{:02}:{:02}Z", n / 60, n % 60), ..Default::default() });
+            }
+        }
+        store.save(&state).unwrap();
+        let mut times = vec![];
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            store.save_chat_state(&state).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("PERSIST 20x200 msgs: median {:.1} ms, min {:.1}, max {:.1}", times[3], times[0], times[6]);
+        let mut saved = SavedRows::default();
+        store.save_chat_state_delta(&state, &mut saved).unwrap();
+        let mut times = vec![];
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            store.save_chat_state_delta(&state, &mut saved).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("DELTA unchanged: median {:.1} ms, min {:.1}, max {:.1}", times[3], times[0], times[6]);
+        let mut times = vec![];
+        for n in 0..7 {
+            state.chats.iter_mut().find(|c| c.jid == "peer3@fixture.invalid").unwrap().messages[10].text = format!("edited {n}");
+            let t = std::time::Instant::now();
+            store.save_chat_state_delta(&state, &mut saved).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("DELTA one edit: median {:.1} ms, min {:.1}, max {:.1}", times[3], times[0], times[6]);
+        let mut times = vec![];
+        for n in 0..7 {
+            let chat = state.chats.iter().find(|c| c.jid == "peer3@fixture.invalid").unwrap();
+            let mut message = chat.messages[10].clone();
+            message.text = format!("narrow {n}");
+            let t = std::time::Instant::now();
+            store.save_chat_message(owner, chat, Some(&message)).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("NARROW chat + 1 message: median {:.2} ms, min {:.2}, max {:.2}", times[3], times[0], times[6]);
+        assert_eq!(store.load(owner).chats.iter().find(|c| c.jid == "peer3@fixture.invalid").unwrap().messages.iter().find(|m| m.id == "m3-10").unwrap().text, "narrow 6");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
     fn sent_encrypted_only_counts_own_encrypted_messages_to_that_peer() {
         let store = Store::open(true).unwrap();
         let owner = "me@fixture.invalid";
@@ -968,7 +1198,8 @@ mod tests {
         for (account,target) in [(owner,peer),(owner,room),(owner,"other@conference.example.org"),("other@example.org",peer),("other@example.org",room)] {store.set_blind_trust(account,target,false).unwrap();}
         assert!(!store.blind_trust_for(owner, peer, Some(room)).unwrap());
         store.set_blind_trust(owner, room, true).unwrap();
-        assert!(store.blind_trust_for(owner, peer, Some(room)).unwrap());
+        assert!(!store.blind_trust_for(owner, peer, Some(room)).unwrap(), "A contact's opt-out beats the room");
+        assert!(store.blind_trust_for(owner, "new@example.org", Some(room)).unwrap());
         assert!(store.blind_trust_for(owner, owner, Some(room)).unwrap());
         assert!(!store.blind_trust_for(owner, peer, None).unwrap());
         assert!(

@@ -26,6 +26,37 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+  # After a release, move bootstrap-sha to the release merge commit so release-please never
+  # scans older history. Opens a PR instead of pushing, so branch protection still applies.
+  bootstrap-sha:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.sha }}
+      BRANCH: chore/bootstrap-sha
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Update bootstrap-sha and open a PR
+        run: |
+          jq --arg sha "$SHA" '{"bootstrap-sha": $sha} + del(."bootstrap-sha")' \
+            release-please-config.json > config.tmp
+          mv config.tmp release-please-config.json
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "ci: set release-please bootstrap-sha"
+          git push --force origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" \
+            --title "ci: set release-please bootstrap-sha" \
+            --body "Moves bootstrap-sha to the release merge commit $SHA." \
+            || gh pr edit "$BRANCH" --body "Moves bootstrap-sha to the release merge commit $SHA."
+
   # Runs only when release-please reports that its release PR was merged and a
   # release was created. Ordinary pushes to main never reach this job.
   # Read-only: it builds the AppImage and hands it on as an artifact.
@@ -52,9 +83,9 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel git curl rust cargo pkgconf protobuf cmake ninja glib2-devel \
             gtk4 libadwaita glycin glycin-gtk4 libclapper-gtk libultrahdr \
-            gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-gtk4 \
+            gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-gtk4 gst-plugin-dav1d \
             libepoxy openssl sqlite protobuf-c bubblewrap fontconfig ttf-dejavu noto-fonts-emoji \
-            wget xorg-server-xvfb strace patchelf binutils file zsync desktop-file-utils
+            wget strace patchelf binutils file zsync desktop-file-utils
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -92,6 +123,7 @@ jobs:
           install -Dm755 target/release/monogram-sticker-renderer /opt/monogram/monogram-sticker-renderer
           install -Dm755 target/release/monogram-media-author /opt/monogram/monogram-media-author
           install -Dm755 target/release/monogram-audio-preview /opt/monogram/monogram-audio-preview
+          install -Dm755 target/release/monogram-video-preview /opt/monogram/monogram-video-preview
           install -d /usr/share/monogram-desktop
           cp -a assets/. /usr/share/monogram-desktop/
           install -Dm644 data/com.negzero.MonogramDesktop.xml /usr/share/mime/packages/com.negzero.MonogramDesktop.xml
@@ -111,6 +143,9 @@ jobs:
           OUTNAME: Monogram-Desktop-${{ env.VERSION }}-x86_64.AppImage
           OUTPATH: ${{ github.workspace }}/dist
           DEPLOY_OPENGL: "1"
+          # Ship no GPU drivers (no ~100 MiB LLVM-linked Mesa): use the host's at runtime. Fits this app:
+          # GTK, OpenGL 3.3 only, no Vulkan dependency, and GTK falls back to its cairo renderer.
+          USE_HOST_DRIVERS: "1"
           DEPLOY_GTK: "1"
           DEPLOY_GLYCIN: "1"
           DEPLOY_GSTREAMER: "1"
@@ -128,6 +163,7 @@ jobs:
           install -m755 /opt/monogram/monogram-sticker-renderer AppDir/libexec/
           install -m755 /opt/monogram/monogram-media-author AppDir/libexec/
           install -m755 /opt/monogram/monogram-audio-preview AppDir/libexec/
+          install -m755 /opt/monogram/monogram-video-preview AppDir/libexec/
           # NOTE: the native MicroTeX math helper is not bundled yet (it needs host pangomm/cairomm/tinyxml2
           # and a baked /usr/share/monogram-math path), so LaTeX shows "unavailable" in the AppImage.
           install -m644 packaging/appimage/10-monogram.hook AppDir/bin/

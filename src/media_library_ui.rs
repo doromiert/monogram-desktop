@@ -82,6 +82,9 @@ fn schedule_lottie_frame(
         if serial.get() != expected || cancel.is_cancelled() {
             return;
         }
+        if crate::focus_pause::frozen() {
+            return schedule_lottie_frame(picture, spinner, scroll, source, serial, expected, cancel, decoder, Duration::from_millis(100));
+        }
         if !lottie_visible(&picture_now, &scroll) {
             cancel.cancel();
             let waiting = expected.wrapping_add(1);
@@ -219,6 +222,52 @@ fn start_lottie(
     });
 }
 
+/// Edge, in pixels, of the artwork decoded while a sticker is held; stickers are authored at 512.
+const HQ_EDGE: u32 = 512;
+
+/// Plays an animated sticker at full size into `picture` until `cancel` fires or it is dropped.
+fn play_lottie_full_quality(
+    picture: &gtk::Picture,
+    ready: Rc<dyn Fn()>,
+    cancel: gio::Cancellable,
+    source: impl Fn() -> Result<crate::downloads::VerifiedFile, &'static str> + Send + Sync + 'static,
+) {
+    let picture = picture.downgrade();
+    glib::spawn_future_local(async move {
+        let worker_cancel = cancel.clone();
+        let opened = gio::spawn_blocking(move || {
+            let mut decoder = crate::lottie::Decoder::open(source()?, HQ_EDGE, &worker_cancel)?;
+            let frame = decoder.frame()?;
+            Ok::<_, &'static str>((decoder, frame))
+        })
+        .await;
+        let Ok(Ok((mut decoder, mut frame))) = opened else { return };
+        loop {
+            let live = picture.upgrade().filter(|_| !cancel.is_cancelled());
+            let Some(live) = live else {
+                gio::spawn_blocking(move || drop(decoder));
+                return;
+            };
+            live.set_paintable(Some(&frame.texture));
+            ready();
+            glib::timeout_future(frame.delay.max(Duration::from_millis(16))).await;
+            if cancel.is_cancelled() {
+                gio::spawn_blocking(move || drop(decoder));
+                return;
+            }
+            let next = gio::spawn_blocking(move || {
+                let mut decoder = decoder;
+                let frame = decoder.frame();
+                (decoder, frame)
+            })
+            .await;
+            let Ok((next_decoder, Ok(next_frame))) = next else { return };
+            decoder = next_decoder;
+            frame = next_frame;
+        }
+    });
+}
+
 /// Replaces a tile's loading spinner with a stock GNOME icon when its artwork cannot be shown.
 fn show_preview_error(picture: &gtk::Picture, reason: &str) {
     if let Some(button) = picture.ancestor(gtk::Button::static_type()).and_downcast::<gtk::Button>() {
@@ -270,8 +319,63 @@ fn install_lottie_reopenable(picture:&gtk::Picture,spinner:&gtk::Spinner,scroll:
 #[path = "gif_grid.rs"]
 mod gif_grid;
 
+/// Which saved GIFs the picker shows. `Uncategorized` is the placeholder every favorite without a
+/// category belongs to; `Tag` is a suggestion derived from provider tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GifFilter {
+    Uncategorized,
+    Category(String),
+    Tag(String),
+}
+impl GifFilter {
+    fn allows(filter: &Option<GifFilter>, item: &crate::gifs::GifItem) -> bool {
+        match filter {
+            None => true,
+            Some(GifFilter::Uncategorized) => item.category.is_none(),
+            Some(GifFilter::Category(name)) => item.category.as_ref() == Some(name),
+            Some(GifFilter::Tag(tag)) => item.tags.contains(tag),
+        }
+    }
+}
+
+/// What the picker shows when the search box is empty: two cards, then the chosen list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GifMode {
+    Landing,
+    Favorites,
+    Recents,
+}
+impl GifMode {
+    /// Typing a query searches both saved lists (or the provider), whatever card was open.
+    fn effective(self, query: &str) -> Option<GifMode> {
+        if query.is_empty() { Some(self) } else { None }
+    }
+}
+
+/// Cheap identity of the saved lists, to skip redrawing an unchanged page.
+fn fingerprint(snapshot: &crate::gifs::Snapshot) -> Vec<String> {
+    let line = |kind: &str, item: &crate::gifs::GifItem| {
+        format!("{kind}|{}|{:?}|{}", item.id, item.category, item.tags.len())
+    };
+    snapshot
+        .favorites
+        .iter()
+        .map(|item| line("f", item))
+        .chain(snapshot.recents.iter().map(|item| line("r", item)))
+        .collect()
+}
+
 pub(crate) struct GifLibraryPage {
     pub(crate) root: gtk::Box,
+    snapshot: RefCell<Option<crate::gifs::Snapshot>>,
+    configured_known: Cell<bool>,
+    checking_keys: Cell<bool>,
+    landing: gtk::Box,
+    back: gtk::Button,
+    mode: Cell<GifMode>,
+    filters: gtk::Box,
+    filter: RefCell<Option<GifFilter>>,
+    add_link: gtk::Button,
     ui: std::rc::Weak<Ui>,
     library: crate::gifs::Library,
     status: gtk::Label,
@@ -287,8 +391,27 @@ pub(crate) struct GifLibraryPage {
     request: RefCell<Option<crate::gifs::Request>>,
     request_serial: Cell<u64>,
     query: RefCell<String>,
-    offset: RefCell<Option<u32>>,
+    offset: RefCell<Option<String>>,
     on_send: Box<dyn Fn(std::path::PathBuf)>,
+    /// A search result is handed over as its link, which the chat then previews as a GIF.
+    on_link: Box<dyn Fn(String)>,
+}
+
+/// The address a provider GIF is shared as: its GIF file on the provider's own host, without the
+/// query string (tracking and session parameters belong to this client, not to the chat). None for
+/// any GIF kept from elsewhere, which is shared as the stored file.
+fn gif_link(item: &crate::gifs::GifItem) -> Option<String> {
+    let address = item.original.url.as_deref()?;
+    if !crate::gifs::valid_asset_url(address) {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(address).ok()?;
+    if url.scheme() != "https" || !url.path().to_ascii_lowercase().ends_with(".gif") {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 impl GifLibraryPage {
@@ -297,6 +420,7 @@ impl GifLibraryPage {
         parent: &adw::ApplicationWindow,
         ui: std::rc::Weak<Ui>,
         on_send: impl Fn(std::path::PathBuf) + 'static,
+        on_link: impl Fn(String) + 'static,
     ) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("gif-library-page");
@@ -318,7 +442,29 @@ impl GifLibraryPage {
         let retry = gtk::Button::with_label("Retry");
         retry.set_visible(false);
         feedback.append(&retry);
+        let add_link = gtk::Button::with_label("Add link");
+        add_link.set_visible(false);
+        add_link.set_tooltip_text(Some("Save this GIF link to Favorites"));
+        feedback.append(&add_link);
         root.append(&feedback);
+        let back = gtk::Button::from_icon_name("go-previous-symbolic");
+        back.add_css_class("flat");
+        back.set_tooltip_text(Some("Back to Favorites and Recent"));
+        back.set_visible(false);
+        feedback.prepend(&back);
+        let landing = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        landing.set_homogeneous(true);
+        landing.add_css_class("gif-landing");
+        root.append(&landing);
+        let filters = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        filters.add_css_class("gif-category-bar");
+        filters.set_visible(false);
+        let filter_scroll = gtk::ScrolledWindow::builder()
+            .child(&filters)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .build();
+        root.append(&filter_scroll);
         let grid = gif_grid::Mosaic::new(|_| gtk::Box::new(gtk::Orientation::Vertical, 0).upcast());
         grid.add_css_class("gif-library-grid");
         let scroll = gtk::ScrolledWindow::builder()
@@ -330,6 +476,15 @@ impl GifLibraryPage {
         root.append(&favorite_preview);
         let page = Rc::new(Self {
             root,
+            snapshot: RefCell::new(None),
+            configured_known: Cell::new(false),
+            checking_keys: Cell::new(false),
+            landing,
+            back,
+            mode: Cell::new(GifMode::Landing),
+            filters,
+            filter: RefCell::new(None),
+            add_link,
             ui,
             library,
             status,
@@ -347,6 +502,7 @@ impl GifLibraryPage {
             query: RefCell::new(String::new()),
             offset: RefCell::new(None),
             on_send: Box::new(on_send),
+            on_link: Box::new(on_link),
         });
         let weak = Rc::downgrade(&page);
         page.grid.set_factory(move |index| {
@@ -422,6 +578,36 @@ impl GifLibraryPage {
             }
         });
         let weak = Rc::downgrade(&page);
+        page.back.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.mode.set(GifMode::Landing);
+                page.show_saved();
+            }
+        });
+        let weak = Rc::downgrade(&page);
+        page.add_link.connect_clicked(move |button| {
+            let Some(page) = weak.upgrade() else { return };
+            let address = page.query.borrow().clone();
+            button.set_sensitive(false);
+            page.status.set_label("Saving GIF link…");
+            let library = page.library.clone();
+            glib::spawn_future_local(async move {
+                let result = library
+                    .add_link(&address, crate::gifs::Request::new())
+                    .await;
+                page.add_link.set_sensitive(true);
+                match result {
+                    Ok(_) => {
+                        page.status.set_label("Link saved to Favorites");
+                        page.add_link.set_visible(false);
+                        page.query.replace(String::new());
+                        page.show_saved();
+                    }
+                    Err(error) => page.status.set_label(&error.to_string()),
+                }
+            });
+        });
+        let weak = Rc::downgrade(&page);
         page.retry.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
                 page.failed.set(false);
@@ -440,9 +626,11 @@ impl GifLibraryPage {
                 return;
             };
             page.query.replace(search.text().trim().to_string());
+            page.add_link
+                .set_visible(page.query.borrow().starts_with("https://"));
             page.offset.replace(None);
             page.failed.set(false);
-            if page.configured.get() {
+            if page.configured.get() && !page.query.borrow().is_empty() {
                 page.load(false);
             } else {
                 page.show_saved();
@@ -450,6 +638,8 @@ impl GifLibraryPage {
         });
     }
 
+    /// Shows the saved lists at once from the last snapshot (no keyring or database wait), then
+    /// refreshes quietly and redraws only when something actually changed.
     fn show_saved(self: &Rc<Self>) {
         self.saved_view.set(true);
         if let Some(request) = self.request.take() {
@@ -457,53 +647,128 @@ impl GifLibraryPage {
         }
         let serial = self.request_serial.get().wrapping_add(1);
         self.request_serial.set(serial);
-        self.status.set_label("Loading saved GIFs…");
+        let cached = self.snapshot.borrow().clone();
+        match &cached {
+            Some(snapshot) => self.apply_saved(snapshot),
+            None => self.status.set_label("Loading saved GIFs…"),
+        }
         let library = self.library.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let (saved, configured) =
-                futures_util::future::join(library.snapshot(), library.configured()).await;
+            let saved = library.snapshot().await;
             let Some(page) = weak
                 .upgrade()
                 .filter(|page| page.request_serial.get() == serial)
             else {
                 return;
             };
-            let has_key = matches!(configured, Ok(true));
-            page.configured.set(has_key);
-            page.add_key.set_visible(!has_key);
             match saved {
                 Ok(snapshot) => {
-                    let query = page.query.borrow().to_lowercase();
-                    let mut items = snapshot.favorites;
-                    page.sort_saved_favorites(&mut items);
-                    let ids: std::collections::HashSet<_> =
-                        items.iter().map(|item| item.id.clone()).collect();
-                    items.extend(
-                        snapshot
-                            .recents
-                            .into_iter()
-                            .filter(|item| !ids.contains(&item.id)),
-                    );
-                    items.retain(|item| {
-                        query.is_empty() || item.title.to_lowercase().contains(&query)
-                    });
-                    page.status.set_label(if has_key {
-                        "Saved GIFs"
-                    } else {
-                        "Saved GIFs · Add a GIPHY key to search online"
-                    });
-                    page.render(items, false);
-                    if has_key && page.items.borrow().is_empty() {
-                        page.load(false);
+                    let unchanged = cached
+                        .as_ref()
+                        .is_some_and(|old| fingerprint(old) == fingerprint(&snapshot));
+                    page.snapshot.replace(Some(snapshot.clone()));
+                    if !unchanged {
+                        page.apply_saved(&snapshot);
                     }
                 }
                 Err(error) => page.status.set_label(&error.to_string()),
+            }
+        });
+        self.check_keys();
+    }
+
+    /// The keyring is asked once, independently of showing the saved GIFs, so a slow or locked
+    /// keyring can never hold the page back.
+    fn check_keys(self: &Rc<Self>) {
+        if self.configured_known.get() || self.checking_keys.replace(true) {
+            return;
+        }
+        let library = self.library.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let configured = library.configured().await;
+            let Some(page) = weak.upgrade() else { return };
+            page.checking_keys.set(false);
+            let has_key = matches!(configured, Ok(true));
+            page.configured.set(has_key);
+            page.configured_known.set(configured.is_ok());
+            page.add_key.set_visible(!has_key);
+            let snapshot = page.snapshot.borrow().clone();
+            if page.saved_view.get()
+                && let Some(snapshot) = snapshot
+            {
+                page.apply_saved(&snapshot);
             }
             if let Err(error) = configured {
                 page.status.set_label(&error.to_string());
             }
         });
+    }
+
+    fn apply_saved(self: &Rc<Self>, snapshot: &crate::gifs::Snapshot) {
+        let has_key = self.configured.get();
+        {
+                    let query = self.query.borrow().to_lowercase();
+                    let view = self.mode.get().effective(&query);
+                    self.landing.set_visible(view == Some(GifMode::Landing));
+                    self.favorite_preview
+                        .set_visible(view != Some(GifMode::Landing));
+                    self.back.set_visible(
+                        view.is_some_and(|mode| mode != GifMode::Landing),
+                    );
+                    if view == Some(GifMode::Landing) {
+                        self.rebuild_filters(&[]);
+                        self.show_landing(&snapshot);
+                        self.status.set_label(if has_key {
+                            "Search above, or open Favorites or Recent"
+                        } else {
+                            "Open Favorites or Recent · Add a GIF provider key to search online"
+                        });
+                        self.render(Vec::new(), false);
+                    } else {
+                        let favorites_view = view == Some(GifMode::Favorites);
+                        self.rebuild_filters(if favorites_view {
+                            &snapshot.favorites
+                        } else {
+                            &[]
+                        });
+                        let filter = self.filter.borrow().clone();
+                        let mut items: Vec<_> = match view {
+                            Some(GifMode::Recents) => snapshot.recents.clone(),
+                            _ => snapshot
+                                .favorites
+                                .iter()
+                                .filter(|item| GifFilter::allows(&filter, item))
+                                .cloned()
+                                .collect(),
+                        };
+                        if favorites_view {
+                            self.sort_saved_favorites(&mut items);
+                        } else if view.is_none() {
+                            let ids: std::collections::HashSet<_> =
+                                items.iter().map(|item| item.id.clone()).collect();
+                            items.extend(
+                                snapshot
+                                    .recents
+                                    .iter().cloned()
+                                    .filter(|item| !ids.contains(&item.id)),
+                            );
+                        }
+                        items.retain(|item| {
+                            query.is_empty()
+                                || item.title.to_lowercase().contains(&query)
+                                || item.tags.iter().any(|tag| tag.contains(&query))
+                        });
+                        self.status.set_label(match view {
+                            Some(GifMode::Favorites) => "Favorites",
+                            Some(GifMode::Recents) => "Recent · the last 20 GIFs you used",
+                            _ if has_key => "Saved GIFs",
+                            _ => "Saved GIFs · Add a GIF provider key to search online",
+                        });
+                        self.render(items, false);
+                    }
+                        }
     }
 
     fn maybe_load_more(self: &Rc<Self>) {
@@ -518,15 +783,24 @@ impl GifLibraryPage {
         }
     }
 
+    fn show_results_view(&self) {
+        self.landing.set_visible(false);
+        self.favorite_preview.set_visible(true);
+        self.back.set_visible(false);
+        self.filters.set_visible(false);
+    }
+
     fn load(self: &Rc<Self>, append: bool) {
         if append && self.request.borrow().is_some() {
             return;
         }
-        let offset = if append { *self.offset.borrow() } else { None };
+        let offset = if append { self.offset.borrow().clone() } else { None };
         if append && offset.is_none() {
             return;
         }
         self.saved_view.set(false);
+        // Search results use the grid, never the Favorites/Recent cards or their filters.
+        self.show_results_view();
         if let Some(request) = self.request.take() {
             request.cancel();
         }
@@ -552,7 +826,7 @@ impl GifLibraryPage {
         let query = self.query.borrow().clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = library.search(query, offset, request).await;
+            let result = library.search(query, offset.clone(), request).await;
             let Some(page) = weak
                 .upgrade()
                 .filter(|page| page.request_serial.get() == serial)
@@ -564,14 +838,20 @@ impl GifLibraryPage {
                 Ok(result) => {
                     page.offset.replace(
                         result
-                            .next_offset
-                            .filter(|next| offset.is_none_or(|previous| *next > previous)),
+                            .next
+                            .filter(|next| offset.as_ref() != Some(next)),
                     );
                     page.status.set_label(
-                        if result.items.is_empty() && page.items.borrow().is_empty() {
-                            "No GIFs found"
+                        &if result.items.is_empty() && page.items.borrow().is_empty() {
+                            "No GIFs found".to_owned()
+                        } else if let Some(provider) = result.provider {
+                            if result.stale {
+                                format!("Offline · showing earlier {} results", provider.name())
+                            } else {
+                                format!("Powered by {}", provider.name())
+                            }
                         } else {
-                            "Powered by GIPHY"
+                            "GIF search".to_owned()
                         },
                     );
                     page.render(result.items, append);
@@ -627,27 +907,15 @@ impl GifLibraryPage {
         spinner.start();
         button.set_child(Some(&spinner));
         tile.set_child(Some(&button));
-        let favorite = gtk::ToggleButton::builder()
-            .icon_name(if item.favorite {
-                "starred-symbolic"
-            } else {
-                "non-starred-symbolic"
-            })
-            .tooltip_text(if item.favorite {
-                "Remove from favorites"
-            } else {
-                "Add to favorites"
-            })
-            .active(item.favorite)
-            .halign(gtk::Align::End)
-            .build();
-        favorite.add_css_class("flat");
-        favorite.set_valign(gtk::Align::Start);
-        favorite.set_margin_top(4);
-        favorite.set_margin_end(4);
-        favorite.add_css_class("gif-favorite");
-        tile.add_overlay(&favorite);
-        if self.saved_view.get() && item.favorite {
+        let star = crate::gif_star::Star::attach(&tile);
+        star.set_eligible(true);
+        star.set_saved(item.favorite);
+        if self.saved_view.get()
+            && item.favorite
+            && self.mode.get() == GifMode::Favorites
+            && self.query.borrow().is_empty()
+        {
+            tile.add_overlay(&self.category_menu(&item));
             if let Some(ui) = self.ui.upgrade() {
                 let owner = self.library.account().to_string();
                 let preview_key = favorite_order::gif_key(&owner, &item.id);
@@ -728,46 +996,19 @@ impl GifLibraryPage {
         });
         let weak = Rc::downgrade(self);
         let favorite_item = item.clone();
-        let restoring = Rc::new(Cell::new(false));
-        favorite.connect_toggled(move |button| {
-            if restoring.get() {
-                return;
-            }
+        star.connect_requested(move |star, enabled| {
             let Some(page) = weak.upgrade() else { return };
-            let enabled = button.is_active();
-            button.set_sensitive(false);
-            let button = button.downgrade();
+            star.set_busy(true);
+            let star = star.clone();
             let library = page.library.clone();
             let item = favorite_item.clone();
-            let restoring = restoring.clone();
             let weak = Rc::downgrade(&page);
             glib::spawn_future_local(async move {
                 let result = library
                     .set_favorite(item.clone(), enabled, crate::gifs::Request::new())
                     .await;
+                star.set_busy(false);
                 let Some(page) = weak.upgrade() else { return };
-                if let Some(button) = button.upgrade() {
-                    button.set_sensitive(true);
-                    match &result {
-                        Ok(_) => {
-                            button.set_icon_name(if enabled {
-                                "starred-symbolic"
-                            } else {
-                                "non-starred-symbolic"
-                            });
-                            button.set_tooltip_text(Some(if enabled {
-                                "Remove from favorites"
-                            } else {
-                                "Add to favorites"
-                            }));
-                        }
-                        Err(_) => {
-                            restoring.set(true);
-                            button.set_active(!enabled);
-                            restoring.set(false);
-                        }
-                    }
-                }
                 match result {
                     Ok(_) => {
                         for entry in page
@@ -779,7 +1020,10 @@ impl GifLibraryPage {
                             entry.favorite = enabled;
                         }
                     }
-                    Err(error) => page.status.set_label(&error.to_string()),
+                    Err(error) => {
+                        star.set_saved(!enabled);
+                        page.status.set_label(&error.to_string());
+                    }
                 }
             });
         });
@@ -793,6 +1037,19 @@ impl GifLibraryPage {
             let peer = ui.state.borrow().current().jid.clone();
             let owner = ui.state.borrow().account.clone();
             let generation = ui.generation.get();
+            // A GIF that lives on a provider's own host becomes its link, whether it came from a
+            // search, Favorites or Recents: nothing is downloaded to send, and the chat shows the
+            // same GIF preview as for any pasted link. A GIF from anywhere else (a chat server's
+            // upload CDN, an imported file) stays as stored and is attached as a file.
+            if let Some(link) = gif_link(&item) {
+                (page.on_link)(link);
+                page.status.set_label("Link added to the message");
+                let (library, item) = (library.clone(), item.clone());
+                glib::spawn_future_local(async move {
+                    let _ = library.remember(item, crate::gifs::Request::new()).await;
+                });
+                return;
+            }
             page.status.set_label("Preparing GIF…");
             let library = library.clone();
             let item = item.clone();
@@ -840,6 +1097,241 @@ impl GifLibraryPage {
         }
     }
 
+    fn show_landing(self: &Rc<Self>, snapshot: &crate::gifs::Snapshot) {
+        while let Some(child) = self.landing.first_child() {
+            self.landing.remove(&child);
+        }
+        let favorites = snapshot.favorites.first().cloned();
+        let recent = snapshot.recents.first().cloned();
+        self.landing.append(&self.landing_card(
+            "Favorites",
+            "starred-symbolic",
+            snapshot.favorites.len(),
+            favorites,
+            GifMode::Favorites,
+        ));
+        self.landing.append(&self.landing_card(
+            "Recent",
+            "document-open-recent-symbolic",
+            snapshot.recents.len(),
+            recent,
+            GifMode::Recents,
+        ));
+    }
+
+    fn landing_card(
+        self: &Rc<Self>,
+        title: &str,
+        icon: &str,
+        count: usize,
+        cover: Option<crate::gifs::GifItem>,
+        mode: GifMode,
+    ) -> gtk::Button {
+        let card = gtk::Button::new();
+        card.add_css_class("gif-landing-card");
+        card.add_css_class(if mode == GifMode::Favorites {
+            "favorites"
+        } else {
+            "recent"
+        });
+        let overlay = gtk::Overlay::new();
+        let picture = gtk::Picture::new();
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        picture.set_can_shrink(true);
+        overlay.set_child(Some(&picture));
+        let label = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        label.set_halign(gtk::Align::Center);
+        label.set_valign(gtk::Align::Center);
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        head.set_halign(gtk::Align::Center);
+        head.append(&gtk::Image::from_icon_name(icon));
+        let name = gtk::Label::new(Some(title));
+        name.add_css_class("gif-landing-title");
+        head.append(&name);
+        label.append(&head);
+        let sub = gtk::Label::new(Some(&match count {
+            0 => "Nothing yet".to_owned(),
+            1 => "1 GIF".to_owned(),
+            n => format!("{n} GIFs"),
+        }));
+        sub.add_css_class("gif-landing-count");
+        label.append(&sub);
+        overlay.add_overlay(&label);
+        card.set_child(Some(&overlay));
+        let weak = Rc::downgrade(self);
+        card.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.mode.set(mode);
+                page.show_saved();
+            }
+        });
+        if let Some(item) = cover {
+            let library = self.library.clone();
+            let request = crate::gifs::Request::new();
+            let cancelled = request.clone();
+            card.connect_unmap(move |_| cancelled.cancel());
+            let picture = picture.downgrade();
+            glib::spawn_future_local(async move {
+                let Ok(asset) = library.preview(item, request).await else { return };
+                let (Some(path), Some(file)) = (asset.path.clone(), asset.attachment()) else {
+                    return;
+                };
+                let cancel = gio::Cancellable::new();
+                let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let decoded = gio::spawn_blocking(move || {
+                    crate::image_loader::preview(&file, &path, 320, &cancel, &stopped, true)
+                })
+                .await;
+                if let (Ok(Ok(image)), Some(picture)) = (decoded, picture.upgrade()) {
+                    picture.set_paintable(Some(&image.texture));
+                }
+            });
+        }
+        card
+    }
+
+    fn rebuild_filters(self: &Rc<Self>, favorites: &[crate::gifs::GifItem]) {
+        while let Some(child) = self.filters.first_child() {
+            self.filters.remove(&child);
+        }
+        self.filters.set_visible(!favorites.is_empty());
+        if favorites.is_empty() {
+            self.filter.replace(None);
+            return;
+        }
+        let mut categories: Vec<String> = favorites
+            .iter()
+            .filter_map(|item| item.category.clone())
+            .collect();
+        categories.sort();
+        categories.dedup();
+        let suggestions: Vec<_> = crate::gif_providers::suggest_categories(favorites)
+            .into_iter()
+            .filter(|(tag, _)| !categories.contains(tag))
+            .collect();
+        let mut choices = vec![(None, "All".to_owned(), None)];
+        choices.push((
+            Some(GifFilter::Uncategorized),
+            "Uncategorized".to_owned(),
+            None,
+        ));
+        for name in categories {
+            choices.push((Some(GifFilter::Category(name.clone())), name, None));
+        }
+        for (tag, count) in suggestions {
+            choices.push((
+                Some(GifFilter::Tag(tag.clone())),
+                format!("#{tag}"),
+                Some(format!("Suggested from tags · {count} GIFs")),
+            ));
+        }
+        if !choices.iter().any(|(f, _, _)| *f == *self.filter.borrow()) {
+            self.filter.replace(None);
+        }
+        let mut group: Option<gtk::ToggleButton> = None;
+        for (filter, label, tip) in choices {
+            let button = gtk::ToggleButton::with_label(&label);
+            button.add_css_class("pill");
+            button.set_tooltip_text(tip.as_deref());
+            if let Some(group) = &group {
+                button.set_group(Some(group));
+            } else {
+                group = Some(button.clone());
+            }
+            button.set_active(filter == *self.filter.borrow());
+            let weak = Rc::downgrade(self);
+            button.connect_toggled(move |button| {
+                let Some(page) = weak.upgrade() else { return };
+                if button.is_active() && *page.filter.borrow() != filter {
+                    page.filter.replace(filter.clone());
+                    if page.saved_view.get() {
+                        page.show_saved();
+                    }
+                }
+            });
+            self.filters.append(&button);
+        }
+    }
+
+    /// Popover on a favorite: pick an existing category, a tag suggestion, or type a new name.
+    fn category_menu(self: &Rc<Self>, item: &crate::gifs::GifItem) -> gtk::MenuButton {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let mut names: Vec<String> = self
+            .items
+            .borrow()
+            .iter()
+            .filter(|other| other.favorite)
+            .filter_map(|other| other.category.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        let suggested = crate::gif_providers::suggest_categories(
+            &self.items.borrow().iter().filter(|i| i.favorite).cloned().collect::<Vec<_>>(),
+        );
+        for (tag, _) in suggested {
+            if item.tags.contains(&tag) && !names.contains(&tag) {
+                names.push(tag);
+            }
+        }
+        let menu = gtk::MenuButton::builder()
+            .icon_name("folder-symbolic")
+            .tooltip_text("Move to category")
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .build();
+        menu.add_css_class("flat");
+        menu.add_css_class("gif-category");
+        menu.set_margin_top(4);
+        menu.set_margin_end(4);
+        let popover = gtk::Popover::new();
+        let apply = {
+            let weak = Rc::downgrade(self);
+            let item = item.clone();
+            let popover = popover.downgrade();
+            Rc::new(move |category: Option<String>| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+                let Some(page) = weak.upgrade() else { return };
+                let library = page.library.clone();
+                let item = item.clone();
+                glib::spawn_future_local(async move {
+                    match library.set_category(&item, category).await {
+                        Ok(_) => page.show_saved(),
+                        Err(error) => page.status.set_label(&error.to_string()),
+                    }
+                });
+            })
+        };
+        let none = gtk::Button::with_label("Uncategorized");
+        none.add_css_class("flat");
+        let a = apply.clone();
+        none.connect_clicked(move |_| a(None));
+        list.append(&none);
+        for name in names {
+            let button = gtk::Button::with_label(&name);
+            button.add_css_class("flat");
+            let a = apply.clone();
+            button.connect_clicked(move |_| a(Some(name.clone())));
+            list.append(&button);
+        }
+        let entry = gtk::Entry::builder()
+            .placeholder_text("New category")
+            .max_length(32)
+            .build();
+        let a = apply.clone();
+        entry.connect_activate(move |entry| {
+            let text = entry.text().to_string();
+            if crate::gif_providers::clean_category(&text).is_some() {
+                a(Some(text));
+            }
+        });
+        list.append(&entry);
+        popover.set_child(Some(&list));
+        menu.set_popover(Some(&popover));
+        menu
+    }
+
     fn sort_saved_favorites(&self, items: &mut [crate::gifs::GifItem]) {
         if let Some(ui) = self.ui.upgrade() {
             if let Some(order) = ui.favorite_orders.borrow().get(&FavoriteKind::Gifs) {
@@ -872,62 +1364,128 @@ impl GifLibraryPage {
         }
     }
     pub(crate) fn settings(self: &Rc<Self>, parent: &impl IsA<gtk::Widget>) {
-        let entry = adw::PasswordEntryRow::builder()
-            .title("GIPHY API key")
+        use crate::gif_providers::Provider;
+        let names: Vec<_> = Provider::ALL.iter().map(|p| p.name()).collect();
+        let chooser = adw::ComboRow::builder()
+            .title("Provider")
+            .model(&gtk::StringList::new(&names))
             .build();
-        let group = adw::PreferencesGroup::builder()
-            .description("Searches and previews connect directly to GIPHY. The key is stored in the system keyring for this account; saved GIFs remain available offline.")
+        let entry = adw::PasswordEntryRow::builder().build();
+        let link = gtk::LinkButton::builder()
+            .halign(gtk::Align::Start)
             .build();
-        group.add(&entry);
-        let dialog = adw::AlertDialog::builder()
-            .heading("GIF Search")
-            .extra_child(&group)
-            .build();
-        dialog.add_responses(&[
-            ("cancel", "Cancel"),
-            ("remove", "Remove Key"),
-            ("save", "Save"),
-        ]);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(None, move |_, response| {
-            let Some(page) = weak.upgrade() else {
-                return;
-            };
-            let library = page.library.clone();
-            let value = zeroize::Zeroizing::new(entry.text().trim().to_string());
-            let remove = response == "remove";
-            if response != "save" && !remove {
-                return;
+        let selected = {
+            let chooser = chooser.clone();
+            move || {
+                Provider::ALL
+                    .get(chooser.selected() as usize)
+                    .copied()
+                    .unwrap_or(Provider::Giphy)
             }
-            page.status.set_label(if remove {
-                "Removing GIF search key…"
-            } else {
-                "Saving GIF search key…"
-            });
-            page.add_key.set_sensitive(false);
-            glib::spawn_future_local(async move {
-                let result = if remove {
-                    library.remove_key().await
-                } else {
-                    library.save_key(value).await
-                };
-                page.add_key.set_sensitive(true);
-                match result {
-                    Ok(()) => {
-                        page.configured.set(!remove);
-                        page.add_key.set_visible(remove);
-                        if remove {
-                            page.show_saved();
-                        } else {
-                            page.load(false);
-                        }
-                    }
-                    Err(error) => page.status.set_label(&error.to_string()),
-                }
-            });
+        };
+        let describe = {
+            let (entry, link, selected) = (entry.clone(), link.clone(), selected.clone());
+            move || {
+                let provider = selected();
+                entry.set_title(&format!("{} API key", provider.name()));
+                entry.set_text("");
+                link.set_uri(provider.key_url());
+                link.set_label(&format!("Get a {} API key", provider.name()));
+            }
+        };
+        describe();
+        chooser.connect_selected_notify({
+            let describe = describe.clone();
+            move |_| describe()
         });
+        let group = adw::PreferencesGroup::builder()
+            .description("Searches and previews connect directly to the chosen provider. Each key is stored in the system keyring for this account; saved GIFs remain available offline. Saving a key makes that provider the one used for search.")
+            .build();
+        group.add(&chooser);
+        group.add(&entry);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        body.set_margin_top(12);
+        body.set_margin_bottom(18);
+        body.set_margin_start(18);
+        body.set_margin_end(18);
+        body.append(&group);
+        body.append(&link);
+        let remove_button = gtk::Button::with_label("Remove Key");
+        remove_button.add_css_class("destructive-action");
+        let save_button = gtk::Button::with_label("Save");
+        save_button.add_css_class("suggested-action");
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        buttons.append(&remove_button);
+        buttons.append(&save_button);
+        body.append(&buttons);
+        let header = adw::HeaderBar::new();
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&header);
+        view.set_content(Some(&body));
+        // A wide dialog: AdwAlertDialog caps its width, so this is a regular dialog.
+        let dialog = adw::Dialog::builder()
+            .title("GIF Search")
+            .content_width(520)
+            .child(&view)
+            .build();
+        // Start on the provider currently used for search.
+        let library = self.library.clone();
+        let chooser_weak = chooser.downgrade();
+        glib::spawn_future_local(async move {
+            if let (Ok(Some(active)), Some(chooser)) =
+                (library.active_provider().await, chooser_weak.upgrade())
+                && let Some(index) = Provider::ALL.iter().position(|p| *p == active)
+            {
+                chooser.set_selected(index as u32);
+            }
+        });
+        let apply = {
+            let weak = Rc::downgrade(self);
+            let dialog = dialog.downgrade();
+            Rc::new(move |remove: bool| {
+                let Some(page) = weak.upgrade() else {
+                    return;
+                };
+                let library = page.library.clone();
+                let value = zeroize::Zeroizing::new(entry.text().trim().to_string());
+                let provider = selected();
+                if let Some(dialog) = dialog.upgrade() {
+                    dialog.close();
+                }
+                page.status.set_label(if remove {
+                    "Removing GIF search key…"
+                } else {
+                    "Saving GIF search key…"
+                });
+                page.add_key.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let result = if remove {
+                        library.remove_key(provider).await
+                    } else {
+                        library.save_key(provider, value).await
+                    };
+                    page.add_key.set_sensitive(true);
+                    match result {
+                        Ok(()) => {
+                            let has_key = library.configured().await.unwrap_or(false);
+                            page.configured.set(has_key);
+                            page.add_key.set_visible(!has_key);
+                            if has_key && !remove {
+                                page.load(false);
+                            } else {
+                                page.show_saved();
+                            }
+                        }
+                        Err(error) => page.status.set_label(&error.to_string()),
+                    }
+                });
+            })
+        };
+        let a = apply.clone();
+        save_button.connect_clicked(move |_| a(false));
+        remove_button.connect_clicked(move |_| apply(true));
+        dialog.set_default_widget(Some(&save_button));
         dialog.present(Some(parent));
     }
 }
@@ -2087,9 +2645,17 @@ let mut ids=Vec::new();let buttons=page.section_buttons.borrow();let mut child=p
             } else {spinner.stop();spinner.set_visible(false);button.set_icon_name("image-missing-symbolic");}
         } else if asset.item.mime == "application/x-tgsticker" {
             let library=self.library.clone();drop(verified);
+            {let library=library.clone();let asset=asset.clone();crate::picker_zoom::set_hq(&button,Rc::new(move|picture,ready,cancel|{
+                play_lottie_full_quality(picture,ready,cancel,{let library=library.clone();let asset=asset.clone();move||library.reopen_preview(&asset)});
+            }));}
             install_lottie_reopenable(&picture,&spinner,&self.scroll,move||library.reopen_preview(&asset));
         } else if asset.item.mime.starts_with("image/") {
             drop(verified);let library=self.library.clone();let preview_asset=asset.clone();
+            {let library=library.clone();let asset=asset.clone();crate::picker_zoom::set_hq(&button,Rc::new(move|picture,ready,_cancel|{
+                let (library,asset)=(library.clone(),asset.clone());
+                // The picture is made for this preview and dropped when it closes, which ends the loop.
+                crate::image_loader::play_input_with(picture,HQ_EDGE,|_|true,move|picture,texture,_|{picture.set_paintable(Some(&texture));ready();},|_,_|{},true,move||library.reopen_preview(&asset));
+            }));}
             // Still frames are cached as small PNGs, so reopening the picker does not decode
             // every sticker again. Animated artwork is never cached and keeps playing.
             let cache_root=crate::preview_cache::account_root(self.library.account());
@@ -2443,6 +3009,7 @@ impl Ui {
             };
             let weak = Rc::downgrade(&ui);
             let send_owner = owner.clone();
+            let (link_weak, link_owner) = (weak.clone(), owner.clone());
             let page = GifLibraryPage::new(
                 library.clone(),
                 &ui.window,
@@ -2452,6 +3019,13 @@ impl Ui {
                         ui.generation.get() == generation && ui.state.borrow().account == send_owner
                     }) {
                         ui.send_library_file(&path, false);
+                    }
+                },
+                move |link| {
+                    if let Some(ui) = link_weak.upgrade().filter(|ui| {
+                        ui.generation.get() == generation && ui.state.borrow().account == link_owner
+                    }) {
+                        ui.insert_into_composer(&link);
                     }
                 },
             );
@@ -2632,6 +3206,115 @@ mod tests {
         assert!(stickers_stay_open("false", Mod::SHIFT_MASK), "Shift keeps it open");
         assert!(stickers_stay_open("false", Mod::SHIFT_MASK | Mod::CONTROL_MASK));
         assert!(stickers_stay_open("true", Mod::SHIFT_MASK));
+    }
+
+    #[test]
+    fn the_saved_lists_are_only_redrawn_when_they_change() {
+        let item = |id: &str| crate::gifs::GifItem { id: id.into(), ..Default::default() };
+        let mut snapshot = crate::gifs::Snapshot {
+            favorites: vec![item("a")],
+            recents: vec![item("b")],
+        };
+        let before = fingerprint(&snapshot);
+        assert_eq!(before, fingerprint(&snapshot.clone()));
+        snapshot.favorites[0].category = Some("Reactions".into());
+        assert_ne!(before, fingerprint(&snapshot), "a category change redraws");
+        let moved = crate::gifs::Snapshot { favorites: vec![item("b")], recents: vec![item("a")] };
+        assert_ne!(fingerprint(&moved), before, "list membership matters");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native display (tools/headless-gtk-test.sh)"]
+    fn provider_search_replaces_the_landing_cards_with_the_results_grid() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.GifResultsFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let window = adw::ApplicationWindow::new(&app);
+        let library = glib::MainContext::default()
+            .block_on(crate::gifs::Library::open("gif-results@fixture.invalid"))
+            .unwrap();
+        let page = GifLibraryPage::new(
+            library,
+            &window,
+            std::rc::Weak::new(),
+            |_| {},
+            |_| {},
+        );
+        page.landing.set_visible(true);
+        page.favorite_preview.set_visible(false);
+        page.back.set_visible(true);
+        page.query.replace("cat".into());
+        page.load(false);
+        assert!(!page.landing.is_visible(), "cards are hidden while results show");
+        assert!(page.favorite_preview.is_visible(), "the grid is shown");
+        assert!(!page.back.is_visible() && !page.filters.is_visible());
+    }
+
+    fn result(url: Option<&str>) -> crate::gifs::GifItem {
+        crate::gifs::GifItem {
+            id: "x".into(),
+            original: crate::gifs::GifAsset { url: url.map(str::to_owned), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_provider_gif_is_shared_as_its_gif_file_without_tracking_parameters() {
+        let link = |url: &str| gif_link(&result(Some(url)));
+        assert_eq!(link("https://media.giphy.com/media/abc/giphy.gif").as_deref(), Some("https://media.giphy.com/media/abc/giphy.gif"));
+        assert_eq!(
+            link("https://media1.giphy.com/media/abc/giphy.gif?cid=1234&ep=v1_gifs_search&rid=giphy.gif&ct=g").as_deref(),
+            Some("https://media1.giphy.com/media/abc/giphy.gif"),
+            "the query string is dropped"
+        );
+        assert_eq!(link("https://static.klipy.com/h.GIF").as_deref(), Some("https://static.klipy.com/h.GIF"), "extension case does not matter");
+        assert_eq!(link("https://media.gifbox.me/g.gif").as_deref(), Some("https://media.gifbox.me/g.gif"));
+    }
+
+    #[test]
+    fn what_cannot_be_a_safe_gif_link_stays_a_file() {
+        let link = |url: Option<&str>| gif_link(&result(url));
+        assert_eq!(link(None), None, "an imported file has no address");
+        assert_eq!(link(Some("https://local-gifs.invalid/abc.gif")), None, "a local descriptor is not a link");
+        assert_eq!(link(Some("https://evil.example/a.gif")), None, "only the providers' hosts");
+        assert_eq!(link(Some("https://upload.chat.example.org/share/4f2a/cat.gif")), None, "a chat server's upload CDN stays a stored file");
+        assert_eq!(link(Some("http://media.giphy.com/a.gif")), None, "no plain http");
+        assert_eq!(link(Some("https://media.giphy.com/a.mp4")), None, "not a GIF file");
+        assert_eq!(link(Some("https://media.giphy.com/a.gif#frag")), None, "fragments are refused by the provider check");
+        assert_eq!(link(Some("https://media.giphy.com/a.gif?api_key=SECRET")), None, "a credential never travels");
+        assert_eq!(link(Some("https://user:pw@media.giphy.com/a.gif")), None);
+        assert_eq!(link(Some("https://media.giphy.com:8443/a.gif")), None);
+        assert_eq!(link(Some("")), None);
+        assert_eq!(link(Some("not a url")), None);
+    }
+
+    #[test]
+    fn typing_a_query_leaves_the_landing_cards_and_clearing_returns_to_them() {
+        for mode in [GifMode::Landing, GifMode::Favorites, GifMode::Recents] {
+            assert_eq!(mode.effective(""), Some(mode));
+            assert_eq!(mode.effective("cat"), None, "a query searches instead of listing");
+        }
+    }
+
+    #[test]
+    fn category_filters_split_favorites_into_placeholder_categories_and_tags() {
+        let item = |category: Option<&str>, tags: &[&str]| crate::gifs::GifItem {
+            category: category.map(str::to_owned),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        let plain = item(None, &["cat"]);
+        let sorted = item(Some("Reactions"), &[]);
+        assert!(GifFilter::allows(&None, &plain) && GifFilter::allows(&None, &sorted));
+        let uncategorized = Some(GifFilter::Uncategorized);
+        assert!(GifFilter::allows(&uncategorized, &plain));
+        assert!(!GifFilter::allows(&uncategorized, &sorted));
+        let reactions = Some(GifFilter::Category("Reactions".into()));
+        assert!(GifFilter::allows(&reactions, &sorted) && !GifFilter::allows(&reactions, &plain));
+        let cat = Some(GifFilter::Tag("cat".into()));
+        assert!(GifFilter::allows(&cat, &plain) && !GifFilter::allows(&cat, &sorted));
     }
 
     fn until(timeout: Duration, predicate: impl Fn() -> bool) -> bool {
@@ -2832,7 +3515,7 @@ mod gif_native_tests {
             .unwrap();
         let page = GifLibraryPage::new(library.clone(), &window, std::rc::Weak::new(), |_| {
             panic!("fixture must not send")
-        });
+        }, |_| panic!("fixture must not insert a link"));
         window.set_content(Some(&page.root));
         window.present();
         wait(|| page.add_key.is_visible());
@@ -2843,11 +3526,11 @@ mod gif_native_tests {
             window
                 .visible_dialog()
                 .unwrap()
-                .downcast::<adw::AlertDialog>()
+                .downcast::<adw::Dialog>()
                 .unwrap()
-                .heading()
-                .as_deref(),
-            Some("GIF Search")
+                .title()
+                .as_str(),
+            "GIF Search"
         );
         window.visible_dialog().unwrap().close();
         assert!(!children(&page.root).iter().any(|child| {
@@ -2945,7 +3628,7 @@ mod gif_native_tests {
         assert_eq!(page.items.borrow().len(), previous, "duplicate append");
         // A pending provider page at the edge must start automatically, then stop
         // after a keyless error rather than repeatedly retrying while at the edge.
-        page.offset.replace(Some(25));
+        page.offset.replace(Some("25".into()));
         page.scroll
             .vadjustment()
             .set_value(page.scroll.vadjustment().upper());
@@ -2965,9 +3648,12 @@ mod gif_native_tests {
             "exhausted grid requested again"
         );
         context
-            .block_on(library.save_key(zeroize::Zeroizing::new("fixture-key-only".into())))
+            .block_on(library.save_key(
+                crate::gif_providers::Provider::Giphy,
+                zeroize::Zeroizing::new("fixture-key-only".into()),
+            ))
             .unwrap();
-        for (offset, next) in [(0, Some(25)), (25, Some(50)), (50, None)] {
+        for (offset, next) in [(0, Some("25")), (25, Some("50")), (50, None)] {
             let items = (0..2)
                 .map(|index| {
                     let mut item = source.clone();
@@ -2978,10 +3664,11 @@ mod gif_native_tests {
             context.block_on(library.fixture_cached_page(
                 "fixture-key-only",
                 "paging",
-                offset,
+                (offset > 0).then(|| offset.to_string()),
                 crate::gifs::Page {
                     items,
-                    next_offset: next,
+                    next: next.map(str::to_owned),
+                    ..Default::default()
                 },
             ));
         }
@@ -2999,10 +3686,11 @@ mod gif_native_tests {
             context.block_on(library.fixture_cached_page(
                 "fixture-key-only",
                 query,
-                0,
+                None,
                 crate::gifs::Page {
                     items: vec![item],
-                    next_offset: None,
+                    next: None,
+                    ..Default::default()
                 },
             ));
         }
@@ -3420,6 +4108,7 @@ mod gif_native_tests {
             }
         });
         let gifs = ui.gif_page.borrow().as_ref().unwrap().clone();
+        gifs.mode.set(GifMode::Favorites);
         gifs.show_saved();
         ui.media_stack.set_visible_child_name("gifs");
         wait(|| {

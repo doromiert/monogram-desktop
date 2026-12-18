@@ -119,10 +119,7 @@ impl Ui {
                 unsupported_attachment: true,
                 upload: Some(UploadDraft {
                     uri: file.uri().into(),
-                    name: file
-                        .basename()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "attachment".into()),
+                    name: upload_name(&file),
                     error: None,
                     sticker,
                     voice: voice || unsafe { file.data::<bool>("monogram-voice-message").is_some_and(|value| *value.as_ref()) },
@@ -188,7 +185,7 @@ impl Ui {
             self.notice("Message is too long");
             return None;
         }
-        let from_composer=self.composer_text()==value;
+        let from_composer=!crate::scheduled::dispatching()&&self.composer_text()==value;
         let authored=formatting.unwrap_or_else(||if from_composer{self.composer_formatting()}else{crate::formatting::Markup::plain(value)}).trim().styled();
         if authored.body.len()>64*1024 || authored.markdown && (authored.body.len()>32768 || authored.body.encode_utf16().count()>32768){self.notice("Formatted message is too long");return None;}
         let inline = self
@@ -387,7 +384,7 @@ impl Ui {
                     return;
                 }
             };
-            // The server must not be able to talk an encrypted room into plaintext.
+            // The server must not be able to talk an encrypted conversation into plaintext.
             if selected.is_none() && ui.encryption_downgrade_blocked(&peer, mode) {
                 ui.fail_queued_downgrade(&owner, &peer, messages);
                 return;
@@ -413,6 +410,8 @@ impl Ui {
                 }
             }
             for message in messages {
+                // Looked up before the stored row is read, so a message removed meanwhile is skipped.
+                let metadata = ui.link_metadata_for_send(&peer, &message, mode).await;
                 // A user may remove a queued message while the key check is running.
                 let Some(mut current) =
                     ui.store
@@ -429,6 +428,7 @@ impl Ui {
                     continue;
                 };
                 current.set_encryption(mode, fingerprint.clone());
+                current.link_metadata = metadata;
                 current.outbox_pending = false;
                 current.delivery = "sending".into();
                 if current.upload.is_some() {
@@ -500,8 +500,8 @@ impl Ui {
         });
     }
 
-    /// Automatic selection could only offer plaintext for a room that has used encryption: mark the
-    /// messages failed and, in a group, offer Send Anyway (still encrypted, without whoever has no
+    /// Automatic selection could only offer plaintext for a conversation that has used encryption: mark
+    /// the messages failed and, in a group, offer Send Anyway (still encrypted, without whoever has no
     /// usable keys). Plaintext is never chosen for the user.
     pub(crate) fn fail_queued_downgrade(
         self: &Rc<Self>,
@@ -632,9 +632,30 @@ impl Ui {
     }
 }
 
+/// The name an attachment is sent under: the one the user gave it in the composer
+/// (`monogram-upload-name`), else the file's own name.
+pub(crate) fn upload_name(file: &gtk::gio::File) -> String {
+    // SAFETY: only `send_modes_ui` and the attachment cards set this key, always to a `String`.
+    if let Some(name) = unsafe { file.data::<String>("monogram-upload-name") } {
+        return unsafe { name.as_ref() }.clone();
+    }
+    file.basename()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "attachment".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_upload_name_prefers_the_name_given_in_the_composer() {
+        let file = gtk::gio::File::for_path("/tmp/IMG_0001.JPG");
+        assert_eq!(upload_name(&file), "IMG_0001.JPG");
+        unsafe { file.set_data("monogram-upload-name", String::from("Holiday.JPG")) };
+        assert_eq!(upload_name(&file), "Holiday.JPG");
+        let other = gtk::gio::File::for_path("/tmp/IMG_0001.JPG");
+        assert_eq!(upload_name(&other), "IMG_0001.JPG", "the name belongs to that attachment only");
+    }
     #[test]
     #[ignore = "requires a private GTK display and D-Bus"]
     fn blocked_sends_keep_drafts_and_require_explicit_retry() {
@@ -1271,6 +1292,96 @@ mod tests {
             None,
             "the room is not locked to Legacy OMEMO"
         );
+        ui.window.close();
+    }
+
+    fn set_room_preference(ui: &Ui, preference: crate::encryption_policy::Preference) {
+        ui.state.borrow_mut().chat_for(ROOM).sending_preference = Some(preference);
+    }
+    fn sends(commands: &[Command]) -> Vec<&Message> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Send { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// In a Legacy OMEMO room a reaction is a public XEP-0444 reaction, sent only after this
+    /// conversation's consent. Without consent nothing is sent and the user is told why.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_reaction_in_a_legacy_room_needs_public_consent_then_goes_out_public() {
+        use crate::{encryption_policy::{Mode, Preference}, message_actions::Action};
+        const REFUSAL: &str = "Legacy OMEMO does not support protected message actions here";
+        const CONSENT: &str = "Allow public reactions in this conversation before reacting";
+        let (ui, _) = room_with_failed_message("com.negzero.LegacyRoomReactionFixture", "m", false);
+        set_room_preference(&ui, Preference::Legacy);
+        let mut commands = capture(&ui);
+        assert!(ui.public_reaction_consent_required("m"), "consent is required until given");
+
+        // `react` opens the consent dialog while consent is missing, so ask the action layer
+        // directly for the notice it shows.
+        let base = ui.store.action_base(OWNER, ROOM, "m").unwrap();
+        let target = crate::message_actions::reaction_reference(&base).unwrap();
+        let emojis: std::collections::BTreeSet<String> = ["\u{1f44d}".to_owned()].into();
+        assert!(!ui.send_action("m", Action::React { target, emojis }, ""));
+        settle(300);
+        assert!(!shows_text(ui.toast.upcast_ref(), REFUSAL), "a reaction is no longer refused outright");
+        assert!(shows_text(ui.toast.upcast_ref(), CONSENT), "the user is asked to allow public reactions");
+        assert!(sends(&drain(&mut commands)).is_empty(), "nothing is sent without consent");
+        ui.toast.dismiss_all();
+        settle(500);
+
+        ui.store.set_pref(&format!("plain-reactions:{OWNER}\n{ROOM}"), "true").unwrap();
+        assert!(!ui.public_reaction_consent_required("m"), "consent was given");
+        ui.react("m", "\u{1f44d}");
+        settle(300);
+        assert!(!shows_text(ui.toast.upcast_ref(), REFUSAL));
+        assert!(!shows_text(ui.toast.upcast_ref(), CONSENT));
+        let commands = drain(&mut commands);
+        let sent = sends(&commands);
+        assert_eq!(sent.len(), 1, "exactly one reaction is sent");
+        assert_eq!(sent[0].encryption_mode, Some(Mode::Plain), "the reaction is public");
+        assert!(matches!(sent[0].action, Some(Action::React { .. })));
+        ui.window.close();
+    }
+
+    /// Only reactions get the public route in a Legacy room; deletions stay refused.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn deleting_in_a_legacy_room_is_still_refused() {
+        use crate::{encryption_policy::Preference, message_actions::Action};
+        const REFUSAL: &str = "Legacy OMEMO does not support protected message actions here";
+        let (ui, _) = room_with_failed_message("com.negzero.LegacyRoomDeleteFixture", "m", false);
+        set_room_preference(&ui, Preference::Legacy);
+        ui.store.set_pref(&format!("plain-reactions:{OWNER}\n{ROOM}"), "true").unwrap();
+        let mut commands = capture(&ui);
+        let base = ui.store.action_base(OWNER, ROOM, "m").unwrap();
+        let target = crate::message_actions::stanza_reference(&base).unwrap();
+        assert!(!ui.send_action("m", Action::Retract { target, legacy: true }, ""));
+        settle(300);
+        assert!(shows_text(ui.toast.upcast_ref(), REFUSAL), "the deletion is refused");
+        assert!(sends(&drain(&mut commands)).is_empty(), "nothing is sent");
+        ui.window.close();
+    }
+
+    /// OMEMO2 and PQ rooms keep protected reactions: no public-reaction consent, no refusal.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_protected_room_is_not_asked_for_public_reaction_consent() {
+        use crate::encryption_policy::Preference;
+        const REFUSAL: &str = "Legacy OMEMO does not support protected message actions here";
+        const CONSENT: &str = "Allow public reactions in this conversation before reacting";
+        let (ui, _) = room_with_failed_message("com.negzero.ProtectedRoomReactionFixture", "m", false);
+        set_room_preference(&ui, Preference::Omemo2);
+        let _commands = capture(&ui);
+        assert!(!ui.public_reaction_consent_required("m"), "a protected room needs no public consent");
+        ui.react("m", "\u{1f44d}");
+        settle(300);
+        assert!(!shows_text(ui.toast.upcast_ref(), REFUSAL));
+        assert!(!shows_text(ui.toast.upcast_ref(), CONSENT));
         ui.window.close();
     }
 

@@ -205,7 +205,7 @@ impl Ui {
         if peer != owner && room {
             let trust = adw::SwitchRow::builder()
                 .title("Automatically Trust Room Fingerprints")
-                .subtitle("Approves authenticated member and own-device keys for this room in Legacy OMEMO and OMEMO2; blocked fingerprints stay blocked")
+                .subtitle("Trusts the first key seen for each member in this room. Changed keys always need review. Blocked fingerprints stay blocked.")
                 .active(self.store.blind_trust(&owner, &peer).unwrap_or(false))
                 .build();
             let weak = Rc::downgrade(self);
@@ -239,7 +239,7 @@ impl Ui {
                 set_switch(row, &setting, false);
                 let confirm = adw::AlertDialog::builder()
                     .heading("Automatically Trust Room Fingerprints?")
-                    .body(format!("Approve authenticated member devices and your own authenticated devices for {target} in Legacy OMEMO and OMEMO2 without fingerprint verification. This applies only to this room, not as a global wildcard. Explicitly blocked fingerprints stay blocked."))
+                    .body(format!("Trust the first key seen for each member device of {target} in Legacy OMEMO and OMEMO2, without fingerprint verification. This applies only to this room. Changed keys always need review. If blind trust is off for a contact, that contact is not trusted by this setting. Blocked fingerprints stay blocked."))
                     .build();
                 confirm.add_responses(&[("cancel", "Cancel"), ("enable", "Enable Automatic Trust")]);
                 confirm.set_default_response(Some("cancel"));
@@ -268,7 +268,7 @@ impl Ui {
             let contact_access = crate::contact_access::valid_peer(&owner, &peer);
             let trust = adw::SwitchRow::builder()
                 .title("Blindly Trust This Contact")
-                .subtitle("Approves contact and own-device fingerprints for this conversation in all OMEMO versions")
+                .subtitle("Trusts the first key seen for each device of this contact in all OMEMO versions. Changed keys always need review.")
                 .active(self.store.blind_trust(&owner, &peer).unwrap_or(false))
                 .build();
             let weak = Rc::downgrade(self);
@@ -292,7 +292,7 @@ impl Ui {
                 set_switch(row, &setting, false);
                 let confirm = adw::AlertDialog::builder()
                     .heading("Enable Blind Trust for This Conversation?")
-                    .body(format!("Approve new devices and changed keys for {target} across all OMEMO versions, plus your own devices used in this conversation, without fingerprint verification. Explicitly blocked devices stay blocked."))
+                    .body(format!("Trust the first key seen for each device of {target} across all OMEMO versions, plus your own devices used in this conversation, without fingerprint verification. Changed keys always need review. After you approve any of {target}'s fingerprints by hand, their new devices need review too. Blocked devices stay blocked."))
                     .build();
                 confirm.add_responses(&[("cancel", "Cancel"), ("enable", "Enable Blind Trust")]);
                 confirm.set_default_response(Some("cancel"));
@@ -547,20 +547,45 @@ impl Ui {
         widget: &impl IsA<gtk::Widget>,
         items: Vec<(String, String)>,
     ) {
-        let right = gtk::GestureClick::new();
-        right.set_button(3);
-        let parent = widget.as_ref().downgrade();
+        self.context_actions_with_submenus(widget, items, vec![]);
+    }
+    pub fn context_actions_with_submenus(
+        self: &Rc<Self>,
+        widget: &impl IsA<gtk::Widget>,
+        items: Vec<(String, String)>,
+        submenus: Vec<(String, Vec<(String, String, String)>)>,
+    ) {
         let weak = Rc::downgrade(self);
-        right.connect_pressed(move |_, _, x, y| {
-            if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-                let weak=Rc::downgrade(&ui);
-                let p=crate::widgets::context_menu(&items,move|key|{if let Some(ui)=weak.upgrade(){ui.context_action(key);}});
-                p.set_parent(&parent);
-                p.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32,y as i32,1,1)));
-                p.popup();
-            }
-        });
-        widget.add_controller(right);
+        crate::context_menu::attach(
+            widget,
+            move || crate::context_menu::MenuSpec {
+                items: items.clone(),
+                submenus: submenus.clone(),
+            },
+            move |key| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.context_action(key);
+                }
+            },
+        );
+    }
+    /// Pops a context menu up on `parent`. Choosing an item may rebuild the very widget the menu
+    /// hangs on (a new folder rebuilds the whole tab bar), so the menu lets go of it as soon as
+    /// it is destroyed; see `widgets::attach_popover`.
+    pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], submenus: &[(String, Vec<(String, String, String)>)], x: f64, y: f64) -> gtk::PopoverMenu {
+        let weak = Rc::downgrade(self);
+        let spec = crate::context_menu::MenuSpec { items: items.to_vec(), submenus: submenus.to_vec() };
+        crate::context_menu::open(
+            parent,
+            &spec,
+            move |key| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.context_action(key);
+                }
+            },
+            Some((x, y)),
+        )
+        .expect("a menu with entries")
     }
     fn context_action(self: &Rc<Self>, key: &str) {
         let (action, id) = key.split_once(':').unwrap_or((key, ""));
@@ -568,7 +593,10 @@ impl Ui {
             "story-new" => self.new_story(),
             "story-history" => self.show_story_history(),
             "folder-edit" => self.edit_folder(id),
-            "folder-new" => self.edit_folder(""),
+            "folder-new" => {
+                self.create_folder();
+            }
+            "folder-rename" => self.begin_folder_rename(id),
             "folder-hide-all" => {
                 self.set_all_folder_hidden(true);
             }
@@ -621,6 +649,14 @@ impl Ui {
                 }
             }
             "chat-open" => self.select_chat(id),
+            "chat-newgroup" => {
+                self.add_chat_to_new_folder(id);
+            }
+            "chat-addgroup" => {
+                if let Some((chat_id, folder)) = id.split_once('\u{1f}') {
+                    self.add_chat_to_folder(folder, chat_id);
+                }
+            }
             "chat-pin" | "chat-unread" | "chat-archive" | "chat-mute" => {
                 let mut s = self.state.borrow_mut();
                 if let Some(c) = s.chats.iter_mut().find(|c| c.id == id) {
@@ -674,6 +710,14 @@ impl Ui {
             .title("Folder name")
             .text(name)
             .build();
+        let chosen_icon = Rc::new(RefCell::new(rule.icon_name.clone()));
+        let picker = {
+            let chosen_icon = chosen_icon.clone();
+            crate::chat_groups_ui::icon_picker_button(&rule.icon_name, move |icon| {
+                *chosen_icon.borrow_mut() = icon;
+            })
+        };
+        entry.add_prefix(&picker);
         group.add(&entry);
         page.add(&group);
         let include = adw::PreferencesGroup::builder()
@@ -687,7 +731,6 @@ impl Ui {
             ("non_contacts", "Non-Contacts"),
             ("groups", "Groups"),
             ("channels", "Channels"),
-            ("bots", "Bots"),
         ] {
             let row = adw::SwitchRow::builder()
                 .title(title)
@@ -783,11 +826,15 @@ impl Ui {
                 }
                 let previous=ui.state.borrow().folders.get(&old).cloned().unwrap_or_default();
                 let rule = Folder {
-                    icon:previous.icon,pinned:previous.pinned,
-                    types: types
+                    icon:previous.icon,pinned:previous.pinned,icon_name:chosen_icon.borrow().clone(),regex:previous.regex,
+                    // Types this dialog has no switch for (a folder from another device or from
+                    // the demo data may have "bots") are kept as they were.
+                    types: previous
+                        .types
                         .iter()
-                        .filter(|(_, r)| r.is_active())
-                        .map(|(k, _)| k.clone())
+                        .filter(|kept| !types.contains_key(kept.as_str()))
+                        .cloned()
+                        .chain(types.iter().filter(|(_, r)| r.is_active()).map(|(k, _)| k.clone()))
                         .collect(),
                     exclude_muted: flags["exclude_muted"].is_active(),
                     exclude_read: flags["exclude_read"].is_active(),
@@ -1488,6 +1535,24 @@ impl Ui {
             }
         });
         appearance.add(&theme);
+        {
+            use crate::folder_tab_style::{TabStyle, PREF_KEY};
+            let titles: Vec<&str> = TabStyle::ALL.iter().map(|s| s.title()).collect();
+            let tabs = adw::ComboRow::builder()
+                .title("Chat Group Tabs")
+                .subtitle("What each tab in the chat group bar shows")
+                .model(&gtk::StringList::new(&titles))
+                .build();
+            tabs.set_selected(TabStyle::from_key(&self.store.pref(PREF_KEY, "both")).index());
+            let weak = Rc::downgrade(self);
+            tabs.connect_selected_notify(move |r| {
+                if let Some(ui) = weak.upgrade() {
+                    let _ = ui.store.set_pref(PREF_KEY, TabStyle::from_index(r.selected()).key());
+                    ui.rebuild_folders();
+                }
+            });
+            appearance.add(&tabs);
+        }
         let emoji = adw::SwitchRow::builder()
             .title("Large emoji")
             .subtitle("Enlarge messages containing only emoji")
@@ -1512,9 +1577,71 @@ impl Ui {
         enabled.bind_property("active",&size,"sensitive").sync_create().build();
         let weak=Rc::downgrade(self);size.connect_value_notify(move|row|{if let Some(ui)=weak.upgrade(){let mb=row.value() as u64;ui.auto_download_limit.set(mb*1024*1024);ui.downloads.borrow_mut().reset_automatic();let _=ui.store.set_pref("auto_download_limit_mb",&mb.to_string());}});
         downloads.add(&enabled);downloads.add(&size);general.add(&downloads);
+        general.add(&crate::media_cache_ui::group(self));
+        let compression = adw::PreferencesGroup::builder().title("Compression").build();
+        for (title, subtitle, setting) in [
+            ("Video quality", Some("Size of videos sent compressed"), crate::send_modes_ui::VIDEO_QUALITY),
+            ("Picture size", None, crate::send_modes_ui::PICTURE_SIZE),
+            ("Audio quality", None, crate::send_modes_ui::AUDIO_QUALITY),
+        ] {
+            let (key, _, choices) = setting;
+            let shown: Vec<&str> = choices.iter().map(|(_, shown)| *shown).collect();
+            let row = adw::ComboRow::builder().title(title).model(&gtk::StringList::new(&shown)).build();
+            if let Some(subtitle) = subtitle {
+                row.set_subtitle(subtitle);
+            }
+            let current = self.compression_pref(setting);
+            row.set_selected(choices.iter().position(|(value, _)| *value == current).unwrap_or(0) as u32);
+            let weak = Rc::downgrade(self);
+            row.connect_selected_notify(move |row| {
+                if let (Some(ui), Some((value, _))) = (weak.upgrade(), choices.get(row.selected() as usize)) {
+                    let _ = ui.store.set_pref(key, value);
+                }
+            });
+            compression.add(&row);
+        }
+        let reduction = adw::ActionRow::builder()
+            .title("Video bitrate reduction")
+            .subtitle("How much of the original video bitrate is dropped when compressing")
+            .build();
+        let (key, default) = crate::send_modes_ui::VIDEO_REDUCTION;
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 10.0, 90.0, 5.0);
+        scale.set_width_request(200);
+        scale.set_valign(gtk::Align::Center);
+        scale.set_round_digits(0);
+        scale.set_draw_value(true);
+        scale.set_format_value_func(|_, value| format!("{value:.0} %"));
+        for mark in [10.0, 50.0, 90.0] {
+            scale.add_mark(mark, gtk::PositionType::Bottom, None);
+        }
+        let stored = self.store.pref(key, default);
+        let current = crate::send_prep::Quality::from_prefs("", "", "", &stored).video_reduction;
+        scale.set_value(f64::from(current));
+        let weak = Rc::downgrade(self);
+        scale.connect_value_changed(move |scale| {
+            let snapped = ((scale.value() / 5.0).round() * 5.0).clamp(10.0, 90.0);
+            if snapped != scale.value() {
+                // Snapping changes the value again; that call saves it.
+                scale.set_value(snapped);
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(key, &(snapped as u8).to_string());
+            }
+        });
+        reduction.add_suffix(&scale);
+        compression.add(&reduction);
+        general.add(&compression);
         let owner = self.state.borrow().account.clone();
+        let privacy_page = adw::PreferencesPage::builder()
+            .title("Privacy")
+            .icon_name("system-lock-screen-symbolic")
+            .build();
         let privacy = adw::PreferencesGroup::builder()
-            .title("Privacy and Notifications")
+            .title("Contacts and Activity")
+            .build();
+        let notifications = adw::PreferencesGroup::builder()
+            .title("Notifications")
             .build();
         if !owner.is_empty() {
             let blocked = NavRow::new(
@@ -1596,8 +1723,61 @@ impl Ui {
                     ui.presence_privacy_changed();
                 }
             });
-            privacy.add(&row)
+            if matches!(key, "notifications" | "message_previews") {
+                notifications.add(&row)
+            } else {
+                privacy.add(&row)
+            }
         }
+        let clean_links = adw::SwitchRow::builder()
+            .title("Clean pasted links")
+            .subtitle("Remove tracking parameters such as utm_source and fbclid when you paste a link")
+            .active(self.store.pref(crate::link_cleaner::PREFERENCE, "true") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        clean_links.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::link_cleaner::PREFERENCE,
+                    if row.is_active() { "true" } else { "false" },
+                );
+            }
+        });
+        privacy.add(&clean_links);
+        let link_rules = adw::SwitchRow::builder()
+            .title("Update link-cleaning rules")
+            .subtitle("Download the ClearURLs tracking list once a day. Off: only the built-in list is used and nothing is requested")
+            .active(self.store.pref(crate::link_rules::PREFERENCE, "false") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        link_rules.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::link_rules::PREFERENCE,
+                    if row.is_active() { "true" } else { "false" },
+                );
+                if !row.is_active() {
+                    crate::link_rules::forget();
+                }
+            }
+        });
+        clean_links.bind_property("active", &link_rules, "sensitive").sync_create().build();
+        privacy.add(&link_rules);
+        let strip_metadata = adw::SwitchRow::builder()
+            .title("Remove metadata from media you send")
+            .subtitle("Location, camera and dates are removed from original pictures, videos and audio. Compressed media never keeps them.")
+            .active(self.store.pref(crate::send_modes_ui::STRIP_PREF, "true") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        strip_metadata.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::send_modes_ui::STRIP_PREF,
+                    if row.is_active() { "true" } else { "false" },
+                );
+            }
+        });
+        privacy.add(&strip_metadata);
         if !owner.is_empty() {
             let read = adw::SwitchRow::builder()
                 .title("Send read receipts")
@@ -1660,13 +1840,14 @@ impl Ui {
             });
             privacy.add(&read);
         }
-        general.add(&privacy);
+        general.add(&notifications);
+        privacy_page.add(&privacy);
         if !owner.is_empty() {
-            general.add(&self.link_preview_preferences());
+            privacy_page.add(&self.link_preview_preferences());
             let gifs = adw::PreferencesGroup::builder().title("GIFs").build();
             let row = adw::ActionRow::builder()
                 .title("GIF search")
-                .subtitle("Add, replace or remove this account’s GIPHY API key")
+                .subtitle("Add, replace or remove this account’s GIF provider API keys")
                 .activatable(true)
                 .build();
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
@@ -1694,6 +1875,7 @@ impl Ui {
             general.add(&gifs);
         }
         dialog.add(&general);
+        dialog.add(&privacy_page);
         let behavior = adw::PreferencesPage::builder()
             .title("Behavior")
             .icon_name("input-keyboard-symbolic")
@@ -1750,6 +1932,51 @@ impl Ui {
         });
         stickers.add(&keep_open);
         behavior.add(&stickers);
+        let media = adw::PreferencesGroup::builder().title("Media").build();
+        let external = adw::SwitchRow::builder()
+            .title("Open media in another app")
+            .subtitle("Opens downloaded photos and videos in the system default app instead of the built-in viewer. Media that is not downloaded yet still opens the viewer.")
+            .active(self.store.pref(crate::media::OPEN_EXTERNALLY, "false") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        external.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::media::OPEN_EXTERNALLY,
+                    if row.is_active() { "true" } else { "false" },
+                );
+                crate::focus_pause::apply_external_setting(&ui);
+            }
+        });
+        if cfg!(feature = "preview") {
+            media.add(&external);
+        let ask = adw::SwitchRow::builder()
+            .title("Ask which app to use")
+            .subtitle("Shows the desktop's application chooser each time, through the standard freedesktop portal.")
+            .active(self.store.pref(crate::media::ASK_APP, "false") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        ask.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(crate::media::ASK_APP, if row.is_active() { "true" } else { "false" });
+            }
+        });
+        external.bind_property("active", &ask, "sensitive").sync_create().build();
+            media.add(&ask);
+        }
+        let pause = adw::SwitchRow::builder()
+            .title("Pause videos and animations when the window loses focus")
+            .subtitle("Videos and animated media stop while another window is in front, and go on when this one is back.")
+            .active(crate::focus_pause::enabled(&self.store.pref(crate::focus_pause::PAUSE_WHEN_UNFOCUSED, "true")))
+            .build();
+        let weak = Rc::downgrade(self);
+        pause.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(crate::focus_pause::PAUSE_WHEN_UNFOCUSED, if row.is_active() { "true" } else { "false" });
+            }
+        });
+        media.add(&pause);
+        behavior.add(&media);
         self.add_double_click_preferences(&behavior);
         dialog.add(&behavior);
         let account = adw::PreferencesPage::builder()
@@ -1781,6 +2008,7 @@ impl Ui {
         dialog.add(&account);
         crate::monero_settings_ui::add(self, &dialog);
         crate::lan_sync_ui::add_preferences(self,&dialog);
+        crate::chat_groups_ui::add(self, &dialog);
         if owner.is_empty() {
             for (title, icon, groups) in [
                 (

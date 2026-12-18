@@ -341,6 +341,7 @@ fn normalize_content(
         .then(|| crate::packs::normalized_inline(xml, &m.text))
         .flatten();
     m.formatting = (!unavailable).then(|| crate::formatting::normalized(xml, &m.text)).flatten();
+    m.link_metadata = (!unavailable && !control && m.attachment.is_none()).then(|| crate::link_metadata::parse(xml)).flatten();
     m.preview_spoilers = if unavailable {
         None
     } else {
@@ -457,6 +458,9 @@ pub fn outgoing(peer: &str, message: &Message, quote: &str) -> Element {
     crate::formatting::decorate(message, &mut root);
     crate::read_markers::decorate(&mut root, message);
     crate::chat_states::decorate(&mut root);
+    if let Some(metadata) = &message.link_metadata {
+        root.append_child(crate::link_metadata::element(metadata));
+    }
     root
 }
 fn outgoing_content(peer: &str, message: &Message, quote: &str) -> Element {
@@ -1621,7 +1625,7 @@ impl Session {
                                     }
                                     if page.room {
                                         deliver_room(&rooms,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)));
-                                    } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer) {
+                                    } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer)&&!private_room_message(result.xml,&owner,|peer|rooms.known(peer)) {
                                         deliver(&crypto,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)),true,None);
                                     }
                                     continue;
@@ -1653,10 +1657,10 @@ impl Session {
                                             if let Some(notice)=crate::read_markers::incoming_receipt(inner,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Receipt{peer:notice.peer,id:notice.id});}
                                             if let Some(notice)=crate::read_markers::incoming(inner,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Read{peer:notice.peer,id:notice.id});}
                                         }
-                                        deliver(&crypto,&legacy,&pq,&emit,inner,&owner,None,historical,None);
+                                        if !private_room_message(inner,&owner,|peer|rooms.known(peer)){deliver(&crypto,&legacy,&pq,&emit,inner,&owner,None,historical,None);}
                                     }continue
                                 }
-                                if let Some((_peer,message,historical))=normalize(&root,&owner,None){let receipt_to=(!historical&&!message.own&&!message.wire_id.is_empty()&&root.get_child("request","urn:xmpp:receipts").is_some()).then(||from.to_string());deliver(&crypto,&legacy,&pq,&emit,&root,&owner,None,historical,receipt_to);}
+                                if let Some((_peer,message,historical))=normalize(&root,&owner,None).filter(|_|!private_room_message(&root,&owner,|peer|rooms.known(peer))){let receipt_to=(!historical&&!message.own&&!message.wire_id.is_empty()&&root.get_child("request","urn:xmpp:receipts").is_some()).then(||from.to_string());deliver(&crypto,&legacy,&pq,&emit,&root,&owner,None,historical,receipt_to);}
                             }else if root.is("presence",NS){
                                 let room_presence=rooms.presence(&root);
                                 room_jobs.changed(&rooms,&bare_of(from));
@@ -1708,7 +1712,7 @@ impl Session {
                                     }
                                     continue;
                                 }
-                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
+                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT,crate::link_metadata::FEATURE]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
                             }
                         }
                     }},
@@ -1770,6 +1774,13 @@ fn fatal_error(error: &tokio_xmpp::Error) -> bool {
         _ => false,
     }
 }
+/// A chat/normal message to or from `room@service/nick` is a MUC private message. `normalize`
+/// collapses its peer to the bare room JID, so it must never reach the room's timeline.
+fn private_room_message(xml: &Element, owner: &str, known: impl Fn(&str) -> bool) -> bool {
+    let from = bare_of(xml.attr("from").unwrap_or(""));
+    let to = bare_of(xml.attr("to").unwrap_or(""));
+    known(if from == owner { &to } else { &from })
+}
 fn preview_metadata(
     rooms: &crate::rooms::Rooms,
     crypto: &modern::Handle,
@@ -1822,6 +1833,9 @@ fn preview_metadata(
             historical: true,
             receipt_to: None,
         });
+        return Ok(None);
+    }
+    if private_room_message(xml, owner, |peer| rooms.known(peer)) {
         return Ok(None);
     }
     let modern = xml.get_child("encrypted", "urn:xmpp:omemo:2").is_some();
@@ -2162,6 +2176,17 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn private_messages_from_room_occupants_never_reach_the_room_timeline() {
+        let known = |jid: &str| jid == "room@conference.example.org";
+        let private: Element = "<message xmlns='jabber:client' type='chat' from='room@conference.example.org/mallory' to='me@example.org'><body>x</body><replace xmlns='urn:xmpp:message-correct:0' id='victim'/></message>".parse().unwrap();
+        assert!(normalize(&private, "me@example.org", None).is_some_and(|(peer, _, _)| peer == "room@conference.example.org"));
+        assert!(private_room_message(&private, "me@example.org", known));
+        let sent: Element = "<message xmlns='jabber:client' type='chat' from='me@example.org/phone' to='room@conference.example.org/mallory'><body>x</body></message>".parse().unwrap();
+        assert!(private_room_message(&sent, "me@example.org", known));
+        let direct: Element = "<message xmlns='jabber:client' type='chat' from='friend@example.org/phone' to='me@example.org'><body>x</body></message>".parse().unwrap();
+        assert!(!private_room_message(&direct, "me@example.org", known));
     }
     #[test]
     fn empty_ids_are_not_shared_aliases() {

@@ -57,6 +57,10 @@ const AFFILIATIONS: [&str; 5] = ["owner", "admin", "member", "none", "outcast"];
 const ROLES: [&str; 4] = ["moderator", "participant", "visitor", "none"];
 const SHOWS: [&str; 4] = ["chat", "away", "xa", "dnd"];
 
+/// The `role` of a member who is in the room's member list but not in the room. XEP-0045 never
+/// sends it, and [`known`] turns any unknown role into a default, so a stanza cannot fake it.
+pub const OFFLINE_ROLE: &str = "offline";
+
 /// One room occupant as shown in the participants list. Built from presence only, so it is
 /// available in public rooms too; `jid` is set only when the room discloses real addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +74,38 @@ pub struct Participant {
     pub own: bool,
     /// XEP-0317 hats. Empty unless the room advertises hats support (see [`Registry::set_hats`]).
     pub hats: Vec<super::hats::Hat>,
+}
+
+impl Participant {
+    /// A member of the room who is not in it at the moment (known from the member list).
+    pub fn is_offline(&self) -> bool {
+        self.role == OFFLINE_ROLE
+    }
+}
+
+/// The member list's people who are not among `online`, as offline participants. Matching is by
+/// bare address, so someone in the room under any nickname is listed once, as online. Sorted by
+/// address, so the result is stable.
+fn offline_members(snapshot: Option<&MemberSnapshot>, online: &[&Participant]) -> Vec<Participant> {
+    let Some(snapshot) = snapshot else { return Vec::new() };
+    let present: std::collections::BTreeSet<&str> = online.iter().filter_map(|person| person.jid.as_deref()).collect();
+    snapshot
+        .affiliations
+        .iter()
+        .filter(|(jid, _)| !present.contains(jid.as_str()))
+        .filter_map(|(jid, affiliation)| {
+            let node = jid.parse::<Jid>().ok()?.node()?.to_string();
+            Some(Participant {
+                nick: node,
+                jid: Some(jid.clone()),
+                affiliation: affiliation.name().into(),
+                role: OFFLINE_ROLE.into(),
+                show: String::new(),
+                own: false,
+                hats: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -125,6 +161,8 @@ impl Registry {
             self.serial = self.serial.wrapping_add(1);
             state.revision = self.serial;
         }
+        // The offline part of the participants list follows the member list.
+        state.roster_dirty |= state.snapshot.as_ref() != Some(&snapshot);
         state.snapshot = Some(snapshot);
         state.pending = None;
         state.attempted = Some(state.revision);
@@ -168,20 +206,21 @@ impl Registry {
             state.roster_dirty = false;
             self.gone.remove(room);
             let shown = self.hats.contains(room);
-            changes.push((
-                room.clone(),
-                state
-                    .roster
-                    .values()
-                    .cloned()
-                    .map(|mut person| {
-                        if !shown {
-                            person.hats.clear();
-                        }
-                        person
-                    })
-                    .collect(),
-            ));
+            let online: Vec<&Participant> = state.roster.values().collect();
+            let mut people: Vec<Participant> = online
+                .iter()
+                .map(|person| {
+                    let mut person = (*person).clone();
+                    if !shown {
+                        person.hats.clear();
+                    }
+                    person
+                })
+                .collect();
+            let offline = offline_members(state.snapshot.as_ref(), &online);
+            let room_left = MAX_MEMBERS.saturating_sub(people.len());
+            people.extend(offline.into_iter().take(room_left));
+            changes.push((room.clone(), people));
         }
         for room in std::mem::take(&mut self.gone) {
             changes.push((room, Vec::new()));
@@ -192,7 +231,7 @@ impl Registry {
         if let Some(state) = self.rooms.get_mut(room) {
             self.serial = self.serial.wrapping_add(1);
             state.revision = self.serial;
-            state.snapshot = None;
+            state.roster_dirty |= state.snapshot.take().is_some();
         }
     }
     pub fn presence(&mut self, room: &str, address: &str, xml: &Element, user: &Element) {
@@ -424,6 +463,96 @@ mod tests {
         assert_eq!(registry.member_removal_targets(room,"offline@example.org"),Err(Error::Forbidden));
         registry.rooms.get_mut(room).unwrap().invalid=true;
         assert_eq!(registry.member_removal_targets(room,"offline@example.org"),Err(Error::NotJoined));
+    }
+    fn online(nick: &str, jid: Option<&str>) -> Participant {
+        Participant { nick: nick.into(), jid: jid.map(Into::into), affiliation: "member".into(), role: "participant".into(), show: String::new(), own: false, hats: vec![] }
+    }
+    fn listed(entries: &[(&str, Affiliation)]) -> MemberSnapshot {
+        MemberSnapshot { room: "room@conference.example.org".into(), affiliations: entries.iter().map(|(jid, a)| ((*jid).to_owned(), *a)).collect() }
+    }
+    #[test]
+    fn listed_members_who_are_not_in_the_room_are_offline_participants() {
+        let snapshot = listed(&[("bob@example.org", Affiliation::Member), ("amy@example.org", Affiliation::Admin), ("zed@example.org", Affiliation::Owner)]);
+        let here = online("Amy Online", Some("amy@example.org"));
+        let found = offline_members(Some(&snapshot), &[&here]);
+        let jids: Vec<_> = found.iter().map(|p| p.jid.clone().unwrap()).collect();
+        assert_eq!(jids, ["bob@example.org", "zed@example.org"], "someone online under any nick is listed once, sorted by address");
+        assert!(found.iter().all(|p| p.is_offline() && !p.own && p.show.is_empty() && p.hats.is_empty()));
+        assert_eq!((found[0].affiliation.as_str(), found[1].affiliation.as_str()), ("member", "owner"));
+        assert_eq!(found[0].nick, "bob");
+    }
+    #[test]
+    fn no_member_list_or_an_empty_one_adds_nobody() {
+        assert!(offline_members(None, &[]).is_empty());
+        assert!(offline_members(Some(&listed(&[])), &[]).is_empty());
+    }
+    #[test]
+    fn an_address_without_a_local_part_or_that_does_not_parse_is_skipped() {
+        let snapshot = listed(&[("example.org", Affiliation::Member), ("not an address@@", Affiliation::Member), ("ok@example.org", Affiliation::Member)]);
+        let found = offline_members(Some(&snapshot), &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].jid.as_deref(), Some("ok@example.org"));
+    }
+    #[test]
+    fn occupants_who_hide_their_address_cannot_hide_a_listed_member() {
+        // Without a disclosed address nobody can be matched, so the member is listed as offline.
+        let snapshot = listed(&[("bob@example.org", Affiliation::Member)]);
+        let hidden = online("bob", None);
+        assert_eq!(offline_members(Some(&snapshot), &[&hidden]).len(), 1);
+    }
+    #[test]
+    fn a_wire_role_can_never_pose_as_offline() {
+        assert!(!ROLES.contains(&OFFLINE_ROLE));
+        assert_eq!(known(Some(OFFLINE_ROLE), &ROLES, "participant"), "participant");
+    }
+    #[test]
+    fn installing_or_dropping_the_member_list_updates_the_roster_once() {
+        let room = "room@conference.example.org";
+        let mut registry = Registry::default();
+        registry.reset(room);
+        registry.take_roster_changes();
+        let revision = registry.revision(room).unwrap();
+        let first = listed(&[("bob@example.org", Affiliation::Member)]);
+        registry.install(room, revision, first.clone()).unwrap();
+        let changes = registry.take_roster_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1.len(), 1);
+        assert!(changes[0].1[0].is_offline());
+        // The same list again changes nothing.
+        let revision = registry.revision(room).unwrap();
+        registry.install(room, revision, first).unwrap();
+        assert!(registry.take_roster_changes().is_empty());
+        // A different list is reported; losing the list removes the offline entries.
+        let revision = registry.revision(room).unwrap();
+        registry.install(room, revision, listed(&[("amy@example.org", Affiliation::Admin), ("bob@example.org", Affiliation::Member)])).unwrap();
+        assert_eq!(registry.take_roster_changes()[0].1.len(), 2);
+        registry.invalidate(room);
+        assert!(registry.take_roster_changes()[0].1.is_empty());
+        registry.invalidate(room);
+        assert!(registry.take_roster_changes().is_empty(), "invalidating nothing reports nothing");
+    }
+    #[test]
+    fn offline_entries_never_push_the_list_past_its_cap() {
+        let many: Vec<(String, Affiliation)> = (0..MAX_MEMBERS + 10).map(|n| (format!("u{n}@example.org"), Affiliation::Member)).collect();
+        let snapshot = MemberSnapshot { room: "r@c.example.org".into(), affiliations: many.into_iter().collect() };
+        let room = "r@c.example.org";
+        let mut registry = Registry::default();
+        registry.reset(room);
+        registry.take_roster_changes();
+        let revision = registry.revision(room).unwrap();
+        registry.install(room, revision, snapshot).unwrap();
+        assert!(registry.take_roster_changes()[0].1.len() <= MAX_MEMBERS);
+    }
+    #[test]
+    fn removing_an_offline_member_still_finds_no_occupant_to_kick() {
+        let room = "room@conference.example.org";
+        let mut registry = Registry::default();
+        registry.reset(room);
+        let own = Participant { own: true, affiliation: "owner".into(), role: "moderator".into(), jid: Some("owner@example.org".into()), ..online("own", None) };
+        registry.rooms.get_mut(room).unwrap().roster.insert(format!("{room}/own"), own);
+        let revision = registry.revision(room).unwrap();
+        registry.install(room, revision, listed(&[("bob@example.org", Affiliation::Member)])).unwrap();
+        assert!(registry.member_removal_targets(room, "bob@example.org").unwrap().is_empty(), "offline members are not occupants");
     }
     fn occupant_presence(room: &str, nick: &str, extra: &str, kind: &str, user: &str) -> (Element, Element) {
         let xml: Element = format!(

@@ -318,7 +318,8 @@ mod tests {
 
     use adw::prelude::*;
     use crate::{
-        components::{Presence, PresenceAvatar},
+        components::Presence,
+        profile_avatar::ProfileAvatar,
         contact_status::{Detail, Show},
         model::{Account, State},
         protocol::BackendEvent,
@@ -365,7 +366,7 @@ mod tests {
         let dot = ui.header_presence.borrow().clone().expect("a contact's header has a status circle");
         dot_of(&dot)
     }
-    fn dot_of(avatar: &PresenceAvatar) -> gtk::Widget {
+    fn dot_of(avatar: &ProfileAvatar) -> gtk::Widget {
         let mut stack = vec![avatar.clone().upcast::<gtk::Widget>()];
         while let Some(widget) = stack.pop() {
             if widget.has_css_class("presence-dot") {
@@ -502,7 +503,7 @@ mod tests {
         let mut dots = vec![];
         let mut stack = vec![row.upcast::<gtk::Widget>()];
         while let Some(widget) = stack.pop() {
-            if let Ok(avatar) = widget.clone().downcast::<PresenceAvatar>() {
+            if let Ok(avatar) = widget.clone().downcast::<ProfileAvatar>() {
                 dots.push(avatar);
             }
             let mut child = widget.first_child();
@@ -652,6 +653,41 @@ mod tests {
         while let Some(widget) = child {
             child = widget.next_sibling();
             switches(&widget, found);
+        }
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn privacy_options_live_on_their_own_page_with_a_lock_icon() {
+        let ui = ui();
+        open_contact(&ui);
+        ui.preferences();
+        pump();
+        let dialog = ui.dialogs.borrow().iter().rev().find_map(|d| d.clone().downcast::<adw::PreferencesDialog>().ok()).expect("the preferences dialog");
+        let titles = |page: &str| {
+            fn pages(root: &gtk::Widget, found: &mut Vec<adw::PreferencesPage>) {
+                if let Some(page) = root.downcast_ref::<adw::PreferencesPage>() { found.push(page.clone()); }
+                let mut child = root.first_child();
+                while let Some(widget) = child { child = widget.next_sibling(); pages(&widget, found); }
+            }
+            let mut all = vec![];
+            pages(dialog.upcast_ref(), &mut all);
+            let page = all.into_iter().find(|p| p.title() == page).unwrap_or_else(|| panic!("no page {page:?}"));
+            let mut rows = vec![];
+            switches(page.upcast_ref(), &mut rows);
+            (page.icon_name().map(|n| n.to_string()), rows.iter().map(|r| r.title().to_string()).collect::<Vec<_>>())
+        };
+        let (icon, privacy) = titles("Privacy");
+        assert_eq!(icon.as_deref(), Some("system-lock-screen-symbolic"));
+        for title in ["Share typing status", "Send delivery receipts", "Offer Send Anyway"] {
+            assert!(privacy.iter().any(|t| t == title), "{title:?} belongs on the Privacy page: {privacy:?}");
+        }
+        let (_, general) = titles("General");
+        for title in ["Share typing status", "Send delivery receipts"] {
+            assert!(!general.iter().any(|t| t == title), "{title:?} must not stay on General");
+        }
+        for title in ["Desktop notifications", "Message previews"] {
+            assert!(general.iter().any(|t| t == title), "{title:?} stays on General");
         }
     }
 

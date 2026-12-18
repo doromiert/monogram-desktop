@@ -62,7 +62,7 @@ fn rows_named(all: &[Participant], query: &str, name:impl Fn(&Participant)->Stri
         if people.is_empty() {
             continue;
         }
-        people.sort_by_cached_key(|person| (!person.own, name(person).to_lowercase()));
+        people.sort_by_cached_key(|person| (person.is_offline(), !person.own, name(person).to_lowercase()));
         rows.push(Row::Heading(format!(
             "{} ({}/{})",
             section.title(),
@@ -90,8 +90,11 @@ fn parse_addresses(text: &str) -> Vec<String> {
     members
 }
 
-fn presence_label(show: &str) -> &'static str {
-    match show {
+fn presence_label(person: &Participant) -> &'static str {
+    if person.is_offline() {
+        return "Offline";
+    }
+    match person.show.as_str() {
         "away" | "xa" => "Away",
         "dnd" => "Busy",
         _ => "Online",
@@ -193,7 +196,7 @@ fn factory(ui: Weak<Ui>, room:String) -> gtk::SignalListItemFactory {
         person.set_margin_bottom(6);
         person.set_margin_start(12);
         person.set_margin_end(12);
-        person.append(&crate::components::PresenceAvatar::new(&adw::Avatar::new(40, None, true)));
+        person.append(&crate::profile_avatar::ProfileAvatar::new(&adw::Avatar::new(40, None, true)));
         let name = label("", "");
         name.set_xalign(0.);
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -240,12 +243,12 @@ fn factory(ui: Weak<Ui>, room:String) -> gtk::SignalListItemFactory {
                 heading.set_visible(false);
                 profile.set_visible(true);
                 person.set_visible(true);
-                let overlay = person.first_child().and_downcast::<crate::components::PresenceAvatar>().unwrap();
+                let overlay = person.first_child().and_downcast::<crate::profile_avatar::ProfileAvatar>().unwrap();
                 let Some(owner)=ui.upgrade() else{return};
                 let chat=owner.participant_chat(&bind_room,&participant);
                 overlay.set_avatar(&owner.chat_avatar(&chat,40));
-                let status = presence_label(&participant.show);
-                overlay.set_presence(crate::components::Presence::from_label(status));
+                let status = presence_label(&participant);
+                overlay.set_presence(crate::components::Presence::from_status(status));
                 let words = person.last_child().and_downcast::<gtk::Box>().unwrap();
                 let name = words.first_child().and_downcast::<gtk::Label>().unwrap();
                 words.last_child().and_downcast::<crate::components::HatStrip>().unwrap().set_hats(if owner.shows_hats() { &participant.hats } else { &[] });
@@ -323,7 +326,7 @@ impl Ui {
         if chat.id=="saved" {chat.id=peer.clone();}
         if person.own {chat.group=false;}
         chat.name=person.nick.clone();
-        chat.subtitle=presence_label(&person.show).into();
+        chat.subtitle=presence_label(person).into();
         if let Some(local)=self.local_contacts.borrow().get(&peer) {chat.local_name=local.nickname.clone();}
         chat
     }
@@ -709,12 +712,26 @@ mod tests {
 
     #[test]
     fn availability_is_named_for_assistive_technology() {
-        assert_eq!(presence_label(""), "Online");
-        assert_eq!(presence_label("away"), "Away");
-        assert_eq!(presence_label("xa"), "Away");
-        assert_eq!(presence_label("dnd"), "Busy");
+        let with = |show: &str| Participant { show: show.into(), ..person("x", "member", false) };
+        assert_eq!(presence_label(&with("")), "Online");
+        assert_eq!(presence_label(&with("away")), "Away");
+        assert_eq!(presence_label(&with("xa")), "Away");
+        assert_eq!(presence_label(&with("dnd")), "Busy");
+        let offline = Participant { role: crate::rooms::members::OFFLINE_ROLE.into(), ..person("x", "member", false) };
+        assert_eq!(presence_label(&offline), "Offline");
+        assert_eq!(crate::components::Presence::from_status("Offline"), crate::components::Presence::Unknown);
     }
 
+    #[test]
+    fn offline_members_come_last_in_their_section_and_count_toward_the_total() {
+        let gone = |nick: &str, aff: &str| Participant { role: crate::rooms::members::OFFLINE_ROLE.into(), jid: Some(format!("{nick}@example.org")), ..person(nick, aff, false) };
+        let all = vec![gone("aaa", "member"), person("zed", "member", false), gone("bob", "admin"), person("me", "owner", true)];
+        let list = rows(&all, "");
+        let names: Vec<String> = list.iter().map(|r| match r { Row::Heading(h) => h.clone(), Row::Person(p) => p.nick.clone() }).collect();
+        assert_eq!(names, ["Owners (1/4)", "me", "Administrators (1/4)", "bob", "Participants (2/4)", "zed", "aaa"]);
+        let searched = rows(&all, "AAA@example");
+        assert_eq!(searched.len(), 2, "offline members are found by address");
+    }
     #[test]
     fn search_matches_a_disclosed_address_too() {
         let mut who = person("amy", "member", false);
@@ -843,5 +860,75 @@ mod alias_tests {
         let person=Participant{nick:"Room Nick".into(),jid:Some("person@example.invalid".into()),affiliation:"member".into(),role:"participant".into(),show:String::new(),own:false,hats:vec![]};
         let found=rows_named(&[person.clone()],"local",|_|"Local Nick".into());
         assert!(matches!(found.last(),Some(Row::Person(actual)) if actual==&person));
+    }
+
+    #[test]
+    fn only_a_person_gets_a_status_circle_not_a_room_and_not_saved_messages() {
+        use crate::model::Chat;
+        assert!(Chat { id: "friend".into(), jid: "bob@example.invalid".into(), ..Default::default() }.has_status_circle());
+        assert!(!Chat { id: "room".into(), jid: "room@conference.example.invalid".into(), group: true, ..Default::default() }.has_status_circle());
+        assert!(!Chat { id: "saved".into(), jid: "alice@example.invalid".into(), ..Default::default() }.has_status_circle());
+    }
+
+    fn descendants(root: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            found.push(widget.clone());
+            descendants(&widget, found);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn saved_messages_has_no_status_circle_and_your_own_participant_entry_is_you_not_the_star() {
+        use crate::model::{Account, State};
+        use std::time::{Duration, Instant};
+        let app = adw::Application::builder().application_id("com.negzero.MonogramSavedCircle").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, friend, room) = ("alice@example.invalid", "bob@example.invalid", "room@conference.example.invalid");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let mut state = State::live(owner, vec![]);
+        state.chat_for(friend);
+        let group = state.chat_for(room);
+        group.group = true;
+        group.room_joined = true;
+        ui.activate_state(state);
+        ui.window.set_default_size(1000, 600);
+        ui.window.present();
+        let settle = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        settle(300);
+        // The sidebar: a contact's avatar has the circle, Saved Messages does not.
+        let list = ui.chat_stack.visible_child().and_downcast::<gtk::ListBox>().expect("the chat list");
+        let mut all = Vec::new();
+        descendants(list.upcast_ref(), &mut all);
+        let circle_in = |id: &str| {
+            let row = all.iter().find(|w| w.is::<crate::components::ChatRow>() && w.widget_name() == id).unwrap_or_else(|| panic!("no row {id}"));
+            let mut inside = Vec::new();
+            descendants(row, &mut inside);
+            inside.iter().any(|w| w.is::<crate::components::PresenceAvatar>())
+        };
+        let friend_id = ui.state.borrow().chats.iter().find(|c| c.jid == friend).unwrap().id.clone();
+        assert!(circle_in(&friend_id), "a contact keeps its status circle");
+        assert!(!circle_in("saved"), "Saved Messages has none");
+        // Your own entry in a room shares your address with Saved Messages; it must not become it.
+        let me = Participant { nick: "Alice".into(), jid: Some(owner.into()), affiliation: "member".into(), role: "participant".into(), show: String::new(), own: true, hats: vec![] };
+        let chat = ui.participant_chat(room, &me);
+        assert_ne!(chat.id, "saved", "your entry is not the Saved Messages chat");
+        assert_eq!(chat.display_name(), "Alice");
+        let plain = ui.chat_avatar(&chat, 40);
+        assert!(plain.icon_name().is_none(), "no bookmark star: {:?}", plain.icon_name());
+        // And it gets your picture the way any other person does.
+        let image: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(1, 1, gtk::gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(vec![255, 0, 0, 255]), 4).upcast();
+        ui.avatars.borrow_mut().cache.insert(owner.into(), (Instant::now() + Duration::from_secs(300), Some(image.clone())));
+        assert_eq!(ui.chat_avatar(&chat, 40).custom_image().unwrap(), image.upcast::<gtk::gdk::Paintable>());
+        ui.window.close();
     }
 }

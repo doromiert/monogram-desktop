@@ -9,6 +9,8 @@ unsafe extern "C" {
     fn monogram_playback_init() -> i32;
     fn monogram_playback_network_blocked() -> i32;
     #[cfg(test)]
+    fn monogram_video_frame_size(stream: *mut gtk::ffi::GtkMediaStream, width: *mut i32, height: *mut i32);
+    #[cfg(test)]
     fn monogram_playback_probe(uri: *const std::ffi::c_char, ms: u32);
     fn monogram_video_new(
         uri: *const std::ffi::c_char,
@@ -154,9 +156,10 @@ pub(crate) struct Playback {
     pub(crate) media: gtk::MediaStream,
     pub(crate) controls: gtk::Widget,
     pub(crate) replay: gtk::Button,
-    _input: VerifiedFile,
+    /// Kept open while a local file plays. A stream has none.
+    _input: Option<VerifiedFile>,
     pub(crate) expanded: Cell<bool>,
-    inline_interactive: Cell<bool>,
+    pub(crate) inline_interactive: Cell<bool>,
     inline_users: Cell<usize>,
     /// When a preview was first seen ready, for [`Playback::keep_preview_silent`].
     prepared_at: Cell<Option<Instant>>,
@@ -215,6 +218,38 @@ impl Playback {
     }
     pub(crate) fn new(input: VerifiedFile) -> Option<Rc<Self>> {Self::new_kind(input,false)}
     pub(crate) fn new_audio(input:VerifiedFile)->Option<Rc<Self>> {Self::new_kind(input,true)}
+    /// Streams an HTTPS video. The caller has already resolved the address and checked that it is
+    /// on a server it trusts (`platform_media::resolve_stream`); this is the one network address
+    /// the player is given. Network sources and adaptive demuxers stay disabled, so nothing found
+    /// inside the stream is followed. The sound is on: this is used after the user pressed play.
+    pub(crate) fn streaming(uri: &str) -> Option<Rc<Self>> {
+        if PLAYBACK_READY.get() != Some(&true) || !uri.starts_with("https://") {
+            return None;
+        }
+        let uri = CString::new(uri).ok()?;
+        let mut controls = std::ptr::null_mut();
+        let mut replay = std::ptr::null_mut();
+        let pointer = unsafe { monogram_video_new(uri.as_ptr(), &mut controls, &mut replay) };
+        if pointer.is_null() {
+            return None;
+        }
+        let media: gtk::MediaStream = unsafe { from_glib_full(pointer) };
+        crate::focus_pause::track(&media);
+        let controls: gtk::Widget = unsafe { from_glib_none(controls) };
+        let replay: gtk::Button = unsafe { from_glib_none(replay.cast::<gtk::ffi::GtkButton>()) };
+        media.set_muted(false);
+        media.set_loop(false);
+        Some(Rc::new(Self {
+            media,
+            controls,
+            replay,
+            _input: None,
+            expanded: Cell::new(false),
+            inline_interactive: Cell::new(true),
+            prepared_at: Cell::new(None),
+            inline_users: Cell::new(0),
+        }))
+    }
     fn new_kind(input:VerifiedFile,audio:bool)->Option<Rc<Self>> {
         if PLAYBACK_READY.get()!=Some(&true) {return None;}
         {
@@ -232,6 +267,7 @@ impl Playback {
             return None;
         }
         let media: gtk::MediaStream = unsafe { from_glib_full(pointer) };
+        crate::focus_pause::track(&media);
         let controls: gtk::Widget = unsafe { from_glib_none(controls) };
         let replay: gtk::Button = unsafe { from_glib_none(replay.cast::<gtk::ffi::GtkButton>()) };
         media.set_muted(!audio);
@@ -240,7 +276,7 @@ impl Playback {
             media,
             controls,
             replay,
-            _input: input,
+            _input: Some(input),
             expanded: Cell::new(false),
             inline_interactive: Cell::new(false),
             prepared_at: Cell::new(None),
@@ -259,7 +295,9 @@ struct InlinePlayback {
     visible: Cell<bool>,
 }
 impl InlinePlayback {
-    fn new(player: Rc<Playback>, image: &AspectImage) -> Self {
+    /// `held`: the progressive player still owns the image (`Slot::is_inline`); its paintable is
+    /// left alone then.
+    fn new(player: Rc<Playback>, image: &AspectImage, held: Box<dyn Fn() -> bool>) -> Self {
         let picture = image.downgrade();
         let contents = player.media.connect_invalidate_contents(move |_| {
             if let Some(image) = picture.upgrade() {
@@ -268,7 +306,7 @@ impl InlinePlayback {
         });
         let picture = image.downgrade();
         let size = player.media.connect_invalidate_size(move |media| {
-            if let Some(image) = picture.upgrade() {
+            if let Some(image) = picture.upgrade().filter(|_| !held()) {
                 image.set_paintable(Some(media.clone().upcast()));
             }
         });
@@ -296,6 +334,35 @@ impl InlinePlayback {
                 self.player.media.set_playing(playing);
             }
         }
+    }
+}
+/// The bubble's verified player is ready to be bound. When `id` was playing inline,
+/// `handover` (`Slot::take_inline_handover`) takes over and returns `true`: the tile then keeps
+/// from muting or pausing the player until the slot calls `done`, and the slot puts it in the
+/// image. Returns the binding and whether the handover happened.
+fn bind_verified(
+    player: Rc<Playback>,
+    image: &AspectImage,
+    held: Box<dyn Fn() -> bool>,
+    handover: impl FnOnce(&gtk::MediaStream, Box<dyn FnOnce()>) -> bool,
+) -> (InlinePlayback, bool) {
+    let interactive = Rc::downgrade(&player);
+    let done: Box<dyn FnOnce()> = Box::new(move || {
+        if let Some(player) = interactive.upgrade() {
+            player.inline_interactive.set(false);
+        }
+    });
+    let handed = handover(&player.media, done);
+    if handed {
+        player.inline_interactive.set(true);
+    }
+    (InlinePlayback::new(player, image, held), handed)
+}
+/// The verified player is shown in the tile: its image shows it, unless the progressive player
+/// still owns the image (`inline`), which then puts it there itself.
+fn show_verified(image: &AspectImage, media: &gtk::MediaStream, inline: bool) {
+    if !inline {
+        image.set_paintable(Some(media.clone().upcast()));
     }
 }
 impl Drop for InlinePlayback {
@@ -389,6 +456,7 @@ impl Ui {
         message: &Message,
         content: &gtk::Box,
         controls: &gtk::Box,
+        play: Option<&gtk::Button>,
     ) {
         let file = message.attachment.as_ref().unwrap().clone();
         let owner = self.state.borrow().account.clone();
@@ -599,6 +667,7 @@ impl Ui {
                             }
                             let playing = player.media.is_muted() || !player.media.is_playing();
                             player.inline_interactive.set(true);
+                            crate::focus_pause::mark_explicit(&player.media);
                             player.media.set_muted(false);
                             player.media.set_loop(false);
                             if player.media.is_ended() {
@@ -638,12 +707,68 @@ impl Ui {
             update_round_mute_button(button, muted);
         });
         content.append(&stage);
+        // The tile was shown for the progressive player ("Play while downloading"), before the
+        // verified player exists.
+        let inline_shown = Rc::new(Cell::new(false));
+        // Set just before an automatic start, which plays without sound.
+        let auto_start = Rc::new(Cell::new(false));
+        if let Some(play) = play.filter(|_| !file.sticker) {
+            let dimensions = self.store.media_dimensions(&owner, &peer, &id, &file);
+            let (width, height) = dimensions.unwrap_or((1, 1));
+            let round = file.round_video(width, height, 1);
+            let weak = Rc::downgrade(self);
+            let (view, tile, place, fallback) = (image.downgrade(), button.downgrade(), stage.downgrade(), controls.downgrade());
+            let shown = inline_shown.clone();
+            let silent = auto_start.clone();
+            let (owner, peer, id, file) = (owner.clone(), peer.clone(), id.clone(), file.clone());
+            play.connect_clicked(move |play| {
+                let (Some(ui), Some(image), Some(button), Some(stage)) = (weak.upgrade(), view.upgrade(), tile.upgrade(), place.upgrade()) else {
+                    return;
+                };
+                if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+                    return;
+                }
+                if round {
+                    image.set_circular(true);
+                    if let Some(overlay) = fallback.upgrade().and_then(|controls| controls.parent()).and_downcast::<gtk::Overlay>()
+                        && let Some(placeholder) = overlay.child().and_downcast::<AspectImage>()
+                    {
+                        placeholder.set_circular(true);
+                    }
+                } else if let Some((width, height)) = dimensions {
+                    let ratio = (f64::from(width) / f64::from(height)).clamp(0.3, 4.);
+                    image.set_ratio(ratio);
+                    // The placeholder sizes the bubble. Left at its default shape it keeps the
+                    // bubble wider than a portrait video, which showed as a dead strip beside it.
+                    if let Some(overlay) = fallback.upgrade().and_then(|controls| controls.parent()).and_downcast::<gtk::Overlay>()
+                        && let Some(placeholder) = overlay.child().and_downcast::<AspectImage>()
+                    {
+                        placeholder.set_ratio(ratio);
+                    }
+                }
+                if !button.is_visible() {
+                    button.set_visible(true);
+                    shown.set(true);
+                }
+                ui.progressive.play_inline(&ui, &owner, &id, &file, &image, &stage, round, silent.replace(false));
+                let inline = ui.progressive.is_inline(&id);
+                play.set_visible(!inline);
+                if !inline && shown.replace(false) {
+                    button.set_visible(false);
+                }
+            });
+        }
         let weak = Rc::downgrade(self);
         let view = image.downgrade();
         let tile = button.downgrade();
         let fallback = controls.downgrade();
         let location = content.downgrade();
+        let auto_play = play.map(|play| play.downgrade());
+        let auto_flags = (message.own, message.encrypted);
+        let auto_silent = auto_start.clone();
+        let mut auto_tried = false;
         let mut attached: Option<InlinePlayback> = None;
+        let mut round_ready = false;
         let captionless = message.text.is_empty();
         let load = move || {
             let (Some(ui), Some(image), Some(button), Some(controls), Some(location)) = (
@@ -662,10 +787,29 @@ impl Ui {
                 if let Some(binding) = attached.as_ref() {
                     binding.visible(false);
                 }
+                ui.progressive.visible(&id, false);
                 return glib::ControlFlow::Continue;
             }
             if !ui.attachment_is_current(&owner, &peer, &id, &file) {
                 return glib::ControlFlow::Break;
+            }
+            // A video that downloads by itself starts playing, without sound, as soon as it can;
+            // the bubble's mute button turns the sound on. Never takes over another video.
+            if !auto_tried
+                && !file.manual
+                && !file.sticker
+                && ui.auto_download_enabled.get()
+                && crate::attachment_ui::automatic_media_allowed(ui.smoke, auto_flags.0, auto_flags.1, ui.state.borrow().current())
+                && crate::focus_pause::autoplay_allowed()
+                && !ui.progressive.busy()
+                && ui.in_chat_viewport(&location)
+                && matches!(ui.downloads.borrow().status(&owner, &file), Some(crate::downloads::Status::Running { .. }))
+                && let Some(play) = auto_play.as_ref().and_then(|play| play.upgrade())
+            {
+                auto_tried = true;
+                auto_silent.set(true);
+                play.emit_clicked();
+                auto_silent.set(false);
             }
             if let Some(binding) = attached.as_ref()
                 && binding.player.media.error().is_some()
@@ -690,7 +834,8 @@ impl Ui {
                     let width = player.media.intrinsic_width().max(0) as u32;
                     let height = player.media.intrinsic_height().max(0) as u32;
                     let round = file.round_video(width, height, player.media.duration());
-                    if round && !image.is_circular() {
+                    if round && !round_ready {
+                        round_ready = true;
                         image.set_circular(true);
                         button.add_css_class("round-video");
                         button.set_tooltip_text(Some("Play or pause round video"));
@@ -772,8 +917,8 @@ impl Ui {
                                 }
                             }));
                     }
-                    if !button.is_visible() {
-                        image.set_paintable(Some(player.media.clone().upcast()));
+                    if inline_shown.replace(false) || !button.is_visible() {
+                        show_verified(&image, &player.media, ui.progressive.is_inline(&id));
                         button.set_visible(true);
                         reveal_media(&controls, &player.media);
                         if width > 0 && height > 0 {
@@ -787,9 +932,17 @@ impl Ui {
                             );
                         }
                     }
-                    binding.visible(ui.in_chat_viewport(&location));
+                    let visible = ui.in_chat_viewport(&location);
+                    binding.visible(visible);
+                    ui.progressive.visible(&id, visible);
                 }
                 return glib::ControlFlow::Continue;
+            }
+            // Still downloading: the tile shows only while the progressive player plays in it.
+            ui.progressive.visible(&id, ui.in_chat_viewport(&location));
+            if inline_shown.get() && !ui.progressive.is_inline(&id) {
+                inline_shown.set(false);
+                button.set_visible(false);
             }
             if !ui.in_chat_prefetch(&location) {
                 return glib::ControlFlow::Continue;
@@ -799,10 +952,17 @@ impl Ui {
                 controls.set_tooltip_text(Some(reason));
                 controls.set_visible(true);
             }
+            // With previews off the player is still built: it gets ready and shows its first frame,
+            // and `focus_pause` holds it from playing.
             if let Some(path) = ui.cached_image_source(&file)
                 && let Some(player) = ui.video(&file, &path)
             {
-                attached = Some(InlinePlayback::new(player, &image));
+                let held = {
+                    let (weak, id) = (Rc::downgrade(&ui), id.clone());
+                    Box::new(move || weak.upgrade().is_some_and(|ui| ui.progressive.is_inline(&id)))
+                };
+                let (binding, _) = bind_verified(player, &image, held, |media, done| ui.progressive.take_inline_handover(&id, media, done));
+                attached = Some(binding);
             }
             glib::ControlFlow::Continue
         };
@@ -874,11 +1034,32 @@ mod cold_playback_tests {
             assert!(player.media.error().is_none(),"Native media pipeline failed: {:?}",player.media.error());
         });
     }
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    /// Ten simultaneous players once deadlocked the UI thread against playbin's lock
+    /// (gtk4paintablesink waiting for the UI thread while Clapper read video-sink on it).
+    fn many_simultaneous_players_do_not_deadlock() {
+        gtk::init().unwrap();
+        let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reaction-video.mp4");
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap());
+            let mut players=Vec::new();
+            for _ in 0..10 {
+                let input=VerifiedFile(std::fs::File::open(&path).unwrap());
+                let player=Playback::new(input).expect("player");
+                player.media.set_playing(true);
+                players.push(player);
+            }
+            for _ in 0..40 { glib::timeout_future(Duration::from_millis(100)).await; }
+            for p in &players { assert!(p.media.error().is_none(), "{:?}", p.media.error()); }
+        });
+    }
 }
 
 #[cfg(test)]
 mod video_audio_tests {
     use super::*;
+    use gtk::glib::translate::ToGlibPtr;
 
     /// The videos with a sound track: what is common in chats (H.264 and AAC in MP4) and WebM.
     const FIXTURES: [&str; 2] = ["video-with-aac.mp4", "video-with-audio.webm"];
@@ -900,6 +1081,80 @@ mod video_audio_tests {
             glib::timeout_future(Duration::from_millis(10)).await;
         }
         done()
+    }
+
+    /// Frames beyond 1080p are scaled down in the pipeline, so a 4K clip reaches the picture at
+    /// most 1920x1080 with its aspect ratio kept.
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    fn a_video_beyond_1080p_is_downscaled_to_1080p() {
+        gtk::init().unwrap();
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap(), "playback initializes");
+            let player = player_for("uhd_4k.mp4");
+            player.media.play();
+            assert!(wait(Duration::from_secs(25), || player.media.is_prepared()).await, "never became ready");
+            let (mut w, mut h) = (0, 0);
+            unsafe { monogram_video_frame_size(player.media.to_glib_none().0, &mut w, &mut h) };
+            assert!(w <= 1920 && h <= 1080 && w * 9 == h * 16, "expected 16:9 within 1080p, got {w}x{h}");
+        });
+    }
+
+    /// Previews being off (or the window unfocused) must hold a video back, not leave its preview
+    /// stuck loading: the player still has to get ready and show its first frame.
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    fn a_held_video_still_gets_ready_and_shows_a_first_frame() {
+        gtk::init().unwrap();
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap(), "playback initializes");
+            for held in ["previews off", "window unfocused"] {
+                match held {
+                    "previews off" => crate::focus_pause::set_previews_off(true),
+                    _ => crate::focus_pause::stop_all(),
+                }
+                let player = player();
+                // What a bubble does: start it so it can get ready.
+                player.media.play();
+                assert!(wait(Duration::from_secs(25), || player.media.is_prepared()).await, "{held}: the preview never got ready");
+                assert!(player.media.has_video() && player.media.intrinsic_width() > 0, "{held}: no first frame to show");
+                assert!(!player.media.is_playing(), "{held}: but it must not be left playing");
+                crate::focus_pause::set_previews_off(false);
+                crate::focus_pause::resume_all();
+                drop(player);
+                glib::timeout_future(Duration::from_millis(400)).await;
+            }
+        });
+    }
+
+    /// The chat bubble's own path (`bind_verified` + `visible`) with previews off: the tile must
+    /// still get the video as its picture, though playing is held back.
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    fn a_chat_tile_shows_its_video_while_previews_are_off() {
+        gtk::init().unwrap();
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap(), "playback initializes");
+            crate::focus_pause::set_previews_off(true);
+            let player = player();
+            let image = AspectImage::thumbnail(320, false);
+            let (binding, _) = bind_verified(player.clone(), &image, Box::new(|| false), |_, _| false);
+            show_verified(&image, &player.media, false);
+            binding.visible(true);
+            assert!(
+                wait(Duration::from_secs(25), || player.media.is_prepared() && player.media.intrinsic_width() > 0).await,
+                "the tile's video never got ready"
+            );
+            assert!(image.paintable().is_some(), "the tile has no picture");
+            assert!(!player.media.is_playing(), "held, not playing");
+            assert!(player.media.error().is_none(), "{:?}", player.media.error());
+            // Scrolling away and back (what the bubble does) must not wedge it either.
+            binding.visible(false);
+            binding.visible(true);
+            glib::timeout_future(Duration::from_millis(300)).await;
+            assert!(player.media.error().is_none() && player.media.is_prepared());
+            crate::focus_pause::set_previews_off(false);
+        });
     }
 
     /// A video with a sound track must say it has sound once it is ready. GTK silences a stream
@@ -1061,3 +1316,55 @@ mod video_audio_tests {
 #[cfg(test)]
 #[path="../tests/hdr_video_native.rs"]
 mod hdr_video_native;
+
+#[cfg(test)]
+mod bubble_progressive_tests {
+    use super::*;
+
+    fn player() -> Rc<Playback> {
+        Rc::new(Playback {
+            media: gtk::MediaFile::new().upcast(),
+            controls: gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(),
+            replay: gtk::Button::new(),
+            _input: None,
+            expanded: Cell::new(false),
+            inline_interactive: Cell::new(false),
+            inline_users: Cell::new(0),
+            prepared_at: Cell::new(None),
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn bubble_progressive_handover_leaves_the_image_to_the_slot() {
+        crate::attachment_ui::bubble_progressive_tests::on_gtk_thread(|| {
+            let image = AspectImage::thumbnail(320, false);
+            let frame = gtk::gdk::Paintable::new_empty(16, 9);
+            image.set_paintable(Some(frame.clone()));
+            // The slot takes the verified player over: the image is left alone.
+            let player = player();
+            let done = Rc::new(RefCell::new(None::<Box<dyn FnOnce()>>));
+            let stash = done.clone();
+            let media = player.media.clone();
+            let (binding, handed) = bind_verified(player.clone(), &image, Box::new(|| true), move |offered, finish| {
+                assert_eq!(offered, &media);
+                stash.replace(Some(finish));
+                true
+            });
+            assert!(handed);
+            assert!(player.inline_interactive.get(), "the tile keeps from muting or pausing it");
+            player.media.invalidate_size();
+            show_verified(&image, &player.media, true);
+            assert_eq!(image.paintable(), Some(frame.clone()), "the image's paintable is not overwritten");
+            (done.take().expect("done is handed to the slot"))();
+            assert!(!player.inline_interactive.get(), "cleared when the slot is done");
+            drop(binding);
+            // Nothing played inline: as before.
+            let player = super::bubble_progressive_tests::player();
+            let (_binding, handed) = bind_verified(player.clone(), &image, Box::new(|| false), |_, _| false);
+            assert!(!handed && !player.inline_interactive.get());
+            show_verified(&image, &player.media, false);
+            assert_eq!(image.paintable(), Some(player.media.clone().upcast()), "the tile shows its player");
+        });
+    }
+}

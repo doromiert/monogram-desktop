@@ -1,14 +1,16 @@
-{ pkgs, lib, stdenv, pkg-config, protobuf, libomemo-c, openssl, gtk4, libadwaita, libepoxy, libglycin-gtk4, glycin-loaders, libultrahdr, sqlite, wrapGAppsHook4, xorg-server, dbus, makeFontsConf, adwaita-fonts, gsettings-desktop-schemas, mesa, librsvg, prosody, cacert, python3, gnome-keyring, gst_all_1, pipewire, clapper-unwrapped, bubblewrap, monogramSrc ? lib.cleanSource ./., craneLib ? import (builtins.fetchTarball {
+{ pkgs, lib, stdenv, pkg-config, protobuf, libomemo-c, openssl, gtk4, libadwaita, libepoxy, libglycin-gtk4, glycin-loaders, libultrahdr, withHdr ? true, sqlite, wrapGAppsHook4, weston, xorg-server, dbus, makeFontsConf, adwaita-fonts, gsettings-desktop-schemas, mesa, librsvg, prosody, cacert, python3, gnome-keyring, gst_all_1, pipewire, clapper-unwrapped, bubblewrap, monogramSrc ? lib.cleanSource ./., craneLib ? import (builtins.fetchTarball {
   url = "https://github.com/ipetkov/crane/archive/79fd63528501446749c09f08cad486a58c7d173e.tar.gz";
   sha256 = "sha256-TREenflwEjxOSq292FYwbc3kEm7TDRtXCZRNWEdjBmg=";
 }) { inherit pkgs; } }:
 let
   src = monogramSrc;
-  # Keep the GPU clip-state fix private to this app until GTK includes it.
-  gtk4Fixed = gtk4.overrideAttrs (old: {
+  # GTK 4.24 replaces the first-node optimization with render-pass clip stacks.
+  gtk4Fixed = if lib.versionAtLeast gtk4.version "4.24" then gtk4 else gtk4.overrideAttrs (old: {
     patches = (old.patches or []) ++ [ ./native/gtk-gpu-clip-restore.patch ];
   });
   fontConfig = makeFontsConf { fontDirectories = [ adwaita-fonts ]; };
+  # HDR still decoding needs libultrahdr; pass withHdr = false on systems without it.
+  hdrFeatureArgs = lib.optionalString (!withHdr) " --no-default-features";
   mathRenderer = pkgs.callPackage ./native/math { };
   commonArgs = {
     pname = "monogram-desktop";
@@ -33,37 +35,34 @@ let
   cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
   cargoArtifacts = craneLib.buildDepsOnly ((builtins.removeAttrs commonArgs [ "src" ]) // {
     inherit dummySrc cargoVendorDir;
-    cargoCheckExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview";
-    cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview";
+    cargoCheckExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
+    cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
   });
 in craneLib.buildPackage (commonArgs // {
   # Decoder/sink additions do not invalidate the unchanged Rust dependency build.
-  buildInputs = commonArgs.buildInputs ++ [ libultrahdr gst_all_1.gst-plugins-rs ];
+  buildInputs = commonArgs.buildInputs ++ lib.optional withHdr libultrahdr ++ [ gst_all_1.gst-plugins-rs ];
   MONOGRAM_MATH_HELPER = "${mathRenderer}/bin/monogram-math-renderer";
   MONOGRAM_BWRAP = "${bubblewrap}/bin/bwrap";
   inherit cargoArtifacts cargoVendorDir;
-  cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview";
+  cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
   passthru = { inherit cargoArtifacts gtk4Fixed mathRenderer; };
-  nativeCheckInputs = [ xorg-server pkgs.xdotool dbus prosody openssl python3 gnome-keyring ];
-  preCheck = ''
-    export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state XDG_RUNTIME_DIR=$TMPDIR/runtime
-    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
-    chmod 700 "$XDG_RUNTIME_DIR"
-    unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
-    Xvfb :87 -screen 0 2000x1200x24 -nolisten tcp -displayfd 3 3>xvfb-display >xvfb.log 2>&1 &
-    xvfb_pid=$!
-    trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
-    for attempt in {1..100}; do
-      test ! -s xvfb-display || break
-      kill -0 "$xvfb_pid" || { cat xvfb.log; exit 1; }
-      sleep 0.05
-    done
-    test -s xvfb-display || { cat xvfb.log; exit 1; }
+  nativeCheckInputs = [ weston dbus prosody openssl python3 gnome-keyring ];
+  postCheck = ''
+    export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state
+    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+    # Headless Wayland compositor (no X server): weston with the pixman renderer needs no GPU.
+    export XDG_RUNTIME_DIR=$TMPDIR/runtime
+    mkdir -m 700 "$XDG_RUNTIME_DIR"
+    weston --backend=headless --renderer=pixman --socket=monogram-test --width=2000 --height=1200 >weston.log 2>&1 &
+    compositor_pid=$!
+    trap 'kill "$compositor_pid" 2>/dev/null || true' EXIT
+    for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/monogram-test" ] && break; sleep 0.1; done
+    test -S "$XDG_RUNTIME_DIR/monogram-test" || { cat weston.log; exit 1; }
     export LIBGL_ALWAYS_SOFTWARE=1
     export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
     export LIBGL_DRIVERS_PATH=${mesa}/lib/dri
     export MONOGRAM_EPOXY_LIBRARY=${libepoxy}/lib/libepoxy.so.0
-    export DISPLAY=:87 GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none G_DEBUG=fatal-criticals
+    export WAYLAND_DISPLAY=monogram-test GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=none G_DEBUG=fatal-criticals
     export FONTCONFIG_FILE=${fontConfig}
     export TZDIR=${pkgs.tzdata}/share/zoneinfo
     export GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}/glib-2.0/schemas
@@ -84,7 +83,7 @@ in craneLib.buildPackage (commonArgs // {
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- target/${stdenv.hostPlatform.rust.rustcTarget}/release/monogram-desktop --smoke-test --show-media
     transport_test=$(find target -path '*/release/deps/transport-*' -type f -executable | head -n 1)
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- ${python3}/bin/python tests/xmpp_fixture.py --test-binary "$transport_test" --crypto-test-binary "$crypto_test" --bus-config ${dbus}/share/dbus-1/session.conf --app-binary target/${stdenv.hostPlatform.rust.rustcTarget}/release/monogram-desktop
-    kill "$xvfb_pid"
+    kill "$compositor_pid"
     trap - EXIT
   '';
   postInstall = ''
@@ -101,12 +100,14 @@ in craneLib.buildPackage (commonArgs // {
     mv $out/bin/monogram-sticker-renderer $out/libexec/monogram-sticker-renderer
     mv $out/bin/monogram-media-author $out/libexec/monogram-media-author
     mv $out/bin/monogram-audio-preview $out/libexec/monogram-audio-preview
+    mv $out/bin/monogram-video-preview $out/libexec/monogram-video-preview
     gappsWrapperArgs+=(
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ gtk4Fixed ]}
       --set MONOGRAM_MATH_HELPER ${mathRenderer}/bin/monogram-math-renderer
       --set MONOGRAM_LOTTIE_HELPER $out/libexec/monogram-sticker-renderer
       --set MONOGRAM_MEDIA_AUTHOR_HELPER $out/libexec/monogram-media-author
       --set MONOGRAM_AUDIO_PREVIEW_HELPER $out/libexec/monogram-audio-preview
+      --set MONOGRAM_VIDEO_PREVIEW_HELPER $out/libexec/monogram-video-preview
       --set MONOGRAM_BWRAP ${bubblewrap}/bin/bwrap
       --prefix XDG_DATA_DIRS : $out/share
       --set MONOGRAM_ASSET_DIR $out/share/monogram-desktop

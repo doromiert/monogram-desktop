@@ -617,6 +617,9 @@ struct AnimationState {
     cancel: std::cell::RefCell<gio::Cancellable>,
     registered: std::cell::Cell<bool>,
     next: std::cell::Cell<std::time::Instant>,
+    /// A frame was shown once. Holding playback freezes the picture on it; before that the first
+    /// frame still has to be drawn, or the preview would sit loading for as long as it is held.
+    drawn: std::cell::Cell<bool>,
 }
 
 fn request_animation_frame(
@@ -696,6 +699,7 @@ pub(crate) fn play_input_with<W: IsA<gtk::Widget> + Clone + 'static>(
         cancel: std::cell::RefCell::new(gio::Cancellable::new()),
         registered: std::cell::Cell::new(false),
         next: std::cell::Cell::new(std::time::Instant::now()),
+        drawn: std::cell::Cell::new(false),
     };
     glib::timeout_add_local(Duration::from_millis(25), move || {
         let Some(picture) = picture.upgrade() else {
@@ -708,12 +712,16 @@ pub(crate) fn play_input_with<W: IsA<gtk::Widget> + Clone + 'static>(
             let _ = drop_animation_context(&state);
             return glib::ControlFlow::Continue;
         }
+        if state.drawn.get() && crate::focus_pause::frozen() {
+            return glib::ControlFlow::Continue;
+        }
         let receive = state.pending.borrow_mut().take();
         if let Some(receive) = receive {
             let failure = receive.try_recv();
             match failure {
                 Ok(Ok(frame)) => {
                     draw(&picture, frame.texture, frame.delay.is_some());
+                    state.drawn.set(true);
                     let Some(delay) = frame.delay else {
                         let _ = drop_animation_context(&state);
                         return glib::ControlFlow::Break;
@@ -931,6 +939,94 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native display, bubblewrap and glycin loaders"]
+    fn a_frozen_gif_still_shows_its_first_frame_instead_of_loading_forever() {
+        assert_eq!(std::env::var("MONOGRAM_IMAGE_FIXTURE").as_deref(), Ok("1"));
+        gtk::init().unwrap();
+        for hold in ["previews off", "window unfocused"] {
+            match hold {
+                "previews off" => crate::focus_pause::set_previews_off(true),
+                _ => crate::focus_pause::stop_all(),
+            }
+            let path = crate::widgets::asset("preview-0.gif");
+            let bytes = fs::read(&path).unwrap();
+            let mut file = crate::file_share::Attachment::bare("https://fixture.invalid/tiny.gif").unwrap();
+            file.size = Some(bytes.len() as u64);
+            file.hashes.insert("sha-256".into(), openssl::sha::sha256(&bytes).to_vec());
+            let picture = gtk::Picture::new();
+            picture.set_size_request(100, 100);
+            let window = gtk::Window::builder().child(&picture).default_width(120).default_height(120).build();
+            let count = Arc::new(AtomicUsize::new(0));
+            let counted = count.clone();
+            play(&picture, path, file, 100, |_| true, move |picture, texture| {
+                picture.set_paintable(Some(&texture));
+                counted.fetch_add(1, Ordering::Relaxed);
+            });
+            window.present();
+            let ctx = glib::MainContext::default();
+            let end = Instant::now() + Duration::from_secs(8);
+            while count.load(Ordering::Relaxed) < 1 && Instant::now() < end {
+                ctx.iteration(false);
+            }
+            assert!(count.load(Ordering::Relaxed) >= 1, "{hold}: the picture never showed anything");
+            assert!(picture.paintable().is_some(), "{hold}: no first frame");
+            let shown = count.load(Ordering::Relaxed);
+            let end = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < end {
+                ctx.iteration(false);
+            }
+            assert!(count.load(Ordering::Relaxed) <= shown + 1, "{hold}: it kept animating");
+            window.close();
+            crate::focus_pause::set_previews_off(false);
+            crate::focus_pause::resume_all();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native display, bubblewrap and glycin loaders"]
+    fn a_gif_stops_advancing_while_the_window_is_unfocused_and_goes_on_after() {
+        assert_eq!(std::env::var("MONOGRAM_IMAGE_FIXTURE").as_deref(), Ok("1"));
+        gtk::init().unwrap();
+        let path = crate::widgets::asset("preview-0.gif");
+        let bytes = fs::read(&path).unwrap();
+        let mut file = crate::file_share::Attachment::bare("https://fixture.invalid/tiny.gif").unwrap();
+        file.size = Some(bytes.len() as u64);
+        file.hashes.insert("sha-256".into(), openssl::sha::sha256(&bytes).to_vec());
+        let picture = gtk::Picture::new();
+        picture.set_size_request(100, 100);
+        let window = gtk::Window::builder().child(&picture).default_width(120).default_height(120).build();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        play(&picture, path, file, 100, |_| true, move |picture, texture| {
+            picture.set_paintable(Some(&texture));
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        window.present();
+        let ctx = glib::MainContext::default();
+        let run_for = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let end = Instant::now() + Duration::from_secs(8);
+        while count.load(Ordering::Relaxed) < 3 && Instant::now() < end {
+            ctx.iteration(false);
+        }
+        assert!(count.load(Ordering::Relaxed) >= 3, "the GIF plays at first");
+        crate::focus_pause::stop_all();
+        run_for(200); // a frame already in flight may still land
+        let held = count.load(Ordering::Relaxed);
+        run_for(1500);
+        assert_eq!(count.load(Ordering::Relaxed), held, "no frame is drawn while unfocused");
+        crate::focus_pause::resume_all();
+        run_for(1500);
+        assert!(count.load(Ordering::Relaxed) > held, "it plays again once focus is back");
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native display, bubblewrap and glycin loaders"]
     fn six_visible_gifs_all_advance_without_blocking_gtk() {
         assert_eq!(std::env::var("MONOGRAM_IMAGE_FIXTURE").as_deref(), Ok("1"));
         gtk::init().unwrap();
@@ -1018,9 +1114,26 @@ fn encode_preview_texture(texture: gdk::Texture) -> EncodedPreview {
         bytes: texture.save_to_png_bytes().as_ref().to_vec(),
     }
 }
+/// A PNG of at most `limit` bytes, shrinking until it fits, or `None`. For thumbnails that travel
+/// inside a message.
+pub(crate) fn shrink_png(bytes: Vec<u8>, limit: usize, cancel: &gio::Cancellable) -> Option<Vec<u8>> {
+    let mut decoder = Decoder::open_bytes(&glib::Bytes::from_owned(bytes), cancel).ok()?;
+    [240, 192, 144, 112, 80].into_iter().find_map(|edge| {
+        let png = encode_preview_texture(decoder.frame(edge).ok()?.texture).bytes;
+        (png.len() <= limit).then_some(png)
+    })
+}
 pub(crate) fn encode_link_preview(
     bytes: Vec<u8>,
     cancel: &gio::Cancellable,
+) -> Result<EncodedPreview, &'static str> {
+    encode_link_preview_at(bytes, cancel, 640)
+}
+/// As `encode_link_preview`, scaled to fit `edge` pixels.
+pub(crate) fn encode_link_preview_at(
+    bytes: Vec<u8>,
+    cancel: &gio::Cancellable,
+    edge: u32,
 ) -> Result<EncodedPreview, &'static str> {
     if bytes.len() > 2 * 1024 * 1024 || cancel.is_cancelled() {
         return Err("Preview image unavailable");
@@ -1042,7 +1155,7 @@ pub(crate) fn encode_link_preview(
     {
         return Err("Preview image unavailable");
     }
-    Ok(encode_preview_texture(decoder.frame(640)?.texture))
+    Ok(encode_preview_texture(decoder.frame(edge)?.texture))
 }
 /// First frame of a local video. Stories and the user's own uploads use this.
 pub(crate) fn encode_video_preview(

@@ -5,31 +5,139 @@ use crate::{
     widgets::*,
 };
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use std::{cell::Cell, rc::Rc};
 
 const ARTICLE_THUMBNAIL: i32 = 88;
 const LARGE_THUMBNAIL_WIDTH: i32 = 320;
 const LARGE_THUMBNAIL_HEIGHT: i32 = 220;
 
-fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widget {
+/// Height of a large card's picture. A YouTube card always uses a 16:9 frame, whatever the
+/// thumbnail's own shape, so every such card is the same height.
+fn large_thumbnail_height(width: u32, height: u32, youtube: bool) -> i32 {
+    let ratio = if youtube || width == 0 || height == 0 {
+        16. / 9.
+    } else {
+        f64::from(width) / f64::from(height)
+    };
+    (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio).round().clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32
+}
+
+fn is_gif_preview_thumbnail(preview: &Preview) -> bool {
+    preview.thumbnail.as_ref().is_some_and(|t| is_gif(&t.path))
+}
+/// A card that is shown as the bare GIF.
+pub(crate) fn is_gif_preview(preview: &Preview) -> bool {
+    is_gif_preview_thumbnail(preview)
+}
+
+/// A link that itself answered with a still picture (`Content-Type: image/*`), whatever its
+/// address looks like; a page that merely has a picture keeps its card.
+fn is_picture_link(preview: &Preview) -> bool {
+    preview.direct_image
+        && preview.kind == Kind::Photo
+        && preview.thumbnail.as_ref().is_some_and(|t| !is_gif(&t.path))
+}
+
+/// A card shown as the bare picture, like a sent one: no frame, site name or title.
+pub(crate) fn is_bare_preview(preview: &Preview) -> bool {
+    is_gif_preview(preview) || is_picture_link(preview)
+}
+
+fn is_gif(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "gif")
+}
+
+/// Show the first frame, then loop the GIF while the picture is on screen.
+fn animate_gif(image: &AspectImage, path: &std::path::Path) {
+    let (weak, path) = (image.downgrade(), path.to_owned());
+    glib::spawn_future_local(async move {
+        let source = path.clone();
+        let prepared = gio::spawn_blocking(move || {
+            let file = crate::gifs::file_attachment(&source).ok()?;
+            let cancel = gio::Cancellable::new();
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            let image = crate::image_loader::preview(&file, &source, 640, &cancel, &stopped, true).ok()?;
+            Some((file, image.texture))
+        })
+        .await;
+        let Ok(Some((file, texture))) = prepared else { return };
+        let Some(image) = weak.upgrade() else { return };
+        image.set_paintable(Some(texture.upcast()));
+        crate::image_loader::play(
+            &image,
+            path,
+            file,
+            640,
+            |image| image.is_mapped(),
+            |image, frame| image.set_paintable(Some(frame.upcast())),
+        );
+    });
+}
+
+/// A GIF card is drawn like a GIF attachment: at its own size up to 420x360, keeping its shape.
+fn gif_picture(thumbnail: &Thumbnail, favorite: Option<(&str, &str)>) -> gtk::Widget {
+    let image = AspectImage::thumbnail(if thumbnail.width == 0 { 420 } else { thumbnail.width as i32 }, false);
+    if thumbnail.width > 0 && thumbnail.height > 0 {
+        image.set_ratio(f64::from(thumbnail.width) / f64::from(thumbnail.height));
+    }
+    image.set_halign(gtk::Align::Start);
+    image.set_valign(gtk::Align::Start);
+    image.set_tooltip_text(Some("Link preview GIF"));
+    animate_gif(&image, &thumbnail.path);
+    let overlay = gtk::Overlay::builder().child(&image).halign(gtk::Align::Start).build();
+    if let Some((owner, title)) = favorite {
+        let star = crate::gif_star::Star::attach(&overlay);
+        crate::image_ui::bind_gif_star(&star, owner, &thumbnail.path, title);
+    }
+    overlay.upcast()
+}
+
+/// A linked still is drawn like a picture attachment: at its own size up to 420x360, keeping its shape.
+fn still_picture(thumbnail: &Thumbnail) -> gtk::Widget {
+    let image = AspectImage::thumbnail(if thumbnail.width == 0 { 420 } else { thumbnail.width as i32 }, false);
+    if thumbnail.width > 0 && thumbnail.height > 0 {
+        image.set_ratio(f64::from(thumbnail.width) / f64::from(thumbnail.height));
+    }
+    image.set_halign(gtk::Align::Start);
+    image.set_valign(gtk::Align::Start);
+    image.set_tooltip_text(Some("Link preview picture"));
+    // Same backend-produced local file as the card's other stills.
+    if let Ok(texture) = gtk::gdk::Texture::from_filename(&thumbnail.path) {
+        image.set_paintable(Some(texture.upcast()));
+    }
+    image.upcast()
+}
+
+/// `favorite` is the account and card title: a GIF card then gets the hover star that saves it.
+fn preview_picture(
+    thumbnail: &Thumbnail,
+    large: bool,
+    video: bool,
+    favorite: Option<(&str, &str)>,
+    bare_still: bool,
+    youtube: bool,
+) -> gtk::Widget {
     // This is a backend-produced, sandbox-decoded local file. Remote thumbnail
     // URLs must never reach GTK's native image loader.
+    // GIFs never go through GTK's own loader: the sandboxed player verifies and draws them.
+    if large && is_gif(&thumbnail.path) {
+        return gif_picture(thumbnail, favorite);
+    }
+    if large && bare_still {
+        return still_picture(thumbnail);
+    }
+    // Cards with a GIF are always large (see `link_preview_card_with`), so this is a still.
     let picture = gtk::Picture::for_filename(&thumbnail.path);
     picture.add_css_class("photo-tile");
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.set_can_shrink(true);
     picture.set_alternative_text(Some("Link preview thumbnail"));
     if large {
-        let ratio = if thumbnail.width == 0 || thumbnail.height == 0 {
-            16. / 9.
-        } else {
-            f64::from(thumbnail.width) / f64::from(thumbnail.height)
-        };
-        let height = (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio)
-            .round()
-            .clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32;
-        picture.set_size_request(LARGE_THUMBNAIL_WIDTH, height);
+        let height = large_thumbnail_height(thumbnail.width, thumbnail.height, youtube);
+        // Only the height is fixed. A fixed width would be a hard minimum: in a narrower chat
+        // GTK would warn on every layout pass. The caller's clamp supplies the 320 px width.
+        picture.set_size_request(-1, height);
     } else {
         picture.set_size_request(ARTICLE_THUMBNAIL, ARTICLE_THUMBNAIL);
         // A picture's natural width is its pixel width, and GTK boxes hand out spare room by
@@ -58,6 +166,27 @@ fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widg
     play.set_can_target(false);
     overlay.add_overlay(&play);
     overlay.upcast()
+}
+
+/// Makes a picture open `view` when clicked, without the card also opening its link.
+fn view_on_click(picture: &gtk::Widget, thumbnail: Thumbnail, view: Rc<dyn Fn(&Thumbnail, gtk::Widget)>) {
+    let click = gtk::GestureClick::builder()
+        .button(1)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    // The card is a link button: claiming the press keeps it from activating on release.
+    click.connect_pressed(|gesture, _, _, _| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    });
+    let weak = picture.downgrade();
+    click.connect_released(move |_, _, _, _| {
+        if let Some(picture) = weak.upgrade() {
+            view(&thumbnail, picture);
+        }
+    });
+    picture.add_controller(click);
+    picture.set_cursor_from_name(Some("zoom-in"));
+    picture.set_tooltip_text(Some("View picture"));
 }
 
 fn metadata(preview: &Preview) -> gtk::Box {
@@ -96,20 +225,53 @@ fn metadata(preview: &Preview) -> gtk::Box {
 /// Native preview surface. The validated destination is opened only by the
 /// user's click; no player, iframe, or remote image is loaded here.
 pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
+    link_preview_card_with(preview, None, None)
+}
+
+/// A large picture is clicked to look at it: `view` gets its file and the picture itself, and the
+/// rest of the card still opens the link. Without `view` the whole card opens the link.
+pub(crate) fn link_preview_card_with(
+    preview: &Preview,
+    view: Option<Rc<dyn Fn(&Thumbnail, gtk::Widget)>>,
+    owner: Option<&str>,
+) -> gtk::LinkButton {
     let content = bx(true, 6);
-    let large = !matches!(&preview.kind, Kind::Article);
+    let large = !matches!(&preview.kind, Kind::Article) || is_gif_preview_thumbnail(preview);
     let video = matches!(&preview.kind, Kind::Video);
+    let youtube = preview.media.as_ref().is_some_and(|m| m.url.starts_with("https://www.youtube.com/embed/"));
     let words = metadata(preview);
+    // A GIF is shown as the GIF alone, like a sent one: no frame, site name, title or blurb.
+    let bare_still = is_picture_link(preview);
+    let bare = large && (bare_still || preview.thumbnail.as_ref().is_some_and(|thumbnail| is_gif(&thumbnail.path)));
     if large {
-        content.append(&words);
+        if !bare {
+            content.append(&words);
+        }
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            content.append(&preview_picture(thumbnail, true, video));
+            let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())), bare_still, youtube);
+            // The picture viewer shows stills; a GIF card opens its link instead.
+            if let Some(view) = view.filter(|_| !is_gif(&thumbnail.path)) {
+                view_on_click(&picture, thumbnail.clone(), view);
+            }
+            // Natural width 320, but free to shrink with the chat instead of refusing to.
+            content.append(&if bare {
+                picture.clone()
+            } else {
+                adw::Clamp::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .maximum_size(LARGE_THUMBNAIL_WIDTH)
+                    .tightening_threshold(LARGE_THUMBNAIL_WIDTH)
+                    .halign(gtk::Align::Start)
+                    .child(&picture)
+                    .build()
+                    .upcast()
+            });
         }
     } else {
         let row = bx(false, 9);
         row.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            row.append(&preview_picture(thumbnail, false, false));
+            row.append(&preview_picture(thumbnail, false, false, None, false, false));
         }
         content.append(&row);
     }
@@ -118,8 +280,12 @@ pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
         .child(&content)
         .build();
     button.add_css_class("flat");
-    button.add_css_class("message-reply");
-    button.add_css_class("link-preview");
+    if bare {
+        button.add_css_class("gif-embed");
+    } else {
+        button.add_css_class("message-reply");
+        button.add_css_class("link-preview");
+    }
     button.set_halign(gtk::Align::Start);
     button.set_hexpand(false);
     button.set_tooltip_text(Some(&preview.display_url));
@@ -244,7 +410,7 @@ fn consent(
         } else {
             "Enable Automatic Link Embeds?"
         })
-        .body("The linked destination and thumbnail host can see your IP address and the full requested URL, including its query. Preview metadata stays on this device and is never added to the XMPP message.")
+        .body("When this device looks up a link, the linked destination and thumbnail host can see your IP address and the full requested URL, including its query. A preview of a link you send is attached to the message, so the title, description and a small thumbnail are visible to the people you send it to.")
         .build();
     dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
     dialog.set_default_response(Some("cancel"));
@@ -283,12 +449,12 @@ impl Ui {
         let group = adw::PreferencesGroup::builder()
             .title("Link Previews")
             .description(
-                "Previews are fetched directly from the linked website and cached only on this device.",
+                "Off by default. When on, this device looks up links itself and attaches the preview to messages you send, so the people you write to see it without contacting the site. Previews that arrive with a message are always shown.",
             )
             .build();
         let automatic = adw::SwitchRow::builder()
             .title("Automatic Link Embeds")
-            .subtitle("Show a native preview for the first HTTPS link in a message")
+            .subtitle("Look up the first HTTPS link in messages you send, and in messages from contacts and joined rooms that came without a preview")
             .active(enabled)
             .build();
         let encrypted_row = adw::SwitchRow::builder()
@@ -303,6 +469,16 @@ impl Ui {
 
         let generation = self.generation.get();
         let owner = self.state.borrow().account.clone();
+        let enhanced_account = owner.clone();
+        let enhanced_row = adw::SwitchRow::builder()
+            .title("Enhanced Preview")
+            .subtitle("Show the actual picture of X and Instagram posts instead of a thumbnail, and find the video of X posts. Applies to messages from now on. Off until you turn it on, even with link embeds on")
+            .active(crate::link_preview_logic::enhanced_enabled(&self.store, &owner))
+            .build();
+        automatic
+            .bind_property("active", &enhanced_row, "sensitive")
+            .sync_create()
+            .build();
         let controls = PermissionControls {
             automatic: automatic.downgrade(),
             encrypted: encrypted_row.downgrade(),
@@ -390,8 +566,47 @@ impl Ui {
             }
         });
 
+        let enhanced_changing = Rc::new(Cell::new(false));
+        let weak = Rc::downgrade(self);
+        enhanced_row.connect_active_notify(move |row| {
+            if enhanced_changing.get() {
+                return;
+            }
+            let Some(ui) = weak
+                .upgrade()
+                .filter(|ui| same_owner(ui, &enhanced_account, generation))
+            else {
+                return;
+            };
+            if !row.is_active() {
+                if !ui.set_enhanced_previews(false) {
+                    set_switch(row, &enhanced_changing, true);
+                }
+                return;
+            }
+            // The switch only shows on once the choice is saved.
+            set_switch(row, &enhanced_changing, false);
+            let dialog = adw::AlertDialog::builder()
+                .heading("Enable Enhanced Preview?")
+                .body("For X and Instagram posts this device loads the full-size picture from their media servers, which can see your IP address and when you read the message. To find the video of an X post it also asks fxtwitter.com (FxEmbed), a third-party service, which sees the post's address and your IP address. Videos play only when you press play. This applies only to messages from the moment you turn it on; earlier ones keep the preview they have.")
+                .build();
+            dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_response_appearance("enable", adw::ResponseAppearance::Suggested);
+            let (weak, row, changing) = (Rc::downgrade(&ui), row.downgrade(), enhanced_changing.clone());
+            dialog.connect_response(Some("enable"), move |_, _| {
+                if let (Some(ui), Some(row)) = (weak.upgrade(), row.upgrade())
+                    && ui.set_enhanced_previews(true)
+                {
+                    set_switch(&row, &changing, true);
+                }
+            });
+            dialog.present(Some(&ui.window));
+        });
+
         group.add(&automatic);
         group.add(&encrypted_row);
+        group.add(&enhanced_row);
         group
     }
 }
@@ -404,6 +619,37 @@ mod tests {
         packs::{InlineAsset, InlineEmoji, InlineRange},
     };
 
+    #[test]
+    fn youtube_card_height_does_not_depend_on_the_thumbnail_shape() {
+        assert_eq!(large_thumbnail_height(480, 360, true), 180);
+        assert_eq!(large_thumbnail_height(1280, 720, true), 180);
+        assert_eq!(large_thumbnail_height(0, 0, true), 180);
+        assert_eq!(large_thumbnail_height(480, 360, false), 220);
+        assert_eq!(large_thumbnail_height(1280, 720, false), 180);
+    }
+
+    #[test]
+    fn only_a_link_that_answered_with_a_picture_is_a_bare_picture() {
+        let card = |direct_image: bool, kind: Kind, file: &str| Preview {
+            url: "https://example.com/whatever".into(),
+            display_url: "example.com".into(),
+            site_name: String::new(),
+            title: String::new(),
+            description: String::new(),
+            kind,
+            thumbnail: Some(Thumbnail { path: file.into(), width: 10, height: 10 }),
+            media: None,
+            enhanced: false,
+            direct_image,
+            cache: crate::link_previews::Cache::Default,
+        };
+        // The address does not matter (no extension above): the server said image/*.
+        assert!(is_bare_preview(&card(true, Kind::Photo, "t.png")));
+        assert!(!is_bare_preview(&card(false, Kind::Photo, "t.png")), "a page that has a picture keeps its card");
+        assert!(!is_bare_preview(&card(true, Kind::Article, "t.png")));
+        assert!(is_bare_preview(&card(false, Kind::Photo, "t.gif")), "a GIF card is bare as before");
+    }
+
     fn labels(widget: &gtk::Widget, found: &mut Vec<gtk::Label>) {
         if let Some(label) = widget.downcast_ref::<gtk::Label>() {
             found.push(label.clone());
@@ -415,6 +661,16 @@ mod tests {
         }
     }
 
+    fn aspect_images(widget: &gtk::Widget, found: &mut Vec<AspectImage>) {
+        if let Some(image) = widget.downcast_ref::<AspectImage>() {
+            found.push(image.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            aspect_images(&current, found);
+            child = current.next_sibling();
+        }
+    }
     fn pictures(widget: &gtk::Widget, found: &mut Vec<gtk::Picture>) {
         if let Some(picture) = widget.downcast_ref::<gtk::Picture>() {
             found.push(picture.clone());
@@ -516,6 +772,7 @@ mod tests {
             kind: Kind::Article,
             thumbnail: None,
             media: None,
+            enhanced: false, direct_image: false, cache: crate::link_previews::Cache::Default,
         };
         let card = link_preview_card(&preview);
         assert_eq!(card.uri(), preview.url);
@@ -541,7 +798,7 @@ mod tests {
         let source="https://github.com/doromiert/monogram-desktop/pull/1";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        let preview=Preview{url:source.into(),display_url:source.into(),site_name:"GitHub".into(),title:"Pure-Rust sticker renderer, no Java in the Arch package, opt-in Discord emoji completion by raluvy95 · Pull Request #1 · doromiert/monogram-desktop".into(),description:"What changed Sticker renderer Replaces the rlottie C helper with src/bin/monogram-sticker-renderer.rs, which uses the pure-Rust rasterlottie crate. Protocol, size/frame limits, ...".into(),kind:Kind::Article,thumbnail:None,media:None};
+        let preview=Preview{url:source.into(),display_url:source.into(),site_name:"GitHub".into(),title:"Pure-Rust sticker renderer, no Java in the Arch package, opt-in Discord emoji completion by raluvy95 · Pull Request #1 · doromiert/monogram-desktop".into(),description:"What changed Sticker renderer Replaces the rlottie C helper with src/bin/monogram-sticker-renderer.rs, which uses the pure-Rust rasterlottie crate. Protocol, size/frame limits, ...".into(),kind:Kind::Article,thumbnail:None,media:None,enhanced:false,direct_image:false,cache:crate::link_previews::Cache::Default};
         let card=link_preview_card(&preview);
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);bubble.append(&card);
         let meta=label("14:25","message-meta");meta.set_halign(gtk::Align::End);bubble.append(&meta);
@@ -550,7 +807,8 @@ mod tests {
         let context=glib::MainContext::default();let deadline=std::time::Instant::now()+std::time::Duration::from_millis(200);while std::time::Instant::now()<deadline {context.iteration(false);std::thread::sleep(std::time::Duration::from_millis(1));}
         let painted=body.layout().pixel_size().0.max(card.width());
         eprintln!("Link-only bubble content={}, text={}, preview={}, natural={}",bubble.width(),body.layout().pixel_size().0,card.width(),bubble.measure(gtk::Orientation::Horizontal,-1).1);
-        assert!(bubble.width()<=painted+2,"Unused trailing bubble space: {}px",bubble.width()-painted);
+        // A few pixels of slack: font rounding differs between machines.
+        assert!(bubble.width()<=painted+4,"Unused trailing bubble space: {}px",bubble.width()-painted);
         let source="https://x.com/NyxieonLmao/status/2121897437790945370?a=1cpwWZJOz21HzYAYEQs&s=19";
         let wrapped=wrap(source,"message-text");
         linkify_message_label(&wrapped,source,&crate::link_previews::clickable_urls(source,None));
@@ -562,15 +820,157 @@ mod tests {
         settle();
         assert!(wrapped.layout().line_count()>1);
         let painted=wrapped.layout().pixel_size().0.max(card.width());
-        assert!(bubble.width()<=painted+2,"Wrapped link left unused trailing bubble space: {}px (text {}, card {})",bubble.width()-painted,wrapped.layout().pixel_size().0,card.width());
+        // A few pixels of slack: font rounding differs between machines.
+        assert!(bubble.width()<=painted+4,"Wrapped link left unused trailing bubble space: {}px (text {}, card {})",bubble.width()-painted,wrapped.layout().pixel_size().0,card.width());
         assert_eq!(clamp.height(),clamp.measure(gtk::Orientation::Vertical,clamp.width()).1,"wrapped preview height uses its fitted width");
-        let stable=(bubble.width(),bubble.height(),wrapped.layout().line_count());settle();assert_eq!(stable,(bubble.width(),bubble.height(),wrapped.layout().line_count()),"fitting converges without width/height oscillation");
+        settle();let stable=(bubble.width(),bubble.height(),wrapped.layout().line_count());settle();assert_eq!(stable,(bubble.width(),bubble.height(),wrapped.layout().line_count()),"fitting converges without width/height oscillation");
         window.set_default_size(280,400);settle();assert!(clamp.width()<=280);assert!(wrapped.layout().pixel_size().0<=wrapped.width());
         window.close();
     }
 
     /// Regression for the clipped link-preview bubble: a long link with an article card and a
     /// wide thumbnail in a narrow chat must stay inside its bubble with a usable text column.
+    #[test]
+    #[ignore = "uses the network, a private GTK display, bubblewrap and glycin loaders"]
+    fn live_tenor_link_shows_an_animating_gif_with_the_star() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let privacy = crate::link_previews::Privacy::new("live-card@example.invalid", true, false);
+        let source = "https://tenor.com/view/sunday-gif-19457956";
+        let permit = privacy.ticket(false).expect("permit");
+        let preview = runtime
+            .block_on(crate::link_previews::fetch(source, &permit, false))
+            .expect("the live Tenor preview");
+        assert_eq!(preview.kind, Kind::Photo);
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let card = link_preview_card_with(&preview, None, Some("live-card@example.invalid"));
+        let window = gtk::Window::builder().default_width(420).default_height(520).child(&card).build();
+        window.present();
+        let mut found = Vec::new();
+        aspect_images(card.upcast_ref(), &mut found);
+        assert_eq!(found.len(), 1);
+        let context = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while found[0].paintable().is_none() && std::time::Instant::now() < deadline {
+            pump(20);
+        }
+        assert!(found[0].paintable().is_some(), "the GIF never appeared");
+        // It animates: the paintable object changes while the card is on screen.
+        let first = found[0].paintable().unwrap();
+        let mut changed = false;
+        for _ in 0..60 {
+            pump(50);
+            if found[0].paintable().is_some_and(|now| now != first) {
+                changed = true;
+                break;
+            }
+        }
+        assert!(changed, "the GIF did not advance to another frame");
+        // Hover the GIF: the star slides in, top left.
+        let overlay = found[0].parent().and_downcast::<gtk::Overlay>().expect("the GIF sits in an overlay");
+        let motion = overlay
+            .observe_controllers()
+            .into_iter()
+            .flatten()
+            .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+            .expect("hover controller");
+        motion.emit_by_name::<()>("enter", &[&20.0f64, &20.0f64]);
+        pump(400);
+        let star = {
+            let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+            let mut star = None;
+            while let Some(widget) = stack.pop() {
+                if widget.has_css_class("gif-star") {
+                    star = Some(widget.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    child = current.next_sibling();
+                    stack.push(current);
+                }
+            }
+            star.expect("the star")
+        };
+        assert!(star.is_mapped() && star.height() > 0, "the star is shown while hovering");
+        let at = star.compute_point(&found[0], &gtk::graphene::Point::new(0., 0.)).unwrap();
+        assert!(at.x() < found[0].width() as f32 / 2. && at.y() < found[0].height() as f32 / 2., "top left, at {:?}", (at.x(), at.y()));
+        if let Some(out) = std::env::var_os("MONOGRAM_LINK_CAPTURE") {
+            let snapshot = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, window.width() as f64, window.height() as f64);
+            window.renderer().unwrap().render_texture(&snapshot.to_node().unwrap(), None).save_to_png(&out).unwrap();
+        }
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display, bubblewrap and glycin loaders"]
+    fn a_gif_preview_is_drawn_by_the_sandboxed_player_not_gtks_loader() {
+        gtk::init().unwrap();
+        let path = std::env::temp_dir().join(format!("monogram-preview-{}.gif", std::process::id()));
+        std::fs::write(&path, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b").unwrap();
+        let source = "https://tenor.com/view/sunday-gif-19457956";
+        let preview = Preview {
+            url: source.into(),
+            display_url: "tenor.com".into(),
+            site_name: "Tenor".into(),
+            title: "Sunday GIF".into(),
+            description: String::new(),
+            kind: Kind::Photo,
+            thumbnail: Some(Thumbnail { path: path.clone(), width: 1, height: 1 }),
+            media: None,
+            enhanced: false, direct_image: false, cache: crate::link_previews::Cache::Default,
+        };
+        let card = link_preview_card(&preview);
+        let window = gtk::Window::builder().child(&card).build();
+        window.present();
+        let mut found = Vec::new();
+        aspect_images(card.upcast_ref(), &mut found);
+        assert_eq!(found.len(), 1);
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while found[0].paintable().is_none() && std::time::Instant::now() < deadline {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let drawn = found[0].paintable().is_some();
+        // The saved-GIF star is only offered when the card knows the account.
+        let starred = |card: &gtk::LinkButton| {
+            let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+            while let Some(widget) = stack.pop() {
+                if widget.has_css_class("gif-star") {
+                    return true;
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    child = current.next_sibling();
+                    stack.push(current);
+                }
+            }
+            false
+        };
+        assert!(!starred(&card), "no account, no star");
+        let with_star = link_preview_card_with(&preview, None, Some("me@example.invalid"));
+        assert!(starred(&with_star), "a GIF card carries the hover star");
+        let _ = std::fs::remove_file(&path);
+        window.close();
+        assert!(drawn, "the GIF never appeared in the card");
+    }
+
     #[test]
     #[ignore = "requires private GTK display"]
     fn long_link_with_thumbnail_stays_inside_its_bubble() {
@@ -583,7 +983,7 @@ mod tests {
         let source="https://x.com/stonetoss/status/2121649346471219227?a=OryBhoQnfblv81EkuT0&s=19";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        let preview=Preview{url:source.into(),display_url:"x.com/stonetoss/status/2121649346471219227".into(),site_name:"X (formerly Twitter)".into(),title:"Stoneto-ss Comics (@stonetoss)".into(),description:"Stoneto-ss Comics (@stonetoss) on X".into(),kind:Kind::Article,thumbnail:Some(Thumbnail{path:path.clone(),width:600,height:400}),media:None};
+        let preview=Preview{url:source.into(),display_url:"x.com/stonetoss/status/2121649346471219227".into(),site_name:"X (formerly Twitter)".into(),title:"Stoneto-ss Comics (@stonetoss)".into(),description:"Stoneto-ss Comics (@stonetoss) on X".into(),kind:Kind::Article,thumbnail:Some(Thumbnail{path:path.clone(),width:600,height:400}),media:None,enhanced:false,direct_image:false,cache:crate::link_previews::Cache::Default};
         let card=link_preview_card(&preview);
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);bubble.append(&card);
         let meta=label("14:25","message-meta");meta.set_halign(gtk::Align::End);bubble.append(&meta);
@@ -617,7 +1017,8 @@ mod tests {
         let source="https://x.com/stonetoss/status/2121649346471219227?a=OryBhoQnfblv81EkuT0&s=19";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        assert!(body.measure(gtk::Orientation::Horizontal,-1).0>400,"the link is expected to be unbreakable");
+        // The link label wraps anywhere, so its own minimum is small. What matters is that the
+        // timeline does not ask for more than the narrow limit, whatever the label reports.
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);
         let column=bx(true,0);column.append(&MessageBubbleLimit::new(&bubble,false));
         let scroller=scroll(&column);
@@ -625,4 +1026,95 @@ mod tests {
         assert!(minimum<=360,"a long link raised the timeline's minimum width to {minimum}px");
     }
 
+    /// Clicking a large picture opens it in the viewer; a card built without a viewer has no such
+    /// click, and the viewer really opens on the picture's file.
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn a_large_picture_opens_the_viewer() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.PreviewViewerFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        let directory = std::env::temp_dir().join(format!("monogram-preview-viewer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("picture.png");
+        let texture = gtk::gdk::MemoryTexture::new(
+            64,
+            48,
+            gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from_owned(vec![200u8; 64 * 48 * 4]),
+            64 * 4,
+        );
+        texture.save_to_png(&path).unwrap();
+        let preview = Preview {
+            url: "https://x.com/a/status/1".into(),
+            display_url: "x.com".into(),
+            site_name: "X".into(),
+            title: "Post".into(),
+            description: String::new(),
+            kind: Kind::Photo,
+            thumbnail: Some(Thumbnail { path: path.clone(), width: 64, height: 48 }),
+            media: None,
+            enhanced: false, direct_image: false, cache: crate::link_previews::Cache::Default,
+        };
+        let clicks = |card: &gtk::LinkButton| {
+            let mut found = Vec::new();
+            pictures(card.upcast_ref(), &mut found);
+            let picture = found.first().expect("the large picture").clone();
+            picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .flatten()
+                .filter(|controller| controller.is::<gtk::GestureClick>())
+                .count()
+        };
+        let card = link_preview_card_with(&preview, Some(Rc::new(|_, _| {})), None);
+        assert_eq!(clicks(&card), 1, "the picture is clickable");
+        assert!(
+            card.measure(gtk::Orientation::Horizontal, -1).0 < LARGE_THUMBNAIL_WIDTH,
+            "a large picture must not force a minimum width, or narrow chats warn on every layout"
+        );
+        assert_eq!(clicks(&link_preview_card(&preview)), 0, "without a viewer the card only links");
+        assert!(ui.active_media.borrow().is_none());
+        // Signed in, the picture is still no chat message: the viewer must neither close itself
+        // on opening nor ignore being closed.
+        ui.state.borrow_mut().account = "me@example.invalid".into();
+        ui.view_picture("Post", path.clone(), None);
+        assert!(ui.active_media.borrow().is_some(), "the viewer opened");
+        let viewer = ui.active_media.borrow().clone().unwrap();
+        let context = glib::MainContext::default();
+        let settle = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < settle {
+            context.iteration(false);
+        }
+        assert!(viewer.root.parent().is_some(), "the viewer stays open on a signed-in account");
+        fn shown(widget: &gtk::Widget, tooltip: &str) -> Option<bool> {
+            if widget.is::<gtk::Button>() && widget.tooltip_text().as_deref() == Some(tooltip) {
+                return Some(widget.is_visible());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = shown(&current, tooltip) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let root = viewer.root.upcast_ref::<gtk::Widget>();
+        assert_eq!(shown(root, "Edit a copy and add it to your message"), Some(true), "a preview picture can be edited");
+        assert_eq!(shown(root, "Download a copy"), Some(false), "a preview picture is no attachment to download");
+        viewer.close();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ui.active_media.borrow().is_some() && std::time::Instant::now() < deadline {
+            context.iteration(false);
+        }
+        assert!(ui.active_media.borrow().is_none(), "closing the viewer really closes it");
+        let _ = std::fs::remove_dir_all(directory);
+        ui.window.close();
+    }
 }
