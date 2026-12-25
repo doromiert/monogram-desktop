@@ -166,7 +166,13 @@ impl Entry {
         Ok(xml)
     }
 }
-pub fn parse(owner: &str, id: &str, xml: &Element, now: i64) -> Result<Entry> {
+fn parse_with_fallback(
+    owner: &str,
+    id: &str,
+    xml: &Element,
+    now: i64,
+    item_timestamp: Option<i64>,
+) -> Result<Entry> {
     bounded(xml, 65536)?;
     if !xml.is("entry", ATOM) {
         return Err(Error::Invalid);
@@ -191,24 +197,37 @@ pub fn parse(owner: &str, id: &str, xml: &Element, now: i64) -> Result<Entry> {
     if links.next().is_some() {
         return Err(Error::Invalid);
     }
-    let stamp = text(xml, "published", ATOM)?
-        .or(text(xml, "updated", ATOM)?)
-        .ok_or(Error::Invalid)?;
+    let published = text(xml, "published", ATOM)?.or(text(xml, "updated", ATOM)?);
     let entry = Entry {
         id: id.into(),
         owner: owner.into(),
         url: link.attr("href").ok_or(Error::Invalid)?.into(),
         mime: link.attr("type").ok_or(Error::Invalid)?.into(),
         caption: text(xml, "title", ATOM)?.unwrap_or_default(),
-        published: chrono::DateTime::parse_from_rfc3339(&stamp)
-            .map_err(|_| Error::Invalid)?
-            .timestamp_millis(),
+        published: match published {
+            Some(stamp) => chrono::DateTime::parse_from_rfc3339(&stamp)
+                .map_err(|_| Error::Invalid)?
+                .timestamp_millis(),
+            None => item_timestamp.unwrap_or(now),
+        },
     };
     entry.validate(now)?;
     if entry.expired(now) {
         return Err(Error::Expired);
     }
     Ok(entry)
+}
+#[cfg(test)]
+fn parse(owner: &str, id: &str, xml: &Element, now: i64) -> Result<Entry> {
+    parse_with_fallback(owner, id, xml, now, None)
+}
+fn item_timestamp(item: &Element, now: i64) -> Option<i64> {
+    item.children()
+        .filter(|child| child.is("delay", "urn:xmpp:delay"))
+        .filter_map(|delay| delay.attr("stamp"))
+        .filter_map(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|stamp| stamp.timestamp_millis().min(now))
+        .min()
 }
 pub async fn fetch(iq: &iq::Client, owner: &str) -> Result<Vec<Entry>> {
     bare(owner)?;
@@ -250,7 +269,8 @@ fn parse_items(owner: &str, response: &Element, now: i64) -> Result<Vec<Entry>> 
         }
         if let Some(entry) = only(item, "entry", ATOM)? {
             // Malformed/expired remote items never become usable media.
-            if let Ok(entry) = parse(owner, id, entry, now) {
+            if let Ok(entry) = parse_with_fallback(owner, id, entry, now, item_timestamp(item, now))
+            {
                 entries.push(entry);
             }
         }
@@ -533,13 +553,19 @@ mod tests {
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mobile:Element=format!("<entry xmlns='http://www.w3.org/2005/Atom'><id>urn:uuid:mobile-one</id><title>A &lt;caption&gt; &amp; text</title><published>{stamp}</published><updated>{stamp}</updated><author><uri>xmpp:alice@example.org</uri></author><link rel='enclosure' href='https://example.org/story.jpg' type='image/jpeg' title='A &lt;caption&gt; &amp; text'/></entry>").parse().unwrap();
-        assert_eq!(parse(&entry.owner, &entry.id, &mobile, now).unwrap(), entry);
-        assert_eq!(parse(&entry.owner, &entry.id, &xml, now).unwrap(), entry);
         assert_eq!(
-            parse(&entry.owner, &entry.id, &xml, now + LIFETIME),
+            parse_with_fallback(&entry.owner, &entry.id, &mobile, now, None).unwrap(),
+            entry
+        );
+        assert_eq!(
+            parse_with_fallback(&entry.owner, &entry.id, &xml, now, None).unwrap(),
+            entry
+        );
+        assert_eq!(
+            parse_with_fallback(&entry.owner, &entry.id, &xml, now + LIFETIME, None),
             Err(Error::Expired)
         );
-        assert!(parse("mallory@example.org", &entry.id, &xml, now).is_err());
+        assert!(parse_with_fallback("mallory@example.org", &entry.id, &xml, now, None).is_err());
         let mut duplicate = xml.clone();
         duplicate.append_child(xml.get_child("link", ATOM).unwrap().clone());
         assert!(parse(&entry.owner, &entry.id, &duplicate, now).is_err());
@@ -562,6 +588,35 @@ mod tests {
         invalid = entry;
         invalid.published = now + 300001;
         assert!(invalid.validate(now).is_err());
+    }
+    #[test]
+    fn pubsub_item_timestamp_fallback_keeps_enclosures_without_atom_dates() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let item_stamp = chrono::DateTime::from_timestamp_millis(now - 1_000)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let response: Element = format!(
+            "<pubsub xmlns='{PUBSUB}'><items node='{NODE}'><item id='bot-story'><entry xmlns='{ATOM}'><title>Hilarious cat meme</title><link rel='enclosure' href='https://www.rd.com/wp-content/uploads/2023/04/Hilarious-Cat-Memes-2.jpg?fit=820%2C820' type='image/jpeg'/></entry><delay xmlns='urn:xmpp:delay' stamp='{item_stamp}'/></item></items></pubsub>"
+        )
+        .parse()
+        .unwrap();
+
+        let stories = parse_items("bot@example.org", &response, now).unwrap();
+        assert_eq!(stories.len(), 1);
+        assert_eq!(
+            stories[0].url,
+            "https://www.rd.com/wp-content/uploads/2023/04/Hilarious-Cat-Memes-2.jpg?fit=820%2C820"
+        );
+        assert_eq!(stories[0].published, now - 1_000);
+
+        let response: Element = format!(
+            "<pubsub xmlns='{PUBSUB}'><items node='{NODE}'><item id='undated-story'><entry xmlns='{ATOM}'><link rel='enclosure' href='https://example.org/story.jpg' type='image/jpeg'/></entry></item></items></pubsub>"
+        )
+        .parse()
+        .unwrap();
+        let stories = parse_items("bot@example.org", &response, now).unwrap();
+        assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].published, now);
     }
     #[test]
     fn only_bounded_unique_items_and_authenticated_direct_notifications() {
