@@ -723,6 +723,52 @@ pub enum BackendEvent {
     RoomInvitation(crate::rooms::invitations::Incoming),
     RoomInvitationsAccepted(Vec<String>),
 }
+impl BackendEvent {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::StoriesChanged { .. } => "StoriesChanged",
+            Self::Read { .. } => "Read",
+            Self::OwnRead { .. } => "OwnRead",
+            Self::InlineEmoji { .. } => "InlineEmoji",
+            Self::SentPartially { .. } => "SentPartially",
+            Self::Uncertain { .. } => "Uncertain",
+            Self::CryptoStatus(_) => "CryptoStatus",
+            Self::PqCrypto(_) => "PqCrypto",
+            Self::PqDevices { .. } => "PqDevices",
+            Self::PqEncrypted { .. } => "PqEncrypted",
+            Self::CryptoReview { .. } => "CryptoReview",
+            Self::CryptoError { .. } => "CryptoError",
+            Self::PreviewSpoilers { .. } => "PreviewSpoilers",
+            Self::CryptoAliases { .. } => "CryptoAliases",
+            Self::EncryptedMessage { .. } => "EncryptedMessage",
+            Self::LegacyStatus(_) => "LegacyStatus",
+            Self::LegacyReview { .. } => "LegacyReview",
+            Self::LegacyEncryptedMessage { .. } => "LegacyEncryptedMessage",
+            Self::Status { .. } => "Status",
+            Self::Roster(_) => "Roster",
+            Self::ContactAccessError(_) => "ContactAccessError",
+            Self::BlockingChanged(_) => "BlockingChanged",
+            Self::RoomBookmarks(_) => "RoomBookmarks",
+            Self::RoomPresence(_) => "RoomPresence",
+            Self::RoomRoster { .. } => "RoomRoster",
+            Self::RoomError(_) => "RoomError",
+            Self::Presence { .. } => "Presence",
+            Self::ContactStatus { .. } => "ContactStatus",
+            Self::AvatarChanged { .. } => "AvatarChanged",
+            Self::Typing { .. } => "Typing",
+            Self::Message { .. } => "Message",
+            Self::Sent { .. } => "Sent",
+            Self::Receipt { .. } => "Receipt",
+            Self::Failed { .. } => "Failed",
+            Self::ArchiveEntry { .. } => "ArchiveEntry",
+            Self::History { .. } => "History",
+            Self::Request(_) => "Request",
+            Self::RequestCancelled(_) => "RequestCancelled",
+            Self::RoomInvitation(_) => "RoomInvitation",
+            Self::RoomInvitationsAccepted(_) => "RoomInvitationsAccepted",
+        }
+    }
+}
 #[derive(Debug)]
 pub enum RoomPreparation {
     Send {
@@ -2068,6 +2114,17 @@ async fn send(client: &mut Client, root: Element) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backend_event_kind_name_is_readable_and_excludes_payload() {
+        let event = BackendEvent::History {
+            peer: "private@example.invalid".into(),
+            before: "secret-id".into(),
+            complete: false,
+            error: true,
+        };
+        assert_eq!(event.kind_name(), "History");
+    }
+
     #[test]
     fn typing_routes_live_direct_and_joined_room_senders() {
         let owner = "alice@example.invalid";

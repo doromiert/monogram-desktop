@@ -723,7 +723,7 @@ impl Ui {
                 let Ok((g, a, e)) = ui.event_rx.borrow().try_recv() else {
                     break;
                 };
-                let kind = std::mem::discriminant(&e);
+                let kind = e.kind_name();
                 let started = Instant::now();
                 ui.backend_event(g, &a, e);
                 if started.elapsed() >= Duration::from_millis(250) {
