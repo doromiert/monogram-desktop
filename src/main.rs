@@ -23,6 +23,7 @@ mod attachment_ui;
 mod audio_ui;
 mod avatar;
 mod avatar_ui;
+mod caps;
 mod blocking;
 mod blocking_ui;
 mod clipboard_upload;

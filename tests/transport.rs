@@ -17,6 +17,8 @@ mod avatar;
 mod avatar_ui;
 #[path = "../src/blocking.rs"]
 mod blocking;
+#[path = "../src/caps.rs"]
+mod caps;
 #[path = "../src/blocking_ui.rs"]
 mod blocking_ui;
 #[path = "../src/clipboard_upload.rs"]
