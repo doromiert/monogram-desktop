@@ -122,6 +122,21 @@ pub fn horizontal_strip(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 mod message_bubble_limit_imp {
     use super::*;
 
+    fn is_editing(widget: &gtk::Widget) -> bool {
+        if widget.has_css_class("message-editing") {
+            return true;
+        }
+        // A completed send animation leaves a transparent Target around the bubble.
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if is_editing(&widget) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn message_text_descendant(widget: &gtk::Widget) -> Option<super::MessageText> {
         if let Ok(found) = widget.clone().downcast::<super::MessageText>() {
             return Some(found);
@@ -205,9 +220,10 @@ mod message_bubble_limit_imp {
             let Some(child) = self.child.borrow().as_ref().cloned() else {
                 return (0, 0, -1, -1);
             };
+            let editing = is_editing(&child);
             if orientation == gtk::Orientation::Horizontal {
                 let (minimum, natural, _, _) = preferred_width(&child);
-                let (minimum, natural) = if child.has_css_class("message-editing") {
+                let (minimum, natural) = if editing {
                     (
                         minimum.max(self.editing_width.get()),
                         natural.max(self.editing_width.get()),
@@ -227,7 +243,7 @@ mod message_bubble_limit_imp {
                 natural.max(minimum).max(1)
             } else {
                 let cap = for_size.min(MESSAGE_MAX_WIDTH).max(1);
-                if child.has_css_class("message-editing") {
+                if editing {
                     self.editing_width.get().max(cap.min(natural.max(minimum))).max(1)
                 } else {
                     // Never narrower than the child's own minimum (for example an unbreakable link),
@@ -240,7 +256,7 @@ mod message_bubble_limit_imp {
             let (minimum,natural,base,natural_base)=child.measure(gtk::Orientation::Vertical, child_width);
             // With no width, an aspect-ratio child has no fixed minimum height.
             // GTK otherwise carries its wide natural height into narrow rows.
-            let minimum = if child.has_css_class("message-editing") {
+            let minimum = if editing {
                 minimum.max(self.editing_height.get())
             } else {
                 minimum
@@ -263,7 +279,7 @@ mod message_bubble_limit_imp {
             // The cap must not squeeze a child below its minimum width: an unbreakable link
             // would otherwise overflow its bubble. The row width is the only hard limit. A bubble
             // being edited keeps its previous size as a floor, then expands for larger text.
-            let child_width = if child.has_css_class("message-editing") {
+            let child_width = if is_editing(&child) {
                 editing_child_width(self.editing_width.get(), natural, minimum, cap, width)
             } else {
                 natural.min(cap).max(minimum).min(width).max(1)

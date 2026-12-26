@@ -1970,7 +1970,7 @@ impl Ui {
         };
         let editing_size = (bubble.width(), bubble.height());
         bubble
-            .parent()
+            .ancestor(MessageBubbleLimit::static_type())
             .and_downcast::<MessageBubbleLimit>()
             .map(|limit| limit.set_editing_size(editing_size.0, editing_size.1));
         clear(&bubble);bubble.add_css_class("message-editing");bubble.remove_css_class("emoji-only");
