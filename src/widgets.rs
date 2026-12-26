@@ -433,8 +433,12 @@ pub(crate) fn watch_url_width(label:&gtk::Label,update:impl Fn(&gtk::Label)+'sta
 }
 
 pub(crate) fn url_text_markup(value:&str,label:Option<&gtk::Label>)->String {
+    let fits = label.is_some_and(|label| {
+        label.width() > 0
+            && label.create_pango_layout(Some(value)).pixel_size().0 <= label.width()
+    });
     let split = label.is_some_and(|_| value.char_indices().any(|(_, ch)| matches!(ch, '/' | '&' | '?' | '-' | '=')));
-    if !split{return format!("<span segment=\"word\">{}</span>",glib::markup_escape_text(value));}
+    if !split || fits{return format!("<span segment=\"word\">{}</span>",glib::markup_escape_text(value));}
     let mut markup=String::new();let mut start=0;
     let run=|text:&str|format!("<span segment=\"word\">{}</span>",glib::markup_escape_text(text));
     for (at,ch) in value.char_indices().filter(|(_,ch)|matches!(ch,'/'|'&'|'?'|'-'|'=')) {
@@ -1067,6 +1071,7 @@ mod media_geometry_tests {
         for body in [&link,&raw] {assert!(body.width()<=body.layout().pixel_size().0+2,"wrapped URLs fit their painted edge: allocated {}, painted {}",body.width(),body.layout().pixel_size().0);}
         for body in [&link,&raw] {let text=body.text();for line in body.layout().lines_readonly().iter().skip(1) {let at=line.start_index() as usize;assert!(text[..at].ends_with(['/','&','?','-','='])||text[at..].starts_with(['/','&','?','-','=']),"URL break at {at} must use a URL separator");}}
         assert!(raw.text().starts_with("https://github.com/doromiert/monogram-desktop/pull/2?expanded-message-width=full-conversation-clamp&download=original&more=query"));
+        window.set_child(None::<&gtk::Widget>);
         window.close();
         let narrow=gtk::Window::builder().default_width(280).default_height(700).child(&clamp).build();
         narrow.present();settle();assert!(rows.width()<=280,"URL wrapping must not raise the window minimum: rows={}, window={}",rows.width(),narrow.width());
@@ -1075,9 +1080,18 @@ mod media_geometry_tests {
         assert_eq!(long_limit.height(),long_limit.measure(gtk::Orientation::Vertical,long_limit.width()).1,"height uses the final fitted width");
         assert!(link.layout().pixel_size().0<=link.width(),"oversized URL wraps within a narrow column");
         let prefix="A short introduction before this link: ";let source=format!("{prefix}https://github.com/doromiert/monogram-desktop/pull/2");
-        let preferred=wrap(&source,"message-text");let links=crate::link_previews::clickable_urls(&source,None);linkify_message_label(&preferred,&source,&links);
-        let layout=preferred.layout();let width=preferred.create_pango_layout(Some(&source[prefix.len()..])).pixel_size().0+10;layout.set_width(width*gtk::pango::SCALE);
+        let preferred=wrap(&source,"message-text");
+        preferred.set_width_chars(-1);
+        preferred.set_max_width_chars(-1);
+        let width=preferred.create_pango_layout(Some(&source[prefix.len()..])).pixel_size().0+10;
+        preferred.set_width_request(width);
+        let check=gtk::Window::builder().default_width(width+10).default_height(100).child(&preferred).build();
+        check.present();
+        settle();
+        let links=crate::link_previews::clickable_urls(&source,None);linkify_message_label(&preferred,&source,&links);
+        let layout=preferred.layout();
         assert_eq!(layout.line_readonly(1).unwrap().start_index(),prefix.len() as i32,"a URL that fits stays whole on its next line");
+        check.close();
         narrow.close();
     }
 
