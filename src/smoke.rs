@@ -1089,14 +1089,10 @@ pub fn run(ui: Rc<Ui>) {
                 ui.select_chat(&mira);
                 ui.window.set_default_size(1920, 1080);
                 ui.folder_bar.set_width_request(700);
-                ui.stories.set_width_request(700);
             }
             1 => {
                 layout(&ui);
-                for widget in [
-                    ui.folder_bar.clone().upcast::<gtk::Widget>(),
-                    ui.stories.clone().upcast(),
-                ] {
+                for widget in [ui.folder_bar.clone().upcast::<gtk::Widget>()] {
                     let mut parent = widget.parent();
                     while let Some(p) = parent {
                         if let Ok(strip) = p.clone().downcast::<gtk::ScrolledWindow>() {

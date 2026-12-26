@@ -9,6 +9,7 @@ use std::{
 use tokio_xmpp::{jid::Jid, minidom::Element};
 
 pub const NODE: &str = "urn:xmpp:pubsub-social-feed:stories:0";
+pub const NOTIFY: &str = "urn:xmpp:pubsub-social-feed:stories:0+notify";
 pub const SOCIAL: &str = "urn:xmpp:pubsub-social-feed:1";
 pub const ATOM: &str = "http://www.w3.org/2005/Atom";
 pub const LIFETIME: i64 = 86_400_000;

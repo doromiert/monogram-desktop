@@ -920,7 +920,7 @@ pub(crate) mod bubble_progressive_tests {
     }
 
     /// A local HTTPS server sending `bytes` at `rate` bytes a second. Returns its port.
-    fn throttled_server(bytes: Vec<u8>, rate: usize, ranges: bool) -> (u16, Vec<u8>) {
+    pub(crate) fn throttled_server(bytes: Vec<u8>, rate: usize, ranges: bool) -> (u16, Vec<u8>) {
         use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, ssl::{SslAcceptor, SslMethod}, x509::{X509, X509NameBuilder, extension::{BasicConstraints, SubjectAlternativeName}}};
         use std::io::{Read, Write};
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();

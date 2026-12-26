@@ -40,6 +40,9 @@ const TICK: Duration = Duration::from_millis(100);
 const MAX_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 const LOW_WATER_NS: u64 = 500_000_000;
 const HIGH_WATER_NS: u64 = 2_000_000_000;
+/// Stories favor early playback over a long reserve; a two-second reserve can hold a short
+/// story until its last media bytes arrive. Keep hysteresis so playback does not flap.
+const STORY_BUFFER_WINDOW_NS: (u64, u64) = (100_000_000, 500_000_000);
 const SEEK_DEBOUNCE: Duration = Duration::from_millis(150);
 const RESTART_LIMIT: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(10);
@@ -514,6 +517,8 @@ pub struct ProgressivePlayer {
     /// What the user asked for.
     want_play: Cell<bool>,
     buffering: Cell<bool>,
+    /// Low/high decoded-data watermarks, in nanoseconds.
+    buffer_window_ns: Cell<(u64, u64)>,
     /// Held paused while the verified player seeks.
     frozen: Cell<bool>,
     duration_ms: Cell<u64>,
@@ -566,6 +571,7 @@ impl ProgressivePlayer {
             controls: Controls::new(),
             want_play: Cell::new(true),
             buffering: Cell::new(true),
+            buffer_window_ns: Cell::new((LOW_WATER_NS, HIGH_WATER_NS)),
             frozen: Cell::new(false),
             duration_ms: Cell::new(0),
             playable_ms: Cell::new(0),
@@ -635,7 +641,7 @@ impl ProgressivePlayer {
     fn playable_ms(&self) -> u64 {
         self.playable_ms.get()
     }
-    fn duration_ms(&self) -> u64 {
+    pub(crate) fn duration_ms(&self) -> u64 {
         self.duration_ms.get()
     }
     /// Play was asked for (and the end not reached).
@@ -643,23 +649,23 @@ impl ProgressivePlayer {
         self.want_play.get()
     }
     /// Waiting for data, or for the first frame.
-    fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         self.buffering.get() && (self.want_play.get() || self.seek_target.get().is_some()) || self.header().is_none()
     }
     /// Everything that was there was played to the end.
-    fn at_end(&self) -> bool {
+    pub(crate) fn at_end(&self) -> bool {
         self.session.borrow().as_ref().is_some_and(|session| session.eos)
     }
     /// The download is complete and everything was played.
     fn finished(&self) -> bool {
         self.complete.get() && self.session.borrow().as_ref().is_some_and(|session| session.eos)
     }
-    fn pause(&self) {
+    pub(crate) fn pause(&self) {
         self.want_play.set(false);
         self.apply_state();
         self.refresh();
     }
-    fn resume(&self) {
+    pub(crate) fn resume(&self) {
         self.want_play.set(true);
         self.apply_state();
         self.refresh();
@@ -827,6 +833,7 @@ impl ProgressivePlayer {
 
     /// Every 100 ms: drain the reader's events, announce new bytes, buffer, and watch for stalls.
     fn tick(self: &Rc<Self>) {
+        let (low_water_ns, high_water_ns) = self.buffer_window_ns.get();
         if self.fallback.get().is_some() {
             return;
         }
@@ -876,7 +883,7 @@ impl ProgressivePlayer {
                     Event::Playable(ms) => self.playable_ms.set(self.playable_ms.get().max(ms)),
                     Event::Waiting(offset) => {
                         session.waiting = Some((offset, now, session.pushed()));
-                        if session.queued_ns() < HIGH_WATER_NS {
+                        if session.queued_ns() < high_water_ns {
                             self.buffering.set(true);
                         }
                     }
@@ -945,20 +952,20 @@ impl ProgressivePlayer {
                     let _ = output.pipeline.set_state(gst::State::Paused);
                 }
             }
-            // Buffering: pause below 0.5 s, resume at 2 s, a full queue, or the end of the data.
+            // Buffering: use this surface's low/high watermarks, a full queue, or the end.
             if session.output.is_some() && !session.eos {
                 let queued = session.queued_ns();
                 let finished = session.ended || session.done_sent || self.complete.get();
-                if !self.buffering.get() && queued < LOW_WATER_NS && !finished {
+                if !self.buffering.get() && queued < low_water_ns && !finished {
                     self.buffering.set(true);
-                } else if self.buffering.get() && (queued >= HIGH_WATER_NS || session.queue_full() || finished) && self.seek_target.get().is_none() {
+                } else if self.buffering.get() && (queued >= high_water_ns || session.queue_full() || finished) && self.seek_target.get().is_none() {
                     self.buffering.set(false);
                 }
                 // Behind the clock with the bytes there: the helper cannot decode fast enough.
                 let starved = self.buffering.get() && self.want_play.get() && session.played && session.waiting.is_none() && !finished;
                 if starved {
                     self.behind.set(self.behind.get() + elapsed);
-                } else if !self.buffering.get() && queued >= HIGH_WATER_NS {
+                } else if !self.buffering.get() && queued >= high_water_ns {
                     self.behind.set(self.behind.get().saturating_sub(elapsed));
                 }
                 if self.behind.get() > BEHIND {
@@ -2029,6 +2036,29 @@ impl Slot {
 }
 
 impl Viewer {
+    /// Stories start automatically and use their own pause/hold controls.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn autoplay(&self, ui: &Rc<Ui>, account: &str, id: &str, file: &Attachment, root: &gtk::Overlay, picture: &gtk::Picture, status: &gtk::Label) {
+        self.offer(ui, account, id, file, root, picture, status);
+        let offered = self.slot.0.borrow().viewer.offer.is_some();
+        if offered {
+            press(&Rc::downgrade(&self.slot.0), self.token, &Rc::downgrade(ui), account, id, file);
+        }
+        let mut state = self.slot.0.borrow_mut();
+        if let Some(player) = state.viewer_player() {
+            player.buffer_window_ns.set(STORY_BUFFER_WINDOW_NS);
+            player.controls().set_visible(false);
+        }
+        if let Some(keys) = state.viewer.keys.take() {
+            root.remove_controller(&keys);
+        }
+    }
+
+    pub(crate) fn player(&self) -> Option<Rc<ProgressivePlayer>> {
+        let state = self.slot.0.borrow();
+        (state.viewer.token == self.token).then(|| state.viewer_player()).flatten()
+    }
+
     /// The slot's state, claimed for this viewer: what an earlier viewer left is let go first.
     fn state(&self) -> std::cell::RefMut<'_, SlotState> {
         let mut state = self.slot.0.borrow_mut();

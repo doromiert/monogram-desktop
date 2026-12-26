@@ -52,12 +52,13 @@ pub struct Ui {
     pub store: Store,
     pub folder_bar: FolderBar,
     pub chat_stack: gtk::Stack,
-    pub stories: gtk::Box,
-    /// Avatars of whoever has a story, shown in the sidebar title once the story strip scrolls away.
-    pub story_peek: gtk::Box,
-    pub sidebar_titles: gtk::Stack,
+    pub stories: adw::WrapBox,
+    pub(crate) story_strip: gtk::Box,
+    pub(crate) story_peek: gtk::Box,
+    pub(crate) sidebar_titles: gtk::Stack,
+    pub(crate) stories_dialog: RefCell<Option<adw::Dialog>>,
+    pub(crate) stories_expiry: RefCell<Option<glib::SourceId>>,
     pub sidebar_scroll: gtk::ScrolledWindow,
-    pub story_reveal: RefCell<Option<adw::TimedAnimation>>,
     pub title: gtk::Button,
     pub titles: gtk::Stack,
     pub section_title: gtk::Label,
@@ -367,17 +368,22 @@ impl Ui {
                 .vhomogeneous(false)
                 .hhomogeneous(true)
                 .build(),
-            stories: bx(false, 8),
+            stories: adw::WrapBox::builder()
+                .child_spacing(12).line_spacing(18)
+                .line_homogeneous(true).natural_line_length(480)
+                .valign(gtk::Align::Start).build(),
+            story_strip: bx(false, 8),
             story_peek: bx(false, 2),
             sidebar_titles: gtk::Stack::builder()
                 .transition_type(gtk::StackTransitionType::Crossfade)
                 .transition_duration(150)
                 .build(),
+            stories_dialog: RefCell::new(None),
+            stories_expiry: RefCell::new(None),
             sidebar_scroll: gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .vexpand(true)
                 .build(),
-            story_reveal: RefCell::new(None),
             title: gtk::Button::new(),
             titles: gtk::Stack::new(),
             section_title: label("", "heading"),
@@ -1440,10 +1446,10 @@ impl Ui {
         let folders = horizontal_strip(&self.folder_bar);
         content.append(&folders);
         let body = bx(true, 0);
-        margins(&self.stories, 12);
-        self.stories.set_margin_top(8);
-        self.stories.set_margin_bottom(8);
-        body.append(&horizontal_strip(&self.stories));
+        crate::widgets::margins(&self.story_strip, 12);
+        self.story_strip.set_margin_top(8);
+        self.story_strip.set_margin_bottom(8);
+        body.append(&horizontal_strip(&self.story_strip));
         body.append(&self.chat_stack);
         self.sidebar_scroll.set_child(Some(&body));
         content.append(&self.sidebar_scroll);
@@ -1457,18 +1463,9 @@ impl Ui {
         let weak = Rc::downgrade(self);
         self.sidebar_scroll
             .vadjustment()
-            .connect_value_changed(move |a| {
+            .connect_value_changed(move |_| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.sidebar_titles.set_visible_child_name(
-                        if ui.stories.is_visible()
-                            && a.value() >= 80.
-                            && ui.story_peek.first_child().is_some()
-                        {
-                            "stories"
-                        } else {
-                            "title"
-                        },
-                    );
+                    ui.update_story_header();
                 }
             });
         view.set_content(Some(&content));
@@ -2431,8 +2428,8 @@ impl Ui {
         self.section_title.set_text(title);
     }
     fn search_mode(self: &Rc<Self>, active: bool) {
-        self.stories
-            .set_visible(!active && self.state.borrow().account.is_empty());
+        self.story_strip.set_visible(!active);
+        self.update_story_header();
         let in_group = {
             let state = self.state.borrow();
             state.chats.iter().any(|c| c.id == state.active && c.group)
@@ -2958,7 +2955,7 @@ impl Ui {
     pub fn update_mode(&self) {
         let live = !self.state.borrow().account.is_empty();
         self.update_history_spinner();
-        self.stories.set_visible(true);
+        self.story_strip.set_visible(!self.search_toggle.is_active());
         for name in [
             "wallet",
             "spaces",

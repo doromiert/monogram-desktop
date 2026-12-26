@@ -13,6 +13,14 @@ struct Pending {
     caption: String,
     entry: Option<crate::stories::Entry>,
 }
+
+pub(crate) fn is_active(story: &Story, now: i64) -> bool {
+    story.url.is_empty() || now.saturating_sub(story.published) < crate::stories::LIFETIME
+}
+
+fn owner_key(story: &Story) -> &str {
+    if story.jid.is_empty() { &story.owner } else { &story.jid }
+}
 fn preview(
     path: &std::path::Path,
     cancel: &gio::Cancellable,
@@ -56,10 +64,9 @@ mod native_tests {
         assert!(ready(), "story UI did not settle");
     }
     fn button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
-        if let Some(button) = root.downcast_ref::<gtk::Button>() {
-            if button.label().as_deref() == Some(label) {
-                return Some(button.clone());
-            }
+        if let Some(button) = root.downcast_ref::<gtk::Button>()
+            && button.label().as_deref() == Some(label) {
+            return Some(button.clone());
         }
         let mut child = root.first_child();
         while let Some(w) = child {
@@ -70,6 +77,320 @@ mod native_tests {
         }
         None
     }
+
+    fn tooltip_button(root: &gtk::Widget, tooltip: &str) -> Option<gtk::Button> {
+        if let Some(button) = root.downcast_ref::<gtk::Button>()
+            && button.tooltip_text().as_deref() == Some(tooltip) {
+            return Some(button.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Some(found) = tooltip_button(&widget, tooltip) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus"]
+    fn stories_menu_keeps_posting_available_after_the_last_story_expires() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoriesHubFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let owner = "stories-hub@example.invalid";
+        ui.state.borrow_mut().account = owner.into();
+        ui.state.borrow_mut().stories = vec![Story {
+            owner: "You".into(), jid: owner.into(), id: "expired".into(), own: true,
+            url: "https://example.invalid/expired.png".into(), mime: "image/png".into(),
+            published: chrono::Utc::now().timestamp_millis()-crate::stories::LIFETIME-1,
+            ..Default::default()
+        }];
+        ui.refresh_stories();
+        assert!(
+            ui.story_strip.is_ancestor(&ui.sidebar_scroll),
+            "live story tiles should be visible in the main sidebar"
+        );
+        let sidebar_add = tooltip_button(ui.story_strip.upcast_ref(), "Add Story").unwrap();
+        assert!(
+            sidebar_add.child().unwrap().is::<crate::components::StoryAvatar>(),
+            "the compact sidebar uses the previous own-avatar/add-badge tile, not the hub's plus circle"
+        );
+        ui.search_toggle.set_active(true);
+        ui.window.present();
+        gtk::prelude::WidgetExt::activate_action(&ui.window, "win.stories", None).unwrap();
+        let dialog = ui.dialogs.borrow().iter().find(|dialog|dialog.title()=="Stories").cloned()
+            .expect("the Stories menu must open a hub even when no active stories remain");
+        let add = tooltip_button(dialog.upcast_ref(), "Add Story")
+            .expect("the empty own-story tile always offers posting");
+        assert!(add.is_sensitive());
+        assert!(
+            ui.story_strip.is_ancestor(&ui.sidebar_scroll),
+            "opening the Stories hub must not remove the sidebar story strip"
+        );
+        assert!(
+            !ui.stories.is_ancestor(&ui.sidebar_scroll),
+            "the separate hub grid stays outside the sidebar"
+        );
+        let pending = Pending {
+            id: "recoverable".into(),
+            draft: crate::model::UploadDraft {
+                uri: "file:///missing-story.png".into(), name: "story.png".into(),
+                error: None, sticker: false, voice: false, local_sticker: None,
+            },
+            caption: "Recover this draft".into(), entry: None,
+        };
+        ui.store.set_pref(&format!("story-pending:{owner}"), &serde_json::to_string(&pending).unwrap()).unwrap();
+        add.emit_clicked();
+        wait(||ui.dialogs.borrow().iter().any(|dialog|dialog.title()=="New Story"));
+        assert!(ui.active_story.borrow().is_none(), "an expired own story must not open instead");
+        let dialogs = ui.dialogs.borrow().clone();
+        for dialog in dialogs { dialog.force_close(); }
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus"]
+    fn stories_hub_expires_contacts_keeps_the_own_tile_and_reopens() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoriesExpiryFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.state.borrow_mut().account = "expiry@example.invalid".into();
+        ui.state.borrow_mut().stories = vec![Story {
+            owner: "Rabbit Disabler 8000".into(), jid: "friend@example.invalid".into(),
+            id: "expires-soon".into(), url: "https://example.invalid/story.png".into(),
+            mime: "image/png".into(),
+            published: chrono::Utc::now().timestamp_millis()-crate::stories::LIFETIME+1200,
+            ..Default::default()
+        }];
+        ui.window.present();
+        ui.show_stories();
+        let dialog = ui.stories_dialog.borrow().as_ref().unwrap().clone();
+        let first = ui.stories.first_child().unwrap();
+        assert!(first.next_sibling().is_some(), "the active contact has a tile");
+        wait(||ui.stories.first_child().unwrap().next_sibling().is_none());
+        assert!(tooltip_button(dialog.upcast_ref(), "Add Story").is_some(), "expiry leaves posting available");
+        let history = tooltip_button(dialog.upcast_ref(), "Story History").unwrap();
+        history.emit_clicked();
+        wait(||ui.dialogs.borrow().iter().any(|dialog|dialog.title()=="Story History"));
+        let dialogs = ui.dialogs.borrow().clone();
+        for dialog in dialogs { dialog.force_close(); }
+        ui.show_stories();
+        let reopened = ui.stories_dialog.borrow().as_ref().unwrap().clone();
+        assert_ne!(dialog, reopened);
+        assert!(ui.stories.parent().is_some(), "the grid reattaches to the reopened dialog");
+        reopened.force_close();
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus"]
+    fn stories_hub_own_avatar_views_and_its_badge_posts_separately() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoriesBadgeFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let owner = "own-stories@example.invalid";
+        ui.state.borrow_mut().account = owner.into();
+        ui.state.borrow_mut().stories = vec![
+            Story { owner: "You".into(), jid: owner.into(), id: "own".into(), own: true, asset: "avatar.png".into(), ..Default::default() },
+            Story { owner: "Contact (You)\u{202e}".into(), jid: "friend@example.invalid".into(), id: "contact".into(), asset: "avatar.png".into(), ..Default::default() },
+        ];
+        let pending = Pending {
+            id: "add-another".into(),
+            draft: crate::model::UploadDraft {
+                uri: "file:///missing-story.png".into(), name: "story.png".into(),
+                error: None, sticker: false, voice: false, local_sticker: None,
+            },
+            caption: String::new(), entry: None,
+        };
+        ui.store.set_pref(&format!("story-pending:{owner}"), &serde_json::to_string(&pending).unwrap()).unwrap();
+        ui.window.present();
+        ui.show_stories();
+        let dialog = ui.stories_dialog.borrow().as_ref().unwrap().clone();
+        let view = tooltip_button(dialog.upcast_ref(), "View Your Story").unwrap();
+        let add = tooltip_button(dialog.upcast_ref(), "Add Story").unwrap();
+        assert_ne!(view, add);
+        assert!(!add.is_ancestor(&view), "the add button is not nested inside the view button");
+        assert!(tooltip_button(dialog.upcast_ref(), "View Contact [You]").is_some(), "remote captions are sanitized");
+        view.emit_clicked();
+        wait(||ui.stories_dialog.borrow().is_none());
+        assert!(ui.active_story.borrow().is_some(), "avatar opens the existing story");
+        ui.active_story.borrow().as_ref().unwrap().pause.set_active(true);
+        let viewer = ui.active_story.borrow().clone().unwrap();
+        viewer.close();
+        wait(||ui.active_story.borrow().is_none());
+        ui.show_stories();
+        let dialog = ui.stories_dialog.borrow().as_ref().unwrap().clone();
+        tooltip_button(dialog.upcast_ref(), "Add Story").unwrap().emit_clicked();
+        wait(||ui.dialogs.borrow().iter().any(|dialog|dialog.title()=="New Story"));
+        assert!(ui.active_story.borrow().is_none(), "the badge adds instead of opening the old story");
+        let dialogs = ui.dialogs.borrow().clone();
+        for dialog in dialogs { dialog.force_close(); }
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus"]
+    fn story_notification_fetches_all_items_for_only_the_publisher() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoriesNotificationFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let owner = "alice@example.invalid";
+        let peer = "bob@example.invalid";
+        ui.store.save_account(&crate::model::Account {
+            jid: owner.into(),
+            host: String::new(),
+            port: 5222,
+            direct_tls: false,
+        }).unwrap();
+        ui.activate_state(crate::model::State::live(owner, vec![]));
+        ui.online.set(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ui.session.replace(Some(crate::protocol::Session::fixture_channel(tx)));
+        ui.refresh_live_stories(Some(peer.into()));
+        let mut reply = None;
+        wait(|| {
+            while let Ok(command) = rx.try_recv() {
+                if let Command::StoriesFetch { peer: requested, reply: sender } = command {
+                    assert_eq!(requested, peer);
+                    reply = Some(sender);
+                    return true;
+                }
+            }
+            false
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        reply.unwrap().send(Ok(vec![
+            crate::stories::Entry {
+                id: "first".into(), owner: peer.into(),
+                url: "https://cdn.example/first.jpg".into(), mime: "image/jpeg".into(),
+                caption: "First".into(), published: now - 1000,
+            },
+            crate::stories::Entry {
+                id: "second".into(), owner: peer.into(),
+                url: "https://cdn.example/second.jpg".into(), mime: "image/jpeg".into(),
+                caption: "Second".into(), published: now,
+            },
+        ])).unwrap();
+        wait(|| ui.store.stories_cache(owner, chrono::Utc::now().timestamp_millis())
+            .unwrap().iter().filter(|entry| entry.owner == peer).count() == 2);
+        assert_eq!(ui.state.borrow().stories.iter().filter(|story| story.jid == peer).count(), 2);
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus"]
+    fn stories_hub_wraps_at_narrow_widths_and_large_text() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoriesLayoutFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let owner = "layout@example.invalid";
+        let css = gtk::CssProvider::new();
+        css.load_from_path(crate::widgets::asset("style.css"));
+        gtk::style_context_add_provider_for_display(&gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        ui.state.borrow_mut().account = owner.into();
+        let mut stories = Vec::new();
+        for (jid, name) in [(owner, "You"), ("one@example.invalid", "Rabbit Disabler 8000"), ("two@example.invalid", "Очень длинное имя пользователя")] {
+            for index in 0..3 {
+                stories.push(Story {
+                    owner: name.into(), jid: jid.into(), id: format!("{jid}-{index}"),
+                    asset: "avatar.png".into(), seen: index==0, own: jid==owner,
+                    ..Default::default()
+                });
+            }
+        }
+        ui.state.borrow_mut().stories = stories;
+        ui.window.set_default_size(800, 600);
+        ui.window.present();
+        ui.show_stories();
+        let dialog = ui.stories_dialog.borrow().as_ref().unwrap().clone();
+        wait(||ui.stories.width()>0);
+        assert!(ui.story_strip.first_child().is_some(), "stories remain visible above the sidebar chat list");
+        assert_eq!(ui.story_peek.observe_children().n_items(), 3, "the scrolled-header peek contains active story avatars");
+        let sidebar_avatar = tooltip_button(ui.story_strip.upcast_ref(), "View Your Story")
+            .unwrap().child().unwrap();
+        fn avatar_size(root: &gtk::Widget) -> Option<i32> {
+            if let Some(avatar) = root.downcast_ref::<adw::Avatar>() {
+                return Some(avatar.size());
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if let Some(size) = avatar_size(&widget) { return Some(size); }
+            }
+            None
+        }
+        assert_eq!(avatar_size(&sidebar_avatar), Some(44), "keep the previous sidebar avatar size");
+        assert_eq!(ui.story_strip.first_child().unwrap().width_request(), -1,
+            "sidebar tiles must not inherit the hub's fixed 112px width");
+        let avatar = tooltip_button(dialog.upcast_ref(), "View Your Story").unwrap().child().unwrap();
+        let overlay = avatar.first_child().unwrap();
+        let mut child = overlay.first_child();
+        let mut ring = None;
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if widget.is::<gtk::DrawingArea>() { ring = Some(widget); break; }
+        }
+        let ring = ring.unwrap();
+        assert!(ring.is_visible() && ring.width()>=64 && ring.height()>=64,
+            "segmented rings must be allocated around the avatar: {}×{}", ring.width(), ring.height());
+        // Optional captures are real widget snapshots, not a mock-up.
+        if let Some(directory) = std::env::var_os("MONOGRAM_STORIES_SCREENSHOT_DIR") {
+            let directory = std::path::PathBuf::from(directory);
+            let manager = adw::StyleManager::default();
+            let old = manager.color_scheme();
+            for (name, scheme) in [("light", adw::ColorScheme::ForceLight), ("dark", adw::ColorScheme::ForceDark)] {
+                manager.set_color_scheme(scheme);
+                let until = std::time::Instant::now()+std::time::Duration::from_millis(300);
+                wait(|| {
+                    glib::MainContext::default().iteration(false);
+                    std::time::Instant::now()>=until
+                });
+                let content = dialog.clone().upcast::<gtk::Widget>();
+                wait(|| {
+                    let snapshot = gtk::Snapshot::new();
+                    gtk::WidgetPaintable::new(Some(&content)).snapshot(&snapshot, content.width() as f64, content.height() as f64);
+                    snapshot.to_node().is_some()
+                });
+                crate::native_input::capture(&content, directory.join(format!("stories-hub-{name}.png")));
+            }
+            manager.set_color_scheme(old);
+        }
+        let settings = gtk::Settings::default().unwrap();
+        let old_font = settings.property::<String>("gtk-font-name");
+        settings.set_property("gtk-font-name", "Sans 22");
+        dialog.set_content_width(320);
+        wait(|| {
+            let first = ui.stories.first_child().unwrap();
+            let last = ui.stories.last_child().unwrap();
+            first.compute_bounds(&ui.stories).zip(last.compute_bounds(&ui.stories))
+                .is_some_and(|(first,last)|last.y()>first.y())
+        });
+        let mut tile = ui.stories.first_child();
+        while let Some(widget) = tile {
+            let bounds = widget.compute_bounds(&ui.stories).unwrap();
+            assert!(bounds.x()>=0. && bounds.x()+bounds.width()<=ui.stories.width() as f32+1.,
+                "large text wraps tiles instead of clipping them horizontally");
+            tile = widget.next_sibling();
+        }
+        settings.set_property("gtk-font-name", old_font);
+        gtk::style_context_remove_provider_for_display(&gtk::gdk::Display::default().unwrap(), &css);
+        dialog.force_close();
+        ui.window.close();
+    }
+
     #[test]
     #[ignore = "requires private GTK display and D-Bus"]
     fn prepared_story_posts_without_external_io_and_close_cancels_pending_publication() {
@@ -178,6 +499,215 @@ mod native_tests {
     }
 }
 impl Ui {
+    pub(crate) fn update_story_header(&self) {
+        self.sidebar_titles.set_visible_child_name(
+            if self.story_strip.is_visible()
+                && self.sidebar_scroll.vadjustment().value() >= 80.
+                && self.story_peek.first_child().is_some()
+            {
+                "stories"
+            } else {
+                "title"
+            },
+        );
+    }
+
+    pub fn show_stories(self: &Rc<Self>) {
+        let existing = self.stories_dialog.borrow().clone();
+        if let Some(dialog) = existing {
+            dialog.present(Some(&self.window));
+            return;
+        }
+        self.refresh_stories();
+        crate::widgets::margins(&self.stories, 24);
+        let scroller = crate::widgets::scroll(&self.stories);
+        scroller.set_vexpand(true);
+        let (dialog, header) = self.dialog("Stories", &scroller, 520, 400);
+        let history = crate::widgets::icon_button("document-open-recent-symbolic", "Story History");
+        history.update_property(&[gtk::accessible::Property::Label("Story History")]);
+        header.pack_end(&history);
+        let weak = Rc::downgrade(self);
+        history.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.dismiss_stories();
+                ui.show_story_history();
+            }
+        });
+        self.stories_dialog.replace(Some(dialog.clone()));
+        let weak = Rc::downgrade(self);
+        dialog.connect_closed(move |dialog| {
+            // Release the reusable grid before a later invocation creates another dialog.
+            scroller.set_child(None::<&gtk::Widget>);
+            if let Some(ui) = weak.upgrade()
+                && ui.stories_dialog.borrow().as_ref() == Some(dialog) {
+                ui.stories_dialog.borrow_mut().take();
+            }
+        });
+        if let Some(tile) = self.stories.first_child() {
+            tile.child_focus(gtk::DirectionType::TabForward);
+        }
+    }
+
+    fn dismiss_stories(&self) {
+        let dialog = self.stories_dialog.borrow().clone();
+        if let Some(dialog) = dialog { dialog.close(); }
+    }
+
+    fn story_tile(self: &Rc<Self>, key: &str, own_key: &str, active: &[Story], compact: bool) -> gtk::Box {
+        use crate::widgets::{bx, label};
+        let own = key == own_key;
+        let stories: Vec<_> = active
+            .iter()
+            .filter(|story| owner_key(story) == key)
+            .collect();
+        let name = if own {
+            "Your Story".to_owned()
+        } else {
+            crate::text_safety::display_nick(stories[0].owner.as_str(), false)
+        };
+        let content = bx(true, if compact { 4 } else { 6 });
+        if !compact { content.set_width_request(112); }
+        let button = gtk::Button::new();
+        button.add_css_class("story-button");
+        button.set_halign(gtk::Align::Center);
+        let add_only = own && stories.is_empty();
+        let tooltip = if add_only { "Add Story".to_owned() } else { format!("View {name}") };
+        let unseen = stories.iter().filter(|story| !story.seen).count();
+        let description = if add_only {
+            tooltip.clone()
+        } else {
+            format!("{tooltip}: {} stories, {unseen} unseen", stories.len())
+        };
+        button.set_tooltip_text(Some(&tooltip));
+        button.update_property(&[gtk::accessible::Property::Label(&description)]);
+        if add_only && !compact {
+            let plus = gtk::Image::from_icon_name("list-add-symbolic");
+            plus.set_pixel_size(32);
+            button.set_child(Some(&plus));
+            button.set_size_request(88, 88);
+            button.add_css_class("story-empty");
+        } else {
+            let who = crate::model::Chat {
+                name: if own { "You".into() } else { name.clone() },
+                jid: if self.state.borrow().account.is_empty() { String::new() } else { key.into() },
+                color: "blue".into(),
+                ..Default::default()
+            };
+            let icon = crate::components::StoryAvatar::new(&self.chat_avatar(&who, if compact { 44 } else { 64 }));
+            if compact {
+                icon.set_unseen(stories.iter().any(|story| !story.seen));
+                if own {
+                    icon.set_add_badge(true);
+                    self.context_actions(&button, vec![
+                        ("Add Story…".into(), "story-new".into()),
+                        ("Story History".into(), "story-history".into()),
+                    ]);
+                }
+            } else {
+                icon.set_segments(&stories.iter().map(|story| !story.seen).collect::<Vec<_>>());
+            }
+            button.set_child(Some(&icon));
+        }
+        let weak = Rc::downgrade(self);
+        let key = key.to_owned();
+        button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.dismiss_stories();
+                if add_only { ui.new_story(); } else { ui.open_story(&key); }
+            }
+        });
+        if own && !add_only && !compact {
+            // Sibling buttons, not a button nested in the avatar's view button.
+            let overlay = gtk::Overlay::builder()
+                .child(&button)
+                .halign(gtk::Align::Center)
+                .build();
+            let add = crate::widgets::icon_button("list-add-symbolic", "Add Story");
+            add.remove_css_class("flat");
+            add.add_css_class("circular");
+            add.add_css_class("suggested-action");
+            add.set_halign(gtk::Align::End);
+            add.set_valign(gtk::Align::End);
+            add.update_property(&[gtk::accessible::Property::Label("Add Story")]);
+            let weak = Rc::downgrade(self);
+            add.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.dismiss_stories();
+                    ui.new_story();
+                }
+            });
+            overlay.add_overlay(&add);
+            content.append(&overlay);
+        } else {
+            content.append(&button);
+        }
+        let caption_name = if compact && own {
+            if stories.is_empty() { "You" } else { "My Story" }
+        } else {
+            &name
+        };
+        let caption = label(caption_name, "caption");
+        caption.set_max_width_chars(if compact { 8 } else { 12 });
+        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption.set_tooltip_text(Some(&name));
+        content.append(&caption);
+        content
+    }
+
+    pub fn refresh_stories(self: &Rc<Self>) {
+        if let Some(timer) = self.stories_expiry.borrow_mut().take() { timer.remove(); }
+        self.stories.remove_all();
+        crate::widgets::clear(&self.story_strip);
+        crate::widgets::clear(&self.story_peek);
+        let now = chrono::Utc::now().timestamp_millis();
+        let account = self.state.borrow().account.clone();
+        let own_key = if account.is_empty() { "You" } else { &account };
+        let active: Vec<_> = self.state.borrow().stories.iter()
+            .filter(|story|is_active(story, now)).cloned().collect();
+        let mut owners = vec![own_key.to_owned()];
+        for story in &active {
+            if !owners.iter().any(|key|key==owner_key(story)) {
+                owners.push(owner_key(story).to_owned());
+            }
+        }
+        for key in &owners {
+            self.stories.append(&self.story_tile(key, own_key, &active, false));
+            self.story_strip.append(&self.story_tile(key, own_key, &active, true));
+        }
+        for key in owners.iter().filter(|key| active.iter().any(|story| owner_key(story) == key.as_str())).take(3) {
+            let story = active.iter().find(|story| owner_key(story) == key).unwrap();
+            let own = key == own_key;
+            let who = crate::model::Chat {
+                name: if own { "You".into() } else { story.owner.clone() },
+                jid: if account.is_empty() { String::new() } else { key.clone() },
+                color: "blue".into(),
+                ..Default::default()
+            };
+            let icon = crate::components::StoryAvatar::new(&self.chat_avatar(&who, 22));
+            let unseen: Vec<_> = active
+                .iter()
+                .filter(|entry| owner_key(entry) == key)
+                .map(|entry| !entry.seen)
+                .collect();
+            icon.set_segments(&unseen);
+            self.story_peek.append(&icon);
+        }
+        self.update_story_header();
+        // Expiry must update an already-open hub without waiting for another server event.
+        if let Some(deadline) = active.iter().filter(|story|!story.url.is_empty())
+            .map(|story|story.published.saturating_add(crate::stories::LIFETIME)).min()
+        {
+            let weak = Rc::downgrade(self);
+            let timer = glib::timeout_add_local_once(std::time::Duration::from_millis(deadline.saturating_sub(now).max(1) as u64), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.stories_expiry.borrow_mut().take();
+                    ui.refresh_stories();
+                }
+            });
+            self.stories_expiry.replace(Some(timer));
+        }
+    }
+
     pub(crate) fn edit_story_caption(self: &Rc<Self>, story: Story) {
         if !story.own || story.id.is_empty() {
             return;

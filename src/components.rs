@@ -496,6 +496,15 @@ impl ChatRow {
 // StoryAvatar
 // ---------------------------------------------------------------------------------------------
 
+/// Cap only the visual ring. Each segment represents a contiguous group, so an unseen story
+/// beyond the first 64 still makes its corresponding segment unread.
+fn story_ring_segments(unseen: &[bool]) -> Vec<bool> {
+    let count = unseen.len().min(64);
+    (0..count).map(|i| {
+        unseen[i*unseen.len()/count..(i+1)*unseen.len()/count].iter().any(|value|*value)
+    }).collect()
+}
+
 mod story_imp {
     use super::*;
     use std::cell::Cell;
@@ -512,6 +521,8 @@ mod story_imp {
         pub overlay: gtk::Overlay,
         pub badge: std::cell::OnceCell<gtk::Image>,
         pub avatar: std::cell::RefCell<Option<adw::Avatar>>,
+        pub segments: std::cell::RefCell<Vec<bool>>,
+        pub ring: std::cell::OnceCell<gtk::DrawingArea>,
     }
 
     #[glib::object_subclass]
@@ -525,6 +536,36 @@ mod story_imp {
     impl ObjectImpl for StoryAvatar {
         fn constructed(&self) {
             self.parent_constructed();
+            // The story tile can be as wide as its caption; keep the ring and
+            // add badge together at the avatar's natural, square size.
+            self.overlay.set_halign(gtk::Align::Center);
+            self.overlay.set_valign(gtk::Align::Center);
+            let ring = gtk::DrawingArea::new();
+            ring.set_can_target(false);
+            ring.set_visible(false);
+            ring.add_css_class("story-ring");
+            let weak = self.obj().downgrade();
+            ring.set_draw_func(move |area, context, width, height| {
+                let Some(story) = weak.upgrade() else { return };
+                let segments = story.imp().segments.borrow();
+                if segments.is_empty() { return; }
+                let radius = f64::from(width.min(height))/2.-2.;
+                if radius <= 0. { return; }
+                let step = std::f64::consts::TAU/segments.len() as f64;
+                let gap = if segments.len()==1 { 0. } else { (step*0.35).min(0.12) };
+                context.set_line_width(2.);
+                context.set_line_cap(if segments.len()>16 { gtk::cairo::LineCap::Butt } else { gtk::cairo::LineCap::Round });
+                for (i, unseen) in segments.iter().enumerate() {
+                    let color = if *unseen { area.color() } else { story.color() };
+                    context.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(),
+                        f64::from(color.alpha())*if *unseen { 1. } else { 0.4 });
+                    let start = -std::f64::consts::FRAC_PI_2+i as f64*step+gap/2.;
+                    context.arc(f64::from(width)/2., f64::from(height)/2., radius, start, start+step-gap);
+                    let _ = context.stroke();
+                }
+            });
+            self.overlay.add_overlay(&ring);
+            let _ = self.ring.set(ring);
             let badge = gtk::Image::from_icon_name("list-add-symbolic");
             badge.set_pixel_size(12);
             // Keep the circle's existing diameter, with breathing room around the plus.
@@ -576,6 +617,20 @@ impl StoryAvatar {
         imp.avatar.replace(Some(avatar.clone()));
         imp.style(avatar);
         this
+    }
+
+    /// One dash per active story, aggregating groups only when there are more than 64.
+    pub fn set_segments(&self, unseen: &[bool]) {
+        let imp = self.imp();
+        imp.segments.replace(story_ring_segments(unseen));
+        if let Some(avatar) = imp.avatar.borrow().as_ref() {
+            avatar.add_css_class("story-segmented");
+            crate::widgets::margins(avatar, 6);
+        }
+        self.set_unseen(unseen.iter().any(|value|*value));
+        let ring = imp.ring.get().unwrap();
+        ring.set_visible(!unseen.is_empty());
+        ring.queue_draw();
     }
 }
 
@@ -1897,6 +1952,62 @@ mod edge_cases {
     }
 
     // ---- StoryAvatar --------------------------------------------------------------------
+
+    #[test]
+    fn story_segments_cap_the_ring_without_losing_late_unseen_stories() {
+        assert!(story_ring_segments(&[]).is_empty());
+        assert_eq!(story_ring_segments(&[true, false, true]), vec![true, false, true]);
+        let mut stories = vec![false; 130];
+        stories[129] = true;
+        let segments = story_ring_segments(&stories);
+        assert_eq!(segments.len(), 64);
+        assert!(segments[..63].iter().all(|unseen|!*unseen));
+        assert!(segments[63], "late unseen stories remain represented beyond the visual cap");
+        stories[0] = true;
+        assert!(story_ring_segments(&stories)[0]);
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_rings_stay_circular_under_long_names() {
+        init();
+        let window = gtk::Window::new();
+        for size in [40, 44] {
+            for unseen in [false, true] {
+                let inner = adw::Avatar::new(size, None, true);
+                let story = StoryAvatar::new(&inner);
+                story.set_unseen(unseen);
+                story.set_add_badge(true);
+                let button = gtk::Button::new();
+                button.add_css_class("story-button");
+                button.set_child(Some(&story));
+                let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                column.append(&button);
+                column.append(&gtk::Label::new(Some("Rabbit Disabler 8000")));
+                window.set_child(Some(&column));
+                window.present();
+                let context = glib::MainContext::default();
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < deadline {
+                    context.iteration(false);
+                }
+                assert!(button.width() > size, "reproduce the wide story tile");
+                assert_eq!(
+                    (inner.width(), inner.height()),
+                    (size, size),
+                    "the ring must hug the avatar, not stretch to the name"
+                );
+                let badge = find(&story, "story-add").unwrap();
+                let bounds = badge.compute_bounds(&inner).unwrap();
+                assert!(
+                    bounds.x() < size as f32 && bounds.y() < size as f32,
+                    "the add badge must stay attached to the avatar"
+                );
+            }
+        }
+        window.close();
+    }
 
     #[gtk::test]
     #[ignore = "requires a private GTK display and D-Bus"]
