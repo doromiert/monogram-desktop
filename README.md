@@ -67,8 +67,10 @@ x86_64 Linux; a complete Arch clean-chroot build and aarch64 run remain unverifi
 - Filter All / Unread / Groups. Right click folders to edit chat-type/exclusion
   rules and explicit exceptions. Drag horizontally into gaps or empty space to
   reorder folders, or use their Move Left/Right menu actions. Folder switches
-  animate horizontally. Vertical wheel input scrolls both folder and story strips
+  animate horizontally. Vertical wheel input scrolls the folder strip
   horizontally; horizontal trackpad input continues to work.
+- Open **⋮ → Stories** for active stories, an always-available **Your Story**
+  posting tile, and **Story History**, even after the last story expires.
 - Compose, reply, copy, forward and inspect message details. Right
   click a message for its mobile-style reaction/action menu. Ctrl-click and
   Shift-click select messages; the action bar copies, forwards or deletes them.

@@ -28,7 +28,7 @@ keys on, so views set properties rather than adding classes by hand.
 | `ChatRow` | one conversation in the sidebar list | `title`, `time`, `preview`, `unread`, `unread-mark`, `pinned` |
 | `ProfileAvatar` (`PresenceAvatar` is an alias) | a person with a status circle: green online, yellow away, red do not disturb, grey unknown or refused; always with a tooltip and accessible name | `presence` |
 | `HatChip`, `HatStrip` | an XEP-0317 hat: outlined pill, hue-coloured text for the scheme in force | hat title, hue |
-| `StoryAvatar` | a story ring around an avatar, with an optional "add" badge | `unseen`, `add-badge` |
+| `StoryAvatar` | a story ring around an avatar; segmented rings group more than 64 stories without dropping unread state | `unseen`, `add-badge`, `set_segments()` |
 | `ContactRow` | a person in a list or a multi-select (`with_check`, `pickable`) | title, address |
 | `NavRow` | a row that opens something: icon, title, subtitle, arrow | `icon`, `chevron` |
 | `ReplyQuote`, `ForwardedBanner`, `FileCard`, `overlay_meta` | the parts of a bubble shared by several message kinds | |

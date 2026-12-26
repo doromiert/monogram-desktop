@@ -77,8 +77,11 @@ inter-message spacing at 1920, 960 and 460px widths.
 
 Shared Media opens a three-column square-thumbnail grid in the full-height utility
 sidebar; only thumbnail activation opens the expanded viewer. The viewer uses the
-selected conversation's media. Vertical mouse-wheel input scrolls folder and
-story strips horizontally, with ordinary horizontal input preserved. Folder
+selected conversation's media. Live stories appear as a horizontal avatar strip
+above the chat list, with a compact header peek after scrolling; the primary menu
+also opens an independent native Stories dialog with wrapping avatar tiles and
+persistent posting/history actions.
+Vertical mouse-wheel input scrolls the folder strip horizontally, with ordinary horizontal input preserved. Folder
 changes animate left/right using Gtk.Stack's native transition.
 
 Rust model/protocol/storage/amount/projection checks, fatal-critical GTK smoke,
