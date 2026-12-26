@@ -1,4 +1,20 @@
 use adw::prelude::*;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(unix)]
+static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn record_sigint(_: libc::c_int) {
+    SIGINT_RECEIVED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn take_sigint_request(received: &AtomicBool) -> bool {
+    received.swap(false, Ordering::Relaxed)
+}
+
 mod account_deletion;
 mod adhoc;
 mod adhoc_ui;
@@ -226,6 +242,25 @@ fn main() -> gtk::glib::ExitCode {
             },
         )
         .build();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            record_sigint as *const () as libc::sighandler_t,
+        );
+    }
+    #[cfg(unix)]
+    {
+        let signal_app = app.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+            if take_sigint_request(&SIGINT_RECEIVED) {
+                signal_app.quit();
+                gtk::glib::ControlFlow::Break
+            } else {
+                gtk::glib::ControlFlow::Continue
+            }
+        });
+    }
     app.connect_open(|app,files,_| {
         app.activate();
         OPEN_FILES.with(|pending| pending.borrow_mut().extend(files.iter().take(16).cloned()));
@@ -556,6 +591,20 @@ fn present_window(
     window.present();
 }
 thread_local! {static ROOT:std::cell::RefCell<Option<std::rc::Rc<ui::Ui>>>=const{std::cell::RefCell::new(None)};}
+
+#[cfg(all(test, unix))]
+mod sigint_tests {
+    use super::*;
+
+    #[test]
+    fn sigint_request_is_consumed_once() {
+        let received = AtomicBool::new(false);
+        assert!(!take_sigint_request(&received));
+        received.store(true, Ordering::Relaxed);
+        assert!(take_sigint_request(&received));
+        assert!(!take_sigint_request(&received));
+    }
+}
 
 #[cfg(test)]
 #[path = "../tests/native_input.rs"]
