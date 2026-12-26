@@ -322,7 +322,9 @@ impl Registry {
         }
         state.pending = None;
         if state.revision == revision && !state.invalid {
-            state.snapshot = result.ok().filter(|snapshot| snapshot.room == room);
+            let snapshot = result.ok().filter(|snapshot| snapshot.room == room);
+            state.roster_dirty |= state.snapshot != snapshot;
+            state.snapshot = snapshot;
         }
     }
     pub fn recipients(&self, room: &str, owner: &str) -> Result<RoomRecipients> {
@@ -531,6 +533,51 @@ mod tests {
         registry.invalidate(room);
         assert!(registry.take_roster_changes().is_empty(), "invalidating nothing reports nothing");
     }
+    #[test]
+    fn background_member_refresh_reports_offline_participants_without_more_presence() {
+        let room = "room@conference.example.org";
+        let mut registry = Registry::default();
+        registry.reset(room);
+        let (xml, user) = occupant_presence(
+            room, "Bob Online", "", "",
+            "<item jid='bob@example.org' affiliation='member' role='participant'/>",
+        );
+        registry.presence(room, &format!("{room}/Bob Online"), &xml, &user);
+        registry.take_roster_changes();
+        let revision = registry.begin(room).unwrap();
+        registry.finish(room, revision, Ok(listed(&[
+            ("bob@example.org", Affiliation::Member),
+            ("amy@example.org", Affiliation::Admin),
+        ])));
+
+        let changes = registry.take_roster_changes();
+        assert_eq!(changes.len(), 1, "loading members must notify the participant panel");
+        let people = &changes[0].1;
+        assert_eq!(people.len(), 2, "online members must not be duplicated");
+        assert!(people.iter().any(|p| p.nick == "Bob Online" && !p.is_offline()));
+        assert!(people.iter().any(|p| p.jid.as_deref() == Some("amy@example.org") && p.is_offline()));
+        assert!(registry.take_roster_changes().is_empty());
+    }
+
+    #[test]
+    fn denied_background_refresh_removes_previously_disclosed_offline_members() {
+        let room = "room@conference.example.org";
+        let mut registry = Registry::default();
+        registry.reset(room);
+        let revision = registry.revision(room).unwrap();
+        registry.install(room, revision, listed(&[("bob@example.org", Affiliation::Member)])).unwrap();
+        registry.take_roster_changes();
+        // A subsequent request loses permission without a presence event.
+        registry.rooms.get_mut(room).unwrap().attempted = None;
+        let revision = registry.begin(room).unwrap();
+        registry.finish(room, revision, Err(Error::Forbidden));
+
+        let changes = registry.take_roster_changes();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].1.is_empty());
+        assert!(registry.take_roster_changes().is_empty());
+    }
+
     #[test]
     fn offline_entries_never_push_the_list_past_its_cap() {
         let many: Vec<(String, Affiliation)> = (0..MAX_MEMBERS + 10).map(|n| (format!("u{n}@example.org"), Affiliation::Member)).collect();
