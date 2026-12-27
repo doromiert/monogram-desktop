@@ -2,20 +2,32 @@ name: ci
 on: [push, pull_request]
 jobs:
   check:
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    env:
+      # Keep the source and checksum aligned with the release build.
+      OMEMO_REV: 1f0b37fee3ebefc46c32f882623481899a1ba568
+      OMEMO_SHA256: f5a2b8751b3ad2a40a367e4ed45a671338b5d3ed09e36d9f86e06fd96d7da11b
+      PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
     steps:
-      - uses: actions/checkout@v4
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            libadwaita-1-dev \
-            libgtk-4-dev \
-            libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev \
-            libsecret-1-dev \
-            libssl-dev \
-            protobuf-compiler \
-            pkg-config
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl rust cargo clippy python pkgconf protobuf cmake ninja \
+            glib2-devel gtk4 libadwaita glycin glycin-gtk4 libclapper-gtk \
+            libultrahdr gstreamer gst-plugins-base openssl sqlite protobuf-c bubblewrap
+      - uses: actions/checkout@v4
+      - name: Build libomemo-c (same revision as the release build)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/libomemo-c.tar.gz" "https://codeload.github.com/dino/libomemo-c/tar.gz/$OMEMO_REV"
+          echo "$OMEMO_SHA256  $RUNNER_TEMP/libomemo-c.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/libomemo-c.tar.gz" -C "$RUNNER_TEMP"
+          cmake -S "$RUNNER_TEMP/libomemo-c-$OMEMO_REV" -B "$RUNNER_TEMP/omemo-build" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/omemo-build"
+          cmake --install "$RUNNER_TEMP/omemo-build"
       - name: Clippy warning gate
         run: python3 tools/clippy-warning-gate.py
