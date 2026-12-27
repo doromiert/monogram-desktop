@@ -436,10 +436,13 @@ fn client() -> Result<reqwest::Client, &'static str> {
 /// False only in tests that talk to a local HTTPS fixture.
 fn guarded() -> bool {
     #[cfg(test)]
-    if TEST_ROOT.lock().unwrap().is_some() {
-        return false;
+    {
+        return TEST_ROOT.lock().unwrap().is_none();
     }
-    true
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 struct PublicOnly(bool);
 impl reqwest::dns::Resolve for PublicOnly {

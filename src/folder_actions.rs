@@ -1069,7 +1069,11 @@ mod tests {
                 unique.sort();
                 unique.dedup();
                 assert_eq!(unique.len(), order.len(), "no duplicate tabs in {style:?}");
-                assert_eq!(active, [middle.clone()], "exactly the same tab is active in {style:?}");
+                assert_eq!(
+                    active.as_slice(),
+                    std::slice::from_ref(&middle),
+                    "exactly the same tab is active in {style:?}"
+                );
                 assert!(tab(&ui, &middle).is_active());
                 assert_eq!(ui.state.borrow().folder, selected);
                 assert_eq!(pluses, 1);
@@ -1151,7 +1155,7 @@ mod tests {
         tab(&ui, &first).set_active(true);
         settle();
         assert_eq!(ui.state.borrow().folder, first);
-        assert_eq!(bar(&ui).1, [first.clone()]);
+        assert_eq!(bar(&ui).1.as_slice(), std::slice::from_ref(&first));
         // Moving a tab reorders the bar.
         let before = visible(&ui);
         assert!(ui.move_folder(&second, -1));
