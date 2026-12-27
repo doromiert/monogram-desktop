@@ -7,12 +7,20 @@ in `docs/FEATURE_PARITY.md` current. A fixture is not an implemented feature.
 
 For GTK/libadwaita UI changes, follow `docs/GNOME_UI_GUIDELINES.md`.
 
-## Rust linting
+## Rust verification and memory limits
 
-Before handing off Rust changes, run:
+Do not run `cargo test` or `cargo clippy` (including filtered, targeted or
+all-targets commands), or `python3 tools/clippy-warning-gate.py`, unless the user
+explicitly approves that command. Tests and Clippy can exhaust available memory
+on this machine. Use `cargo check` for compile verification instead. If tests or
+Clippy are explicitly approved, run them with `CARGO_BUILD_JOBS=1` (including the
+Clippy gate wrapper); do not set that limit for `cargo check`, `cargo build`, or
+`cargo run`.
+
+Only when the user explicitly approves the Clippy gate, run:
 
 ```sh
-python3 tools/clippy-warning-gate.py
+CARGO_BUILD_JOBS=1 python3 tools/clippy-warning-gate.py
 ```
 
 This runs Clippy for all targets and fails if the checked-in warning baseline
@@ -20,12 +28,6 @@ grows. Do not add warnings to the baseline to bypass a new diagnostic; use
 `python3 tools/clippy-warning-gate.py --update-baseline` only after reviewing
 the warnings and confirming that any increases are intentional. The baseline
 exists while the repository's existing warnings are cleaned up incrementally.
-
-Do not run `cargo test` (including filtered or targeted test commands). It can
-exhaust available memory on this machine. Use `cargo check` for compile
-verification unless the user explicitly approves another command. If tests are
-explicitly approved, run them with `CARGO_BUILD_JOBS=1`; do not set that limit
-for `cargo check`, `cargo build`, or `cargo run`.
 
 ## Pull requests after a push (required)
 
