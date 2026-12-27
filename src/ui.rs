@@ -1885,9 +1885,11 @@ impl Ui {
         for (t, a) in [
             ("Conversation Security", "security"),
             ("Conversation Info", "info"),
-            ("Participants", "participants"),
         ] {
             menu.append(Some(t), Some(&format!("win.{a}")))
+        }
+        if self.state.borrow().current().group {
+            menu.append(Some("Participants"), Some("win.participants"));
         }
         let mute = gio::Menu::new();
         for (t, v) in [
