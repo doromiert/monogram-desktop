@@ -74,9 +74,6 @@ jobs:
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
       VERSION: ${{ needs.release-please.outputs.version }}
-      OMEMO_REV: 1f0b37fee3ebefc46c32f882623481899a1ba568
-      # Same checksum the PKGBUILD verifies for this tarball.
-      OMEMO_SHA256: f5a2b8751b3ad2a40a367e4ed45a671338b5d3ed09e36d9f86e06fd96d7da11b
     steps:
       - name: Install build and bundling dependencies
         run: |
@@ -93,17 +90,7 @@ jobs:
           # Do not leave a token in the workspace for the build tooling below.
           persist-credentials: false
 
-      - name: Build libomemo-c (same revision as the Arch package)
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/libomemo-c.tar.gz" "https://codeload.github.com/dino/libomemo-c/tar.gz/$OMEMO_REV"
-          echo "$OMEMO_SHA256  $RUNNER_TEMP/libomemo-c.tar.gz" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/libomemo-c.tar.gz" -C "$RUNNER_TEMP"
-          cmake -S "$RUNNER_TEMP/libomemo-c-$OMEMO_REV" -B "$RUNNER_TEMP/omemo-build" -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
-          cmake --build "$RUNNER_TEMP/omemo-build"
-          cmake --install "$RUNNER_TEMP/omemo-build"
+      - uses: ./.github/actions/build-libomemo-c
 
       # Dependency compilation is ~85% of the job (about 6.5 min cold); reuse it between releases.
       - name: Cache Rust dependencies
