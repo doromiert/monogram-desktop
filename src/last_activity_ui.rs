@@ -360,7 +360,7 @@ mod tests {
     }
     fn status(ui: &Rc<Ui>, show: Show, idle_minutes: Option<i64>) {
         let idle_since = idle_minutes.map(|m| Utc::now() - chrono::Duration::try_minutes(m).unwrap());
-        event(ui, BackendEvent::ContactStatus { peer: PEER.into(), detail: Some(Detail { show, idle_since }) });
+        event(ui, BackendEvent::ContactStatus { peer: PEER.into(), detail: Some(Detail { show, idle_since }), text: String::new() });
     }
     fn header_dot(ui: &Rc<Ui>) -> gtk::Widget {
         let dot = ui.header_presence.borrow().clone().expect("a contact's header has a status circle");

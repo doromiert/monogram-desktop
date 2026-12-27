@@ -642,6 +642,22 @@ async fn fetch(
     }
     Err("Too many download redirects")
 }
+
+/// Small public profile artwork, using the same DNS pinning and redirect checks as attachments.
+pub(crate) async fn profile_image(url: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let url = crate::link_previews::safe_url(url).map_err(|_| "Invalid banner URL.")?;
+    let client = client()?;
+    let cancel = AtomicBool::new(false);
+    let mut response = fetch(&client, url, None, &cancel, 0, || {}).await?;
+    if response.status() != reqwest::StatusCode::OK { return Err("Could not load banner image."); }
+    if response.content_length().is_some_and(|n| n > limit as u64) { return Err("Banner image is too large."); }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Banner download interrupted.")? {
+        if bytes.len().saturating_add(chunk.len()) > limit { return Err("Banner image is too large."); }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
 /// Streams ciphertext into the `.part`, holding back the last 16 bytes as the GCM tag.
 struct Sink {
     output: File,

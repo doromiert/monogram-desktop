@@ -15,6 +15,10 @@ mod audio_ui;
 mod avatar;
 #[path = "../src/avatar_ui.rs"]
 mod avatar_ui;
+#[path = "../src/banner.rs"]
+mod banner;
+#[path = "../src/banner_ui.rs"]
+mod banner_ui;
 #[path = "../src/blocking.rs"]
 mod blocking;
 #[path = "../src/caps.rs"]
@@ -37,6 +41,8 @@ mod composer_view;
 mod chat_navigation;
 #[path = "../src/contact_access.rs"]
 mod contact_access;
+#[path = "../src/activity.rs"]
+mod activity;
 #[path = "../src/contact_details.rs"]
 mod contact_details;
 #[path = "../src/contact_details_ui.rs"]

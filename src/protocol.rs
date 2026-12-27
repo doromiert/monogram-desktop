@@ -676,11 +676,18 @@ pub enum BackendEvent {
     ContactStatus {
         peer: String,
         detail: Option<crate::contact_status::Detail>,
+        #[serde(default)]
+        text: String,
+    },
+    ActivityChanged {
+        peer: String,
+        change: crate::activity::Change,
     },
     AvatarChanged {
         peer: String,
         hint: Option<String>,
     },
+    BannerChanged { peer: String },
     Typing {
         peer: String,
         sender: String,
@@ -754,7 +761,9 @@ impl BackendEvent {
             Self::RoomError(_) => "RoomError",
             Self::Presence { .. } => "Presence",
             Self::ContactStatus { .. } => "ContactStatus",
+            Self::ActivityChanged { .. } => "ActivityChanged",
             Self::AvatarChanged { .. } => "AvatarChanged",
+            Self::BannerChanged { .. } => "BannerChanged",
             Self::Typing { .. } => "Typing",
             Self::Message { .. } => "Message",
             Self::Sent { .. } => "Sent",
@@ -785,6 +794,8 @@ pub enum RoomPreparation {
 #[derive(Debug)]
 pub enum Command {
     Profile {peer:String,reply:tokio::sync::oneshot::Sender<Result<crate::profiles::Profile,&'static str>>},
+    ActivityFetch { peer: String, reply: tokio::sync::oneshot::Sender<Result<Option<crate::activity::Activity>, &'static str>> },
+    ActivityPublish { publication: Option<crate::activity::Publication>, reply: tokio::sync::oneshot::Sender<Result<Option<crate::activity::Activity>, &'static str>> },
     StoriesFetch { peer: String, reply: tokio::sync::oneshot::Sender<crate::stories::Result<Vec<crate::stories::Entry>>> },
     StoryPublish { entry: crate::stories::Entry, reply: tokio::sync::oneshot::Sender<crate::stories::Result<crate::stories::Entry>> },
     StoryRetract { id: String, reply: tokio::sync::oneshot::Sender<crate::stories::Result<()>> },
@@ -1251,6 +1262,17 @@ impl Session {
                 loop{tokio::select!{
                     command=backend_rx.recv()=>{match command{
                         None=>break,
+                        Some(Command::ActivityFetch{peer,reply})=>{
+                            if !online{let _=reply.send(Err("Connect to load activity."));continue}
+                            if peer!=owner&&!contacts.sees_presence(&peer){let _=reply.send(Err("Activity is not shared with this account."));continue}
+                            let iq=crate::iq::Client::new(network.clone());
+                            tokio::spawn(async move{let mut reply=reply;let result=tokio::select!{result=crate::activity::fetch(&iq,&peer)=>result,_=reply.closed()=>return};let _=reply.send(result);});
+                        },
+                        Some(Command::ActivityPublish{publication,reply})=>{
+                            if !online{let _=reply.send(Err("Connect to publish activity."));continue}
+                            let iq=crate::iq::Client::new(network.clone());let owner=owner.clone();
+                            tokio::spawn(async move{let mut reply=reply;let result=tokio::select!{result=crate::activity::publish(&iq,&owner,publication)=>result,_=reply.closed()=>return};let _=reply.send(result);});
+                        },
                         Some(Command::StoriesFetch{peer,reply})=>{
                             if !online{let _=reply.send(Err(crate::stories::Error::Request(crate::iq::Error::Closed)));continue}
                             let iq=crate::iq::Client::new(network.clone());
@@ -1691,6 +1713,7 @@ impl Session {
                                     legacy.send(legacy::service::Request::DeviceList{peer,ids}); continue;
                                 }
                                 if let Some(story_owner)=crate::stories::changed(&root,&owner){emit(BackendEvent::StoriesChanged{owner:story_owner});}
+                                if let Some((peer,change))=crate::activity::changed(&root,&owner).filter(|(peer,_)|peer==&owner||contacts.sees_presence(peer)){emit(BackendEvent::ActivityChanged{peer,change});}
                                 rooms.configuration_changed(&root);
                                 refresh_room_members(&mut rooms,&bare_of(from),room_epoch,&network);
                                 if crate::rooms::bookmark_changed(&root,&owner) { let _=network.send(Command::LoadRoomBookmarks); }
@@ -1739,6 +1762,9 @@ impl Session {
                                 }
                                 if crate::avatar::pep_changed(&root) && bare(from).ok().as_deref()==Some(from) {
                                     emit(BackendEvent::AvatarChanged{peer:from.into(),hint:None});
+                                }
+                                if crate::banner::changed(&root) && bare(from).ok().as_deref()==Some(from) {
+                                    emit(BackendEvent::BannerChanged{peer:from.into()});
                                 }
                                 if root.attr("type")==Some("error"){emit(BackendEvent::Failed{peer:bare_of(from),id:root.attr("id").unwrap_or("").into(),reason:server_said(stanza_error_reason(&root))});continue}
                                 if let Some(notice)=crate::read_markers::incoming_receipt(&root,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Receipt{peer:notice.peer,id:notice.id});}

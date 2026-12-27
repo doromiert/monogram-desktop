@@ -144,6 +144,13 @@ pub struct Ui {
     pub(crate) voice: RefCell<Option<Rc<crate::voice_ui::VoiceUi>>>,
     /// The most reachable device's `show` and idle time for each contact who is online.
     pub(crate) contact_status: RefCell<HashMap<String, crate::contact_status::Detail>>,
+    pub(crate) contact_status_text: RefCell<HashMap<String, String>>,
+    pub(crate) profile_banners: RefCell<crate::banner_ui::Banners>,
+    /// The latest XEP-0108 activity published by each roster contact.
+    pub(crate) contact_activity: RefCell<HashMap<String, crate::activity::Activity>>,
+    pub(crate) activity_revisions: RefCell<HashMap<String, u64>>,
+    pub(crate) activity_loaded: RefCell<HashSet<String>>,
+    pub(crate) activity_errors: RefCell<HashMap<String, String>>,
     /// The status circle on the open conversation's avatar.
     pub(crate) header_presence: RefCell<Option<crate::profile_avatar::ProfileAvatar>>,
     pub blocking_error: RefCell<Option<String>>,
@@ -522,6 +529,12 @@ impl Ui {
             camera_dialog: RefCell::new(None),
             voice: RefCell::new(None),
             contact_status: RefCell::new(HashMap::new()),
+            contact_status_text: RefCell::new(HashMap::new()),
+            profile_banners: RefCell::new(crate::banner_ui::Banners::default()),
+            contact_activity: RefCell::new(HashMap::new()),
+            activity_revisions: RefCell::new(HashMap::new()),
+            activity_loaded: RefCell::new(HashSet::new()),
+            activity_errors: RefCell::new(HashMap::new()),
             header_presence: RefCell::new(None),
             blocking_error: RefCell::new(None),
             blocking_list: RefCell::new(None),
@@ -3033,6 +3046,12 @@ impl Ui {
         // Rosters belong to the previous account's rooms.
         self.room_rosters.borrow_mut().clear();
         self.contact_status.borrow_mut().clear();
+        self.contact_status_text.borrow_mut().clear();
+        self.profile_banners.borrow_mut().clear();
+        self.contact_activity.borrow_mut().clear();
+        self.activity_revisions.borrow_mut().clear();
+        self.activity_loaded.borrow_mut().clear();
+        self.activity_errors.borrow_mut().clear();
         if self.participants.take().is_some() && self.media_mode.borrow().as_str() == "participants"
         {
             self.utility.set_show_sidebar(false);
@@ -3717,11 +3736,50 @@ impl Ui {
                 self.queue_chat_refresh();
                 return;
             }
-            BackendEvent::ContactStatus { peer, detail } => {
+            BackendEvent::ContactStatus { peer, detail, text } => {
+                if detail.is_some() && !text.is_empty() {
+                    self.contact_status_text.borrow_mut().insert(peer.clone(), crate::text_safety::visible(&text, 512));
+                } else {
+                    self.contact_status_text.borrow_mut().remove(&peer);
+                }
                 match detail {
                     Some(detail) => self.contact_status.borrow_mut().insert(peer, detail),
                     None => self.contact_status.borrow_mut().remove(&peer),
                 };
+                self.refresh_profile_card();
+                return;
+            }
+            BackendEvent::BannerChanged { peer } => {
+                self.profile_banner_changed(&peer);
+                return;
+            }
+            BackendEvent::ActivityChanged { peer, change } => {
+                self.activity_errors.borrow_mut().remove(&peer);
+                let account = self.state.borrow().account.clone();
+                let trusted_contact = peer == account
+                    || self
+                        .state
+                        .borrow()
+                        .chats
+                        .iter()
+                        .any(|chat| chat.jid == peer && chat.contact && !chat.group);
+                if !trusted_contact {
+                    return;
+                }
+                *self
+                    .activity_revisions
+                    .borrow_mut()
+                    .entry(peer.clone())
+                    .or_default() += 1;
+                let mut activity = self.contact_activity.borrow_mut();
+                let mut current = activity.remove(&peer);
+                crate::activity::apply(&mut current, change);
+                if let Some(value) = current {
+                    activity.insert(peer.clone(), value);
+                }
+                drop(activity);
+                self.activity_loaded.borrow_mut().insert(peer);
+                self.refresh_profile_card();
                 return;
             }
             BackendEvent::Presence {
@@ -3729,6 +3787,18 @@ impl Ui {
                 online,
                 visible,
             } => {
+                if !visible || !online {
+                    self.contact_status.borrow_mut().remove(&peer);
+                    self.contact_status_text.borrow_mut().remove(&peer);
+                }
+                if !visible {
+                    self.contact_activity.borrow_mut().remove(&peer);
+                    self.activity_errors.borrow_mut().remove(&peer);
+                    self.activity_loaded.borrow_mut().remove(&peer);
+                    let mut revisions = self.activity_revisions.borrow_mut();
+                    let revision = revisions.entry(peer.clone()).or_default();
+                    *revision = revision.wrapping_add(1);
+                }
                 if visible && !online {
                     self.typing
                         .borrow_mut()

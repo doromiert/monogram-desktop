@@ -36,7 +36,7 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_xmpp::minidom::Element;
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Serialised key/fingerprint for the public identity key shown in device review.
 ///
@@ -206,6 +206,8 @@ pub fn validate_frame_version(frame: &Frame, local_side: Side) -> Result<(), Wir
 #[serde(tag = "command", content = "data")]
 pub enum WireCommand {
     Profile { peer: String },
+    ActivityFetch { peer: String },
+    ActivityPublish { publication: Option<crate::activity::Publication> },
     StoriesFetch { peer: String },
     StoryPublish { entry: stories::Entry },
     StoryRetract { id: String },
@@ -279,6 +281,7 @@ pub enum WirePqRequest {
 #[derive(Debug)]
 pub enum ClientPending {
     Profile(oneshot::Sender<Result<Profile, &'static str>>),
+    Activity(oneshot::Sender<Result<Option<crate::activity::Activity>, &'static str>>),
     StoriesFetch(oneshot::Sender<stories::Result<Vec<stories::Entry>>>),
     StoryPublish(oneshot::Sender<stories::Result<stories::Entry>>),
     StoryRetract(oneshot::Sender<stories::Result<()>>),
@@ -308,6 +311,7 @@ pub enum ClientPending {
 #[serde(tag = "reply", content = "data")]
 pub enum WireReply {
     Profile(Result<Profile, String>),
+    Activity(Result<Option<crate::activity::Activity>, String>),
     StoriesFetch(Result<Vec<stories::Entry>, stories::Error>),
     StoryPublish(Result<stories::Entry, stories::Error>),
     StoryRetract(Result<(), stories::Error>),
@@ -392,6 +396,13 @@ fn static_str(value: &str) -> &'static str {
     // (which would both leak memory and reflect arbitrary private data into the UI).
     match value {
         "Connect to load profile details." => "Connect to load profile details.",
+        "Connect to load activity." => "Connect to load activity.",
+        "Connect to publish activity." => "Connect to publish activity.",
+        "Activity is not shared with this account." => "Activity is not shared with this account.",
+        "Could not load activity." => "Could not load activity.",
+        "Could not publish activity." => "Could not publish activity.",
+        "Invalid activity response" => "Invalid activity response",
+        "Choose a valid activity." => "Choose a valid activity.",
         "Invalid profile address" => "Invalid profile address",
         "Invalid profile response" => "Invalid profile response",
         "Could not load this profile. Check your connection and try again." =>
@@ -445,6 +456,8 @@ pub fn encode_command(
     use crate::protocol::Command;
     let (wire, pending) = match command {
         Command::Profile { peer, reply } => (WireCommand::Profile { peer }, Some(ClientPending::Profile(reply))),
+        Command::ActivityFetch { peer, reply } => (WireCommand::ActivityFetch { peer }, Some(ClientPending::Activity(reply))),
+        Command::ActivityPublish { publication, reply } => (WireCommand::ActivityPublish { publication }, Some(ClientPending::Activity(reply))),
         Command::StoriesFetch { peer, reply } => (
             WireCommand::StoriesFetch { peer },
             Some(ClientPending::StoriesFetch(reply)),
@@ -693,7 +706,7 @@ pub fn encode_command(
         ),
         Command::FlushDisplayed => (WireCommand::FlushDisplayed, None),
         Command::Receipt { peer, id } => (WireCommand::Receipt { peer, id }, None),
-        other => return Err(WireError::Unsupported(format!("internal command {other:?}"))),
+        _ => return Err(WireError::Unsupported("Unsupported internal command".into())),
     };
     let pending = pending.map(|pending| (id, pending));
     Ok((wire, pending))
@@ -701,6 +714,7 @@ pub fn encode_command(
 
 pub enum DecodedReply {
     Profile(oneshot::Receiver<Result<Profile, &'static str>>),
+    Activity(oneshot::Receiver<Result<Option<crate::activity::Activity>, &'static str>>),
     StoriesFetch(oneshot::Receiver<stories::Result<Vec<stories::Entry>>>),
     StoryPublish(oneshot::Receiver<stories::Result<stories::Entry>>),
     StoryRetract(oneshot::Receiver<stories::Result<()>>),
@@ -737,6 +751,14 @@ pub fn decode_command(wire: WireCommand) -> Result<Decoded, WireError> {
         WireCommand::Profile { peer } => {
             let (reply, receiver) = oneshot::channel();
             (Command::Profile { peer, reply }, Some(DecodedReply::Profile(receiver)))
+        }
+        WireCommand::ActivityFetch { peer } => {
+            let (reply, receiver) = oneshot::channel();
+            (Command::ActivityFetch { peer, reply }, Some(DecodedReply::Activity(receiver)))
+        }
+        WireCommand::ActivityPublish { publication } => {
+            let (reply, receiver) = oneshot::channel();
+            (Command::ActivityPublish { publication, reply }, Some(DecodedReply::Activity(receiver)))
         }
         WireCommand::StoriesFetch { peer } => {
             let (reply, receiver) = oneshot::channel();
@@ -973,6 +995,9 @@ impl ClientPending {
             (Self::Profile(sender), WireReply::Profile(result)) => {
                 let _ = sender.send(result.map_err(|error| static_str(&error)));
             }
+            (Self::Activity(sender), WireReply::Activity(result)) => {
+                let _ = sender.send(result.map_err(|error| static_str(&error)));
+            }
             (Self::StoriesFetch(sender), WireReply::StoriesFetch(result)) => {
                 let _ = sender.send(result);
             }
@@ -1057,6 +1082,9 @@ impl ClientPending {
 
 pub async fn complete_reply(reply: DecodedReply) -> WireReply {
     match reply {
+        DecodedReply::Activity(receiver) => WireReply::Activity(
+            receiver.await.unwrap_or(Err("Request was interrupted")).map_err(str::to_owned),
+        ),
         DecodedReply::Profile(receiver) => WireReply::Profile(
             receiver
                 .await
@@ -1662,6 +1690,49 @@ mod tests {
         assert_eq!(owner, "not a jid");
         assert!(matches!(event, BackendEvent::Status { error: true, .. }));
         drop(session);
+    }
+
+    #[tokio::test]
+    async fn activity_fetch_crosses_the_service_boundary() {
+        let (reply, receive) = oneshot::channel();
+        let (command, pending) = encode_command(Command::ActivityFetch { peer: "bot@example.org".into(), reply }, 42).unwrap();
+        let command = serde_json::from_str(&serde_json::to_string(&command).unwrap()).unwrap();
+        let decoded = decode_command(command).unwrap();
+        let Command::ActivityFetch { peer, reply } = decoded.command else { panic!("wrong command"); };
+        assert_eq!(peer, "bot@example.org");
+        reply.send(Ok(Some(crate::activity::Activity { id: "current".into(), label: "Working · Coding".into() }))).unwrap();
+        let response = complete_reply(decoded.reply.unwrap()).await;
+        let response = serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        pending.unwrap().1.deliver(response).unwrap();
+        assert_eq!(receive.await.unwrap().unwrap().unwrap().label, "Working · Coding");
+    }
+
+    #[tokio::test]
+    async fn activity_publication_and_clear_cross_the_service_boundary() {
+        for publication in [
+            Some(crate::activity::Publication { category: "working".into(), specific: Some("coding".into()), text: String::new() }),
+            None,
+        ] {
+            let (reply, receive) = oneshot::channel();
+            let (command, pending) = encode_command(Command::ActivityPublish { publication: publication.clone(), reply }, 7).unwrap();
+            let command = serde_json::from_str(&serde_json::to_string(&command).unwrap()).unwrap();
+            let decoded = decode_command(command).unwrap();
+            let Command::ActivityPublish { publication: actual, reply } = decoded.command else { panic!("wrong command"); };
+            assert_eq!(actual, publication);
+            reply.send(Ok(None)).unwrap();
+            pending.unwrap().1.deliver(complete_reply(decoded.reply.unwrap()).await).unwrap();
+            assert_eq!(receive.await.unwrap().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn unsupported_commands_do_not_dump_contact_addresses_or_reply_internals() {
+        let (reply, _receive) = oneshot::channel();
+        let result=encode_command(Command::ContactWire{epoch:1,peer:"private-contact@example.org".into(),kind:"subscribe".into(),reply},1);
+        let Err(WireError::Unsupported(message))=result else{panic!("internal-only command should be rejected");};
+        assert!(!message.contains("private-contact"));
+        assert!(!message.contains("Sender"));
+        assert!(!message.contains("is_rx_task_set"));
     }
 
     #[test]

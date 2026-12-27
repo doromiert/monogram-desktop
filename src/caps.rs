@@ -26,6 +26,8 @@ pub fn advertised_features(legacy: bool, crypto: bool, pq: bool) -> Vec<String> 
         crate::file_share::VOICE,
         crate::rooms::invitations::DIRECT,
         crate::link_metadata::FEATURE,
+        "http://jabber.org/protocol/activity+notify",
+        "urn:xmpp:movim-banner:0+notify",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -103,6 +105,17 @@ pub fn disco(features: &[String]) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_pep_notifications_are_advertised() {
+        let features = advertised_features(false, false, false);
+        for node in [
+            "http://jabber.org/protocol/activity+notify",
+            "urn:xmpp:movim-banner:0+notify",
+        ] {
+            assert!(features.iter().any(|feature| feature == node), "{node}");
+        }
+    }
 
     #[test]
     fn presence_capability_hash_matches_the_story_notify_feature_in_disco() {

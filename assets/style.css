@@ -354,7 +354,8 @@
 .voice-chip.armed { background-color: shade(@destructive_bg_color, 0.78); color: white; box-shadow: 0 0 0 7px shade(@destructive_bg_color, 0.78); }
 .presence-dot { min-width: 0; min-height: 0; border-radius: 999px; border: 2px solid @window_bg_color; background: @success_color; }
 .presence-dot.presence-away { background: @warning_color; }
-.presence-dot.presence-busy { background: @error_color; }
+/* Availability has a fixed semantic colour, not the theme's pastel error text colour. */
+.presence-dot.presence-busy { background: #e01b24; }
 .presence-dot.presence-unknown { background: mix(@window_fg_color, @window_bg_color, .5); }
 
 /* Audio messages: a round play button, a waveform and the duration. The button is libadwaita's
@@ -368,6 +369,8 @@
 .profile-target { padding: 0; min-width: 0; min-height: 0; }
 .message-author-target { background: transparent; box-shadow: none; }
 .profile-card-banner { background: color-mix(in srgb, var(--accent-bg-color) 60%, var(--window-bg-color)); border-radius: 6px; }
+.profile-address { border-radius: 999px; padding: 3px 9px; background: alpha(@window_fg_color, .07); }
+.profile-banner-image { border-radius: 6px; }
 
 .profile-card, .profile-card > contents { padding: 0; border: none; background: transparent; box-shadow: none; }
 .profile-card-panel { padding: 8px; border-radius: 14px; background: @popover_bg_color; box-shadow: 0 2px 8px alpha(black,.2); }

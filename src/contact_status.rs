@@ -87,6 +87,14 @@ pub fn parse(presence: &Element, now: DateTime<Utc>) -> Detail {
     Detail { show: show(presence), idle_since }
 }
 
+/// A custom status is not the availability (`show`) or the PEP activity.
+pub fn status_message(presence: &Element) -> String {
+    presence.children().find(|child| child.is("status", "jabber:client"))
+        .filter(|child| child.children().next().is_none())
+        .map(|child| crate::text_safety::visible(&child.text(), 512))
+        .unwrap_or_default()
+}
+
 /// The detail to show for a contact who has several devices connected: the most reachable one
 /// (available before away before do-not-disturb), and among equals the one used most recently.
 pub fn best(details: impl IntoIterator<Item = Detail>) -> Option<Detail> {
@@ -152,6 +160,14 @@ mod tests {
     }
     fn presence(inner: &str) -> Element {
         format!("<presence xmlns='jabber:client' from='bob@example.org/phone'>{inner}</presence>").parse().unwrap()
+    }
+    #[test]
+    fn custom_status_is_bounded_sanitized_and_namespace_checked() {
+        assert_eq!(status_message(&presence("<show>dnd</show><status>I am a cat. Type me !help</status>")), "I am a cat. Type me !help");
+        assert_eq!(status_message(&presence("<status xmlns='urn:fake'>Spoof</status>")), "");
+        assert_eq!(status_message(&presence("<status>cat\u{202e}help</status>")), "cathelp");
+        assert!(status_message(&presence(&format!("<status>{}</status>", "a".repeat(900)))).chars().count() <= 512);
+        assert_eq!(status_message(&presence("")), "");
     }
     fn detail(show: Show, minutes_ago: Option<i64>) -> Detail {
         Detail { show, idle_since: minutes_ago.map(|m| now() - Duration::try_minutes(m).unwrap()) }

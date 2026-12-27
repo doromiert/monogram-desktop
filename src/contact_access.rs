@@ -221,7 +221,7 @@ struct Data {
     pending: BTreeSet<String>,
     resources: BTreeMap<String, HashSet<String>>,
     /// What each connected device last said (`show`, XEP-0319 idle time), by contact and device.
-    details: BTreeMap<String, BTreeMap<String, crate::contact_status::Detail>>,
+    details: BTreeMap<String, BTreeMap<String, (crate::contact_status::Detail, String)>>,
     jobs: BTreeMap<String, Weak<AsyncMutex<()>>>,
     full_serial: u64,
     full_request: Option<FullRequest>,
@@ -283,6 +283,10 @@ impl Manager {
         epoch
     }
     pub fn available_resource(&self,peer:&str)->Option<String>{self.data.lock().unwrap().resources.get(peer)?.iter().next().cloned()}
+    pub fn sees_presence(&self, peer: &str) -> bool {
+        let data = self.data.lock().unwrap();
+        data.loaded && data.items.get(peer).is_some_and(Item::sees_their_presence)
+    }
     pub fn disconnect(&self) {
         let peers = {
             let mut data = self.data.lock().unwrap();
@@ -295,7 +299,7 @@ impl Manager {
             data.items.keys().cloned().collect::<Vec<_>>()
         };
         for peer in peers {
-            self.emit(BackendEvent::ContactStatus { peer: peer.clone(), detail: None });
+            self.emit(BackendEvent::ContactStatus { peer: peer.clone(), detail: None, text: String::new() });
             self.emit(BackendEvent::Presence {
                 peer,
                 online: false,
@@ -460,6 +464,9 @@ impl Manager {
         };
         self.emit(BackendEvent::Roster(update));
         for (peer, visible, online) in presence {
+            if !visible {
+                self.emit(BackendEvent::ContactStatus { peer: peer.clone(), detail: None, text: String::new() });
+            }
             self.emit(BackendEvent::Presence {
                 peer,
                 visible,
@@ -495,7 +502,7 @@ impl Manager {
             return;
         }
         let now = chrono::Utc::now();
-        let (visible, online, detail) = {
+        let (visible, online, detail, text) = {
             let mut data = self.data.lock().unwrap();
             if !data.online {
                 return;
@@ -511,7 +518,7 @@ impl Manager {
                 }
                 let devices = data.details.entry(peer.clone()).or_default();
                 if kind.is_empty() {
-                    devices.insert(from.into(), crate::contact_status::parse(root, now));
+                    devices.insert(from.into(), (crate::contact_status::parse(root, now), crate::contact_status::status_message(root)));
                 } else {
                     devices.remove(from);
                 }
@@ -522,7 +529,10 @@ impl Manager {
             let detail = data
                 .details
                 .get(&peer)
-                .and_then(|devices| crate::contact_status::best(devices.values().copied()));
+                .and_then(|devices| crate::contact_status::best(devices.values().map(|(detail, _)| *detail)));
+            let text = data.details.get(&peer)
+                .and_then(|devices| devices.values().find(|(value, _)| Some(*value) == detail))
+                .map(|(_, text)| text.clone()).unwrap_or_default();
             (
                 visible,
                 visible
@@ -531,11 +541,13 @@ impl Manager {
                         .get(&peer)
                         .is_some_and(|resources| !resources.is_empty()),
                 detail,
+                text,
             )
         };
         self.emit(BackendEvent::ContactStatus {
             peer: peer.clone(),
             detail: if visible { detail } else { None },
+            text: if visible { text } else { String::new() },
         });
         self.emit(BackendEvent::Presence {
             peer,
@@ -1003,6 +1015,29 @@ mod status_tests {
     fn idle() -> String {
         let since = chrono::Utc::now() - chrono::Duration::try_minutes(30).unwrap();
         format!("<idle xmlns='urn:xmpp:idle:1' since='{}'/>", since.format("%Y-%m-%dT%H:%M:%SZ"))
+    }
+
+    #[test]
+    fn profile_status_text_follows_the_selected_resource_and_clears() {
+        let (manager, receive, epoch) = manager();
+        manager.apply_roster(epoch, roster("both")).unwrap();
+        receive.try_iter().for_each(drop);
+        presence(&manager, "bot", "", "<show>dnd</show><status>I am a cat. Type me !help</status>");
+        let texts = |receive: &mpsc::Receiver<Envelope>| receive.try_iter().filter_map(|event| match event.2 {
+            BackendEvent::ContactStatus { text, .. } => Some(text),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(texts(&receive), ["I am a cat. Type me !help"]);
+        presence(&manager, "desktop", "", "<status>Available on desktop</status>");
+        assert_eq!(texts(&receive), ["Available on desktop"], "text belongs to the most reachable resource");
+        presence(&manager, "desktop", " type='unavailable'", "");
+        assert_eq!(texts(&receive), ["I am a cat. Type me !help"]);
+        presence(&manager, "bot", "", "<show>dnd</show>");
+        assert_eq!(texts(&receive), [""]);
+        presence(&manager, "bot", "", "<show>dnd</show><status>Cat\u{202e}help</status>");
+        assert_eq!(texts(&receive), ["Cathelp"]);
+        manager.apply_roster(epoch, roster("none")).unwrap();
+        assert_eq!(texts(&receive), [""], "revoking presence must discard status text");
     }
 
     #[test]
