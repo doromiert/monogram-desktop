@@ -38,6 +38,20 @@ for a network refresh. Names are sanitized, ellipsized and available in tooltips
 Rings show one segment per active story up to 64 visible segments; above that
 count, contiguous groups share a segment, which stays unread if any story in
 that group is unseen. This visual cap does not limit publishing or viewing.
+The viewer downloads and prepares the next active story ahead of navigation:
+images are decoded through the sandbox and verified videos preroll paused and
+muted. Prepared media switches in immediately, without a loading flash. When
+media is not ready yet, the previous frame stays visible and the next story's
+timer waits until its media appears; download failures still offer Retry.
+Lookahead is limited to one story, remains account-scoped, and is cancelled on
+close or when superseded. Videos still downloading retain progressive playback.
+The four most recently viewed decoded images are retained in a viewer-local
+least-recently-used cache, so backward and repeated forward navigation can swap
+them in immediately too. Cache entries match the account and story media identity,
+and are released on close. Animated images restart from their cached first frame;
+video players are not retained by this revisit cache.
+The viewer draws its progress row within the viewer bounds and shows the local
+`HH:MM` publication time next to “Today”.
 
 Remote video stories autoplay through the app-wide sandboxed progressive player.
 Stories buffer 500 ms before starting/resuming and rebuffer below 100 ms, rather
