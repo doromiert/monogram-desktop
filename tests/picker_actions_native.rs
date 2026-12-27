@@ -595,5 +595,137 @@ fn picker_zoom_collapse_pack_editor_and_sticker_pending_bubble() {
     assert!(find::<gtk::ProgressBar>(&bubble, &|_| true).is_none());
     assert!(find::<gtk::Spinner>(&bubble, &|_| true).is_some());
     assert!(find::<gtk::Label>(&bubble, &|l| l.text() == "not shown.webp").is_none());
+    let sticker = find::<gtk::Button>(&bubble, &|b| {
+        b.has_css_class("message-sticker-tile")
+    }).expect("chat stickers must offer lightweight enlargement");
+    physical(&ui, &sticker.clone().upcast(), &["click", "1"]);
+    assert!(!ui.picker_zoom.is_active(), "ordinary click opened sticker enlargement");
+    assert!(ui.active_media.borrow().is_none(), "sticker opened the media viewer");
+    let hold = sticker.observe_controllers().into_iter().flatten()
+        .find_map(|controller| controller.downcast::<gtk::GestureLongPress>().ok())
+    .expect("chat hold gesture");
+    assert!(!hold.is_touch_only(), "chat sticker preview must support mouse holds");
+    hold.emit_by_name::<()>("pressed", &[&0_f64, &0_f64]);
+    assert!(ui.picker_zoom.is_active(), "hold did not enlarge");
+    assert!(find::<gtk::Popover>(&bubble, &|p| p.is_visible()).is_none());
+    ui.picker_zoom.hide();
+    physical(&ui, &sticker.clone().upcast(), &["mousedown", "1", "sleep", "0.5"]);
+    assert!(ui.picker_zoom.is_active(), "mouse hold did not enlarge sticker");
+    physical(&ui, &sticker.clone().upcast(), &["mouseup", "1"]);
+    wait(|| !ui.picker_zoom.is_active());
+    assert_eq!(sent.get(), 0, "preview release sent a sticker");
+
+    // Exercise the received-attachment path too, including enlarged-resolution decoding.
+    let mut attachment = crate::file_share::Attachment::bare(
+        "https://fixture.invalid/enlarged-sticker.png",
+    ).unwrap();
+    attachment.sticker = true;
+    attachment.mime = "image/png".into();
+    let root = crate::downloads::account_root(owner).unwrap();
+    std::fs::copy(&pack.items[0].file, root.join(attachment.key())).unwrap();
+    ui.state.borrow_mut().current_mut().messages = vec![Message {
+        id: "received-sticker".into(),
+        kind: "file".into(),
+        attachment: Some(attachment),
+        ..Default::default()
+    }];
+    ui.render_messages(true);
+    let received = || {
+        ui.bubbles.borrow().get("received-sticker").and_then(|bubble| {
+            find::<gtk::Button>(bubble, &|b| b.has_css_class("message-sticker-tile") && b.is_visible())
+        })
+    };
+    wait(|| received().is_some_and(|b| b.is_mapped()));
+    let received = received().unwrap();
+    received.observe_controllers().into_iter().flatten()
+        .find_map(|controller| controller.downcast::<gtk::GestureLongPress>().ok())
+        .expect("received sticker hold gesture")
+        .emit_by_name::<()>("pressed", &[&0_f64, &0_f64]);
+    assert!(ui.picker_zoom.is_active(), "received sticker did not enlarge");
+    wait(|| {
+        // The thumbnail is removed only after the independent high-quality frame arrives.
+        find::<gtk::Picture>(&ui.picker_zoom.root.clone().upcast(), &|p| {
+            p.paintable().is_none()
+        }).is_some()
+            && find::<gtk::Picture>(&ui.picker_zoom.root.clone().upcast(), &|p| {
+                p.paintable().is_some()
+            }).is_some()
+    });
+    assert!(ui.active_media.borrow().is_none());
+    ui.state.borrow_mut().current_mut().messages.clear();
+    ui.render_messages(true);
+    assert!(!ui.picker_zoom.is_active(), "removed message retained its preview");
+    ui.window.close();
+}
+
+#[test]
+#[ignore = "requires private KWin Wayland and Secret Service"]
+fn chat_sticker_preview_uses_hold_not_click() {
+    let ui = app();
+    let sticker = gtk::Button::with_label("sticker fixture");
+    sticker.set_widget_name("chat-sticker");
+    sticker.add_css_class("message-sticker-tile");
+    crate::picker_zoom::attach_chat(&ui, &sticker);
+    ui.overlay.add_overlay(&sticker);
+    ui.window.present();
+    wait(|| sticker.is_mapped() && sticker.width() > 0);
+
+    physical(&ui, &sticker.clone().upcast(), &["click", "1"]);
+    assert!(!ui.picker_zoom.is_active(), "ordinary click opened sticker enlargement");
+
+    physical(&ui, &sticker.clone().upcast(), &["mousedown", "1", "sleep", "0.5"]);
+    assert!(ui.picker_zoom.is_active(), "mouse hold did not enlarge sticker");
+    physical(&ui, &sticker.clone().upcast(), &["mouseup", "1"]);
+    wait(|| !ui.picker_zoom.is_active());
+    ui.window.close();
+}
+
+#[test]
+#[ignore = "requires private KWin Wayland and Secret Service"]
+fn sticker_preview_stays_picker_sized_after_high_quality_frame() {
+    let ui = app();
+    // Chat bubbles retain a large decoded texture inside an AspectImage; unlike picker tiles,
+    // the texture is already larger than the enlargement's logical display size.
+    let source = crate::widgets::AspectImage::thumbnail(168, true);
+    source.set_paintable(Some(gtk::gdk::MemoryTexture::new(
+        1024,
+        1024,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(vec![0xff; 1024 * 1024 * 4]),
+        1024 * 4,
+    ).upcast()));
+    let button = gtk::Button::builder().child(&source)
+        .halign(gtk::Align::Start).valign(gtk::Align::Start).build();
+    ui.overlay.add_overlay(&button);
+    let pending = Rc::new(std::cell::RefCell::new(None));
+    let loading = pending.clone();
+    crate::picker_zoom::set_hq(&button, Rc::new(move |picture, ready, _| {
+        // Keep the worker's first frame pending until the initial preview has been laid out.
+        loading.replace(Some((picture.clone(), ready)));
+    }));
+    ui.window.present();
+    wait(|| button.is_mapped() && button.width() > 0);
+    crate::picker_zoom::attach_chat(&ui, &button);
+    button.observe_controllers().into_iter().flatten()
+        .find_map(|controller| controller.downcast::<gtk::GestureLongPress>().ok())
+        .unwrap()
+        .emit_by_name::<()>("pressed", &[&0_f64, &0_f64]);
+    wait(|| ui.picker_zoom.root.width() > 0);
+    assert_eq!(ui.picker_zoom.root.width(), 240, "initial chat texture inflated preview width");
+    assert_eq!(ui.picker_zoom.root.height(), 240, "initial chat texture inflated preview height");
+    let (high, ready) = pending.borrow_mut().take().unwrap();
+    high.set_paintable(Some(&gtk::gdk::MemoryTexture::new(
+        512,
+        512,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(vec![0xff; 512 * 512 * 4]),
+        512 * 4,
+    )));
+    ready();
+    wait(|| high.width() > 0);
+    assert_eq!(high.width(), 240, "high-quality handoff changed preview width");
+    assert_eq!(high.height(), 240, "high-quality handoff changed preview height");
+    assert_eq!(ui.picker_zoom.root.width(), 240);
+    assert_eq!(ui.picker_zoom.root.height(), 240);
     ui.window.close();
 }

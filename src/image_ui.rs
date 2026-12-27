@@ -338,6 +338,7 @@ impl Ui {
         button.add_css_class("message-media-tile");
         if sticker {
             button.add_css_class("message-sticker-tile");
+            crate::picker_zoom::attach_chat(self, &button);
         }
         let stage = gtk::Overlay::builder().child(&button).halign(gtk::Align::Start).build();
         let motion_button = crate::motion_photo_ui::button();
@@ -402,6 +403,9 @@ impl Ui {
                 let priority = if ui.in_chat_viewport(&location) { 2 } else { 0 };
                 match ui.image_with_priority(&file, &path, edge, priority, ready.is_some()) {
                     Some(Ok(image)) => {
+                        if sticker {
+                            crate::picker_zoom::set_file_hq(&button, path.clone(), file.clone());
+                        }
                         if let Some(preview) = preview.as_ref() {
                             preview.stop();
                             button.set_can_target(true);

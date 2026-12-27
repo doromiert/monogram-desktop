@@ -1,5 +1,17 @@
 # Feature parity ledger
 
+Desktop chat stickers now reuse the picker's lightweight artwork-only enlargement,
+not the media viewer: mouse or touch hold previews until release; ordinary click
+does not open it. Sticker-list hold-to-preview/browse remains unchanged.
+Image/TGS attachments decode enlarged artwork through the existing authenticated,
+sandboxed image pipeline; video stickers reuse their live paintable. Pending local
+pack stickers also offer enlargement. Focused headless regressions verify mouse
+hold/release (not click) and a 240px preview before and after a delayed high-quality
+frame replaces a 1024px chat texture. Both image layers are excluded from layout
+measurement to prevent the initial full-size flash. Full picker/attachment
+acceptance, physical touch execution and mobile parity remain unverified (the
+mobile reference checkout is unavailable).
+
 Desktop participant lists now refresh immediately when background member discovery
 finishes, showing disclosed offline members without waiting for another presence
 event. Permission loss removes those entries; existing room-access and encryption

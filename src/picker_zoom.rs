@@ -1,4 +1,4 @@
-//! Hold still to preview; motion after opening browses other picker tiles.
+//! Shared lightweight sticker enlargement: hold picker tiles or chat stickers.
 use crate::ui::Ui;
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -22,6 +22,12 @@ fn hq_of(widget: &gtk::Widget) -> Option<Hq> {
     unsafe { widget.data::<Hq>(HQ_KEY).map(|hq| hq.as_ref().clone()) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    PickerHold,
+    ChatHold,
+}
+
 pub(crate) struct PickerZoom {
     pub root: gtk::Box,
     /// Dims the whole window behind the preview.
@@ -31,6 +37,8 @@ pub(crate) struct PickerZoom {
     high: RefCell<Option<gtk::Picture>>,
     cancel: RefCell<Option<gtk::gio::Cancellable>>,
     active: Cell<bool>,
+    /// Picker and chat previews are both driven by a held gesture.
+    mode: Cell<Mode>,
     shown: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
     binding: RefCell<Option<glib::Binding>>,
 }
@@ -44,10 +52,18 @@ impl PickerZoom {
         root.add_css_class("picker-zoom");
         let picture = gtk::Picture::new();
         picture.set_content_fit(gtk::ContentFit::Contain);
+        picture.set_can_shrink(true);
         picture.set_can_target(false);
         picture.set_size_request(240, 240);
         let stage = gtk::Overlay::new();
-        stage.set_child(Some(&picture));
+        // A Picture's size request is only a minimum: a chat texture can still request 1024px.
+        // Keep both artwork layers out of measurement, including before the HQ frame is ready.
+        let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        slot.set_size_request(240, 240);
+        slot.set_can_target(false);
+        stage.set_child(Some(&slot));
+        stage.add_overlay(&picture);
+        stage.set_measure_overlay(&picture, false);
         root.append(&stage);
         let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
         scrim.set_can_target(false);
@@ -61,6 +77,7 @@ impl PickerZoom {
             cancel: RefCell::new(None),
             picture,
             active: Cell::new(false),
+            mode: Cell::new(Mode::PickerHold),
             shown: RefCell::new(None),
             binding: RefCell::new(None),
         })
@@ -142,9 +159,11 @@ impl PickerZoom {
         // A new picture for every preview, so nothing keeps loading after it closes.
         let high = gtk::Picture::new();
         high.set_content_fit(gtk::ContentFit::Contain);
+        high.set_can_shrink(true);
         high.set_can_target(false);
         high.set_size_request(240, 240);
         self.stage.add_overlay(&high);
+        self.stage.set_measure_overlay(&high, false);
         let cancel = gtk::gio::Cancellable::new();
         let low = self.picture.downgrade();
         let ready: Rc<dyn Fn()> = Rc::new(move || {
@@ -171,9 +190,16 @@ impl PickerZoom {
         self.end_high();
         self.shown.replace(None);
         self.active.set(false);
+        self.mode.set(Mode::PickerHold);
         self.root.set_visible(false);
         self.scrim.set_visible(false);
         self.picture.set_paintable(gdk::Paintable::NONE);
+    }
+    fn hide_source(&self, widget: &gtk::Widget) {
+        let shown = self.shown.borrow().as_ref().and_then(|w| w.upgrade());
+        if shown.as_ref() == Some(widget) {
+            self.hide();
+        }
     }
     pub fn install(self: &Rc<Self>, ui: &Rc<Ui>) {
         let motion = gtk::EventControllerMotion::new();
@@ -183,7 +209,7 @@ impl PickerZoom {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            if !ui.picker_zoom.is_active() {
+            if !ui.picker_zoom.is_active() || ui.picker_zoom.mode.get() != Mode::PickerHold {
                 return;
             }
             if !controller
@@ -212,16 +238,28 @@ impl PickerZoom {
         release.set_propagation_phase(gtk::PropagationPhase::Capture);
         let zoom = Rc::downgrade(self);
         release.connect_event(move |_, event| {
-            if event.event_type() == gdk::EventType::ButtonRelease {
-                if let Some(zoom) = zoom.upgrade() {
-                    if zoom.is_active() {
-                        zoom.hide();
-                    }
-                }
+            let Some(zoom) = zoom.upgrade().filter(|zoom| zoom.is_active()) else {
+                return glib::Propagation::Proceed;
+            };
+            if matches!(event.event_type(), gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd | gdk::EventType::TouchCancel) {
+                zoom.hide();
             }
             glib::Propagation::Proceed
         });
         ui.window.add_controller(release);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let zoom = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape
+                && let Some(zoom) = zoom.upgrade().filter(|zoom| zoom.is_active())
+            {
+                zoom.hide();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        ui.window.add_controller(keys);
         let zoom = Rc::downgrade(self);
         ui.window.connect_is_active_notify(move |window| {
             if !window.is_active() {
@@ -232,6 +270,54 @@ impl PickerZoom {
         });
     }
 }
+/// Chat stickers use the same hold-to-preview behavior as sticker-list tiles.
+pub(crate) fn attach_chat(ui: &Rc<Ui>, button: &gtk::Button) {
+    let hold = gtk::GestureLongPress::new();
+    hold.set_button(gdk::BUTTON_PRIMARY);
+    hold.set_delay_factor(0.7);
+    hold.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let zoom = Rc::downgrade(&ui.picker_zoom);
+    let target = button.downgrade();
+    hold.connect_pressed(move |gesture, _, _| {
+        if let (Some(zoom), Some(target)) = (zoom.upgrade(), target.upgrade()) {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            zoom.mode.set(Mode::ChatHold);
+            zoom.show(target.upcast_ref());
+        }
+    });
+    button.add_controller(hold);
+
+    let zoom = Rc::downgrade(&ui.picker_zoom);
+    button.connect_unmap(move |button| {
+        if let Some(zoom) = zoom.upgrade() {
+            zoom.hide_source(button.upcast_ref());
+        }
+    });
+}
+
+/// Re-decode authenticated image/TGS artwork at sticker resolution, not the bubble's thumbnail
+/// resolution. The disposable high-quality picture owns playback, which stops when it closes.
+pub(crate) fn set_file_hq(
+    widget: &impl IsA<gtk::Widget>,
+    path: std::path::PathBuf,
+    file: crate::file_share::Attachment,
+) {
+    set_hq(widget, Rc::new(move |picture, ready, cancel| {
+        let (path, file) = (path.clone(), file.clone());
+        crate::image_loader::play_input(
+            picture, 512, move |_| !cancel.is_cancelled(),
+            move |picture, texture| {
+                picture.set_paintable(Some(&texture));
+                ready();
+            },
+            true,
+            move || crate::downloads::verified_input(
+                &path, &file, &std::sync::atomic::AtomicBool::new(false),
+            ),
+        );
+    }));
+}
+
 pub(crate) fn attach(ui: &Rc<Ui>, button: &gtk::Button, skip: Rc<Cell<bool>>) {
     button.add_css_class("picker-previewable");
     let press = gtk::GestureLongPress::new();
@@ -250,14 +336,15 @@ pub(crate) fn attach(ui: &Rc<Ui>, button: &gtk::Button, skip: Rc<Cell<bool>>) {
         if let (Some(ui), Some(button)) = (weak.upgrade(), target.upgrade()) {
             skip.set(true);
             gesture.set_state(gtk::EventSequenceState::Claimed);
+            ui.picker_zoom.mode.set(Mode::PickerHold);
             ui.picker_zoom.show(button.upcast_ref());
         }
     });
     button.add_controller(press);
     let weak = Rc::downgrade(ui);
-    button.connect_unmap(move |_| {
+    button.connect_unmap(move |button| {
         if let Some(ui) = weak.upgrade() {
-            ui.picker_zoom.hide();
+            ui.picker_zoom.hide_source(button.upcast_ref());
         }
     });
 }

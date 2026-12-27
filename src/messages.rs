@@ -1203,6 +1203,25 @@ impl Ui {
             let weak = Rc::downgrade(self);
             let parent = bubble.as_box().downgrade();
             press.connect_pressed(move |g, x, y| {
+                if parent.upgrade().is_some_and(|parent| {
+                    let Some(mut target) = parent.pick(x, y, gtk::PickFlags::DEFAULT) else {
+                        return false;
+                    };
+                    loop {
+                        if target.has_css_class("message-sticker-tile") {
+                            return true;
+                        }
+                        if target == parent {
+                            return false;
+                        }
+                        let Some(next) = target.parent() else {
+                            return false;
+                        };
+                        target = next;
+                    }
+                }) {
+                    return;
+                }
                 g.set_state(gtk::EventSequenceState::Claimed);
                 if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
                     ui.message_menu(&parent, &id, x, y)

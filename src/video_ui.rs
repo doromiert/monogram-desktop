@@ -473,6 +473,11 @@ impl Ui {
         button.set_widget_name(&id);
         button.add_css_class("shared-media-tile");
         button.add_css_class("message-media-tile");
+        if file.sticker {
+            button.add_css_class("message-sticker-tile");
+            button.set_tooltip_text(Some("View sticker"));
+            crate::picker_zoom::attach_chat(self, &button);
+        }
         let stage = gtk::Overlay::builder().child(&button).build();
         stage.set_halign(gtk::Align::Start);
         let progress = gtk::DrawingArea::new();
