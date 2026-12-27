@@ -15,6 +15,7 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             libsecret-1-dev \
             libssl-dev \
+            protobuf-compiler \
             pkg-config
       - name: Clippy warning gate
         run: python3 tools/clippy-warning-gate.py
