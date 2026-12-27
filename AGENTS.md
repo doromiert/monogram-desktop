@@ -21,6 +21,12 @@ grows. Do not add warnings to the baseline to bypass a new diagnostic; use
 the warnings and confirming that any increases are intentional. The baseline
 exists while the repository's existing warnings are cleaned up incrementally.
 
+Do not run `cargo test` (including filtered or targeted test commands). It can
+exhaust available memory on this machine. Use `cargo check` for compile
+verification unless the user explicitly approves another command. If tests are
+explicitly approved, run them with `CARGO_BUILD_JOBS=1`; do not set that limit
+for `cargo check`, `cargo build`, or `cargo run`.
+
 ## Pull requests after a push (required)
 
 Applies only to commits that were actually pushed, never local ones.
