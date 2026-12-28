@@ -1,4 +1,20 @@
 use adw::prelude::*;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(unix)]
+static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn record_sigint(_: libc::c_int) {
+    SIGINT_RECEIVED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn take_sigint_request(received: &AtomicBool) -> bool {
+    received.swap(false, Ordering::Relaxed)
+}
+
 mod account_deletion;
 mod adhoc;
 mod adhoc_ui;
@@ -7,16 +23,22 @@ mod attachment_ui;
 mod audio_ui;
 mod avatar;
 mod avatar_ui;
+mod banner;
+mod banner_ui;
+mod caps;
 mod blocking;
 mod blocking_ui;
 mod clipboard_upload;
+mod link_cleaner;
 mod drop_files;
+mod chat_groups_ui;
 mod chat_states;
 mod composer_view;
 mod chat_navigation;
 mod contact_access;
 mod contact_details;
 mod contact_details_ui;
+mod context_menu;
 mod contact_access_ui;
 mod composer_attachments_ui;
 mod credentials;
@@ -25,8 +47,15 @@ mod keepassxc;
 mod keepassxc_ui;
 mod crypto;
 mod dialogs;
+mod translation;
 mod download_smoke;
+mod download_card;
 mod downloads;
+mod gcm_offset;
+mod mp4_tail;
+mod video_records;
+mod video_preview_run;
+mod progressive_video_ui;
 mod emoji_completion;
 mod emoji_picker_ui;
 mod emoji_preferences;
@@ -34,6 +63,7 @@ mod favorite_order_store;
 mod encryption_policy;
 mod file_share;
 mod folder_actions;
+mod folder_tab_style;
 mod folders;
 mod forwarding;
 mod formatting;
@@ -46,6 +76,10 @@ mod monero_settings_ui;
 mod monero_settings;
 mod lan_sync;
 mod lan_sync_ui;
+mod gif_progressive_ui;
+mod gif_providers;
+mod gif_star;
+mod gif_stream;
 mod gifs;
 mod history_window;
 mod history_window_ui;
@@ -57,13 +91,19 @@ mod iq;
 mod legacy_polls;
 mod legacy_inline;
 mod link_preview_logic;
+mod link_preview_sources;
 mod link_preview_ui;
+mod link_metadata;
 mod link_previews;
+mod platform_media;
+mod preview_video;
 mod live_actions;
 mod lottie;
 mod markdown;
+mod focus_pause;
 mod media;
 mod media_caption;
+mod media_cache_ui;
 mod media_library_ui;
 mod media_store;
 mod motion_photo;
@@ -76,22 +116,38 @@ mod preview_cache;
 mod polls;
 mod polls_ui;
 mod protocol;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Unix socket primitives are staged until the backend service is integrated"
+    )
+)]
+mod service_transport;
+mod wire;
 mod profiles;
 mod profile_ui;
 mod pq_security_ui;
 mod read_markers;
+mod profile_avatar;
 mod read_state;
 mod request_logic;
 #[allow(dead_code)] // Reached from the editor dialog in the next authoring step.
 mod media_author_run;
 #[allow(dead_code)] // Reached from the editor dialog in the next authoring step.
 mod media_authoring;
+mod strip_audio;
+mod strip_image;
+mod attachment_names;
+mod send_modes_ui;
+mod send_prep;
 mod animated_emoji_ui;
 mod audio_bubble_ui;
 mod audio_check;
 mod audio_player;
 mod audio_preview_run;
 mod client_commands_ui;
+mod sed_edit;
 mod confined;
 mod crop_area;
 mod noto_emoji;
@@ -100,12 +156,15 @@ mod picture_editor_ui;
 mod sysinfo;
 mod message_failures;
 mod text_safety;
+mod typing_ui;
 mod toast_routing;
 mod room_members_ui;
 mod room_ui;
 mod rooms;
 mod send_policy_ui;
 mod selection_actions;
+mod link_rules;
+mod scheduled;
 mod send_queue;
 mod send_animation;
 mod message_gestures;
@@ -116,6 +175,7 @@ mod smoke;
 mod spoilers;
 mod stories;
 mod stories_ui;
+mod tray;
 mod storage;
 mod transport;
 mod ui;
@@ -128,6 +188,7 @@ mod camera;
 mod camera_ui;
 mod components;
 mod contact_status;
+mod activity;
 mod hat_color;
 mod last_activity;
 mod last_activity_ui;
@@ -138,10 +199,10 @@ mod voice_ui;
 #[cfg(test)]
 mod runtime_guard;
 mod widgets;
-thread_local! {static SMOKE_TICK: std::cell::Cell<std::time::Instant> = std::cell::Cell::new(std::time::Instant::now()); static SMOKE_MAX_GAP: std::cell::Cell<u128> = const{std::cell::Cell::new(0)};}
+thread_local! {static SMOKE_TICK: std::cell::Cell<std::time::Instant> = std::cell::Cell::new(std::time::Instant::now()); static SMOKE_MAX_GAP: std::cell::Cell<u128> = const{std::cell::Cell::new(0)}; static SMOKE_STAGE: std::cell::Cell<usize> = const{std::cell::Cell::new(0)}; static SMOKE_MAX_STAGE: std::cell::Cell<usize> = const{std::cell::Cell::new(0)};}
 fn main() -> gtk::glib::ExitCode {
     if std::env::args().any(|a|a=="--smoke-test") {
-    gtk::glib::timeout_add_local(std::time::Duration::from_millis(4),||{let now=std::time::Instant::now();let gap=SMOKE_TICK.with(|t|now.duration_since(t.replace(now)).as_millis());SMOKE_MAX_GAP.with(|m|m.set(m.get().max(gap)));gtk::glib::ControlFlow::Continue});
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(4),||{let now=std::time::Instant::now();let gap=SMOKE_TICK.with(|t|now.duration_since(t.replace(now)).as_millis());SMOKE_MAX_GAP.with(|m|if gap>m.get(){m.set(gap);SMOKE_MAX_STAGE.with(|s|s.set(SMOKE_STAGE.with(|c|c.get())));});gtk::glib::ControlFlow::Continue});
     }
 
     let started = std::time::Instant::now();
@@ -185,6 +246,25 @@ fn main() -> gtk::glib::ExitCode {
             },
         )
         .build();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            record_sigint as *const () as libc::sighandler_t,
+        );
+    }
+    #[cfg(unix)]
+    {
+        let signal_app = app.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+            if take_sigint_request(&SIGINT_RECEIVED) {
+                signal_app.quit();
+                gtk::glib::ControlFlow::Break
+            } else {
+                gtk::glib::ControlFlow::Continue
+            }
+        });
+    }
     app.connect_open(|app,files,_| {
         app.activate();
         OPEN_FILES.with(|pending| pending.borrow_mut().extend(files.iter().take(16).cloned()));
@@ -516,6 +596,24 @@ fn present_window(
 }
 thread_local! {static ROOT:std::cell::RefCell<Option<std::rc::Rc<ui::Ui>>>=const{std::cell::RefCell::new(None)};}
 
+#[cfg(all(test, unix))]
+mod sigint_tests {
+    use super::*;
+
+    #[test]
+    fn sigint_request_is_consumed_once() {
+        let received = AtomicBool::new(false);
+        assert!(!take_sigint_request(&received));
+        received.store(true, Ordering::Relaxed);
+        assert!(take_sigint_request(&received));
+        assert!(!take_sigint_request(&received));
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/native_input.rs"]
+mod native_input;
+
 #[cfg(test)]
 #[path = "../tests/picker_actions_native.rs"]
 mod picker_actions_native;
@@ -523,6 +621,9 @@ mod picker_actions_native;
 #[cfg(test)]
 #[path = "../tests/room_restore_native.rs"]
 mod room_restore_native;
+#[cfg(test)]
+#[path = "../tests/archive_prosody_native.rs"]
+mod archive_prosody_native;
 
 thread_local! {static OPEN_FILES:std::cell::RefCell<Vec<gtk::gio::File>>=const{std::cell::RefCell::new(Vec::new())};}
 

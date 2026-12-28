@@ -199,7 +199,6 @@ struct SharedQuickRow {
     title: String,
     heading: RefCell<glib::WeakRef<gtk::Label>>,
     heading_opacity: Cell<f64>,
-    emojis: Vec<String>,
     row: gtk::Box,
     buttons: Vec<(String, gtk::Button)>,
     height: i32,
@@ -212,6 +211,10 @@ struct EmojiSurface {
     /// created on every message right-click, and rebuilding every category there made the
     /// context menu appear late.
     lazy: Cell<bool>,
+    /// Only the Recent list is out of date (an emoji was just used). Rebuilding the whole catalog
+    /// on every click froze the picker for about a second and reset its scroll position, so it is
+    /// rebuilt the next time the picker is shown instead.
+    stale: Cell<bool>,
     batched: bool,
     refresh_revision: Cell<u64>,
     ui: Weak<Ui>,
@@ -227,7 +230,6 @@ struct EmojiSurface {
     emoji_label: gtk::Label,
     emoji_scroll: gtk::ScrolledWindow,
     model: gio::ListStore,
-    list: gtk::ListView,
     columns: usize,
     anchors: RefCell<std::collections::BTreeMap<i32, u32>>,
     favorite_keys: RefCell<Vec<String>>,
@@ -240,36 +242,17 @@ struct EmojiSurface {
 }
 
 impl EmojiSurface {
-    fn new(
-        ui: &Rc<Ui>,
-        columns: u32,
-        height: Option<i32>,
-        activate: impl Fn(&Rc<Ui>, &str) + 'static,
-    ) -> Rc<Self> {
-        Self::build(ui, columns, height, false, activate)
-    }
-
-    /// Like `new`, but the catalog list is only built by `ensure_built` (first expansion).
-    fn new_lazy(
-        ui: &Rc<Ui>,
-        columns: u32,
-        height: Option<i32>,
-        activate: impl Fn(&Rc<Ui>, &str) + 'static,
-    ) -> Rc<Self> {
-        Self::build(ui, columns, height, true, activate)
-    }
-
     fn ensure_built(self: &Rc<Self>) {
         if self.lazy.replace(false) {
             self.refresh();
         }
     }
 
-    fn build(
+    /// Build the catalog list only on first expansion via `ensure_built`.
+    fn new_lazy(
         ui: &Rc<Ui>,
         columns: u32,
         height: Option<i32>,
-        lazy: bool,
         activate: impl Fn(&Rc<Ui>, &str) + 'static,
     ) -> Rc<Self> {
         let surface = Rc::new_cyclic(|surface: &Weak<EmojiSurface>| {
@@ -333,7 +316,8 @@ impl EmojiSurface {
             let favorite_preview = favorite_order::Preview::new(&scrolling);
             root.append(&favorite_preview);
             Self {
-                lazy: Cell::new(lazy),
+                lazy: Cell::new(true),
+                stale: Cell::new(false),
                 batched: height.is_none(),
                 refresh_revision: Cell::new(0),
                 ui: Rc::downgrade(ui),
@@ -349,7 +333,6 @@ impl EmojiSurface {
                 emoji_label,
                 emoji_scroll: scrolling,
                 model,
-                list,
                 columns: columns as usize,
                 anchors: RefCell::new(Default::default()),
                 favorite_keys: RefCell::new(Vec::new()),
@@ -382,9 +365,14 @@ impl EmojiSurface {
             }
         });
         surface.populate_categories();
-        if !lazy {
-            surface.refresh();
-        }
+        let weak = Rc::downgrade(&surface);
+        surface.root.connect_map(move |_| {
+            if let Some(surface) = weak.upgrade() {
+                if surface.stale.replace(false) && !surface.lazy.get() {
+                    surface.refresh();
+                }
+            }
+        });
         surface
     }
 
@@ -502,6 +490,7 @@ impl EmojiSurface {
     }
 
     fn refresh(self: &Rc<Self>) {
+        self.stale.set(false);
         let revision = self.refresh_revision.get().wrapping_add(1);
         self.refresh_revision.set(revision);
         if let Some(page) = self.custom_page.borrow().as_ref().cloned() {
@@ -520,7 +509,6 @@ impl EmojiSurface {
         }
         let query = self.query.borrow().clone();
         let searching = !query.trim().is_empty();
-        let catalog = crate::emoji_completion::catalog();
         let favorite_entries = preferences
             .favorites
             .iter()
@@ -532,8 +520,6 @@ impl EmojiSurface {
                 .map(|entry| favorite_order::emoji_key(&entry.text))
                 .collect(),
         );
-        let mut rows = Vec::new();
-        let mut anchors = std::collections::BTreeMap::new();
         let shared = self.quick.borrow().clone();
         if let Some(shared) = &shared {
             let mut ordered = shared.buttons.iter().collect::<Vec<_>>();
@@ -554,62 +540,36 @@ impl EmojiSurface {
         if self.lazy.get() {
             return;
         }
-        let mut sections = Vec::new();
-        if searching {
-            sections.push((
-                -3,
-                "Search Results",
-                crate::emoji_completion::search(&query),
-                false,
-            ));
-        } else {
-            if shared.is_some() {
-                anchors.insert(-4, 0);
-                rows.push(glib::BoxedAnyObject::new(EmojiRow::Quick));
+        // Everything below is data only, so it is built on a worker thread; the list keeps showing
+        // the previous rows until the new ones are ready, and a result that a newer refresh has
+        // overtaken is dropped. Only the widgets are touched here, on the UI thread.
+        let columns = self.columns;
+        let has_quick = shared.is_some();
+        let recent = preferences.recent.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let built = gio::spawn_blocking(move || {
+                build_rows(&query, has_quick, favorite_entries, &recent, columns)
+            })
+            .await;
+            let Ok((rows, anchors)) = built else { return };
+            if let Some(surface) = weak
+                .upgrade()
+                .filter(|surface| surface.refresh_revision.get() == revision)
+            {
+                surface.apply_rows(rows, anchors, searching, revision);
             }
-            sections.push((-1, "Favorites", favorite_entries, true));
-            sections.push((
-                -2,
-                "Recent",
-                preferences
-                    .recent
-                    .iter()
-                    .filter_map(|emoji| crate::emoji_completion::catalog_entry(emoji).cloned())
-                    .collect(),
-                false,
-            ));
-            for (index, category) in EMOJI_CATEGORIES.iter().enumerate() {
-                sections.push((
-                    index as i32,
-                    category.title,
-                    catalog
-                        .iter()
-                        .filter(|entry| category.groups.contains(&entry.group))
-                        .cloned()
-                        .collect(),
-                    false,
-                ));
-            }
-        }
-        for (id, title, entries, favorite) in sections {
-            anchors.entry(id).or_insert(rows.len() as u32);
-            rows.push(glib::BoxedAnyObject::new(EmojiRow::Heading(title.into())));
-            if entries.is_empty() {
-                rows.push(glib::BoxedAnyObject::new(EmojiRow::Empty(if searching {
-                    "No matches"
-                } else if favorite {
-                    "No favorites yet"
-                } else {
-                    "No recent items yet"
-                })));
-            }
-            for entries in entries.chunks(self.columns) {
-                rows.push(glib::BoxedAnyObject::new(EmojiRow::Items(
-                    entries.to_vec(),
-                    favorite,
-                )));
-            }
-        }
+        });
+    }
+
+    fn apply_rows(
+        self: &Rc<Self>,
+        rows: Vec<EmojiRow>,
+        anchors: std::collections::BTreeMap<i32, u32>,
+        searching: bool,
+        revision: u64,
+    ) {
+        let rows: Vec<_> = rows.into_iter().map(glib::BoxedAnyObject::new).collect();
         self.anchors.replace(anchors);
         if !self.batched {
             self.model.splice(0, self.model.n_items(), &rows);
@@ -695,7 +655,7 @@ impl EmojiSurface {
                         .await
                         .is_ok()
                     {
-                        refresh_emoji_surfaces(&ui);
+                        mark_recent_stale(&ui);
                     }
                 }
             });
@@ -1048,8 +1008,100 @@ fn emoji_factory(surface: &Weak<EmojiSurface>) -> gtk::SignalListItemFactory {
     factory
 }
 
-pub(crate) fn refresh_emoji_surfaces(ui: &Rc<Ui>) {
-    let surfaces = EMOJI_SURFACES.with(|registry| {
+type CategorySections = Vec<(i32, &'static str, Vec<EmojiRow>)>;
+
+/// The fixed category rows for a column count. They never change, so they are built once instead
+/// of cloning the whole catalog on every refresh.
+fn category_sections(columns: usize) -> std::sync::Arc<CategorySections> {
+    static CACHE: std::sync::Mutex<
+        Vec<(usize, std::sync::Arc<CategorySections>)>,
+    > = std::sync::Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, sections)) = cache.iter().find(|(known, _)| *known == columns) {
+        return sections.clone();
+    }
+    let catalog = crate::emoji_completion::catalog();
+    let sections: CategorySections = EMOJI_CATEGORIES
+        .iter()
+        .enumerate()
+        .map(|(index, category)| {
+            let entries: Vec<EmojiEntry> = catalog
+                .iter()
+                .filter(|entry| category.groups.contains(&entry.group))
+                .cloned()
+                .collect();
+            let rows = entries
+                .chunks(columns)
+                .map(|chunk| EmojiRow::Items(chunk.to_vec(), false))
+                .collect();
+            (index as i32, category.title, rows)
+        })
+        .collect();
+    let sections = std::sync::Arc::new(sections);
+    cache.push((columns, sections.clone()));
+    sections
+}
+
+/// Builds the picker's rows and the section anchors. Plain data, safe off the UI thread.
+fn build_rows(
+    query: &str,
+    has_quick: bool,
+    favorites: Vec<EmojiEntry>,
+    recent: &[String],
+    columns: usize,
+) -> (Vec<EmojiRow>, std::collections::BTreeMap<i32, u32>) {
+    let searching = !query.trim().is_empty();
+    let mut rows: Vec<EmojiRow> = Vec::new();
+    let mut anchors = std::collections::BTreeMap::new();
+    let push_section = |rows: &mut Vec<EmojiRow>,
+                            anchors: &mut std::collections::BTreeMap<i32, u32>,
+                            id: i32,
+                            title: &str,
+                            body: Vec<EmojiRow>,
+                            empty: &'static str| {
+        anchors.entry(id).or_insert(rows.len() as u32);
+        rows.push(EmojiRow::Heading(title.into()));
+        if body.is_empty() {
+            rows.push(EmojiRow::Empty(empty));
+        }
+        rows.extend(body);
+    };
+    let chunked = |entries: Vec<EmojiEntry>, favorite: bool| -> Vec<EmojiRow> {
+        entries
+            .chunks(columns)
+            .map(|chunk| EmojiRow::Items(chunk.to_vec(), favorite))
+            .collect()
+    };
+    if searching {
+        let found = chunked(crate::emoji_completion::search(query), false);
+        push_section(&mut rows, &mut anchors, -3, "Search Results", found, "No matches");
+    } else {
+        if has_quick {
+            anchors.insert(-4, 0);
+            rows.push(EmojiRow::Quick);
+        }
+        push_section(&mut rows, &mut anchors, -1, "Favorites", chunked(favorites, true), "No favorites yet");
+        let used = recent
+            .iter()
+            .filter_map(|emoji| crate::emoji_completion::catalog_entry(emoji).cloned())
+            .collect();
+        push_section(&mut rows, &mut anchors, -2, "Recent", chunked(used, false), "No recent items yet");
+        for (id, title, body) in category_sections(columns).iter() {
+            push_section(&mut rows, &mut anchors, *id, title, body.clone(), "No recent items yet");
+        }
+    }
+    (rows, anchors)
+}
+
+/// An emoji was used: its Recent list is out of date. Cheap; each picker rebuilds when next shown.
+pub(crate) fn mark_recent_stale(ui: &Rc<Ui>) {
+    for surface in live_surfaces(ui) {
+        surface.stale.set(true);
+    }
+}
+
+fn live_surfaces(ui: &Rc<Ui>) -> Vec<Rc<EmojiSurface>> {
+    EMOJI_SURFACES.with(|registry| {
         let mut registry = registry.borrow_mut();
         registry
             .retain(|(owner, surface)| owner.upgrade().is_some() && surface.upgrade().is_some());
@@ -1062,8 +1114,11 @@ pub(crate) fn refresh_emoji_surfaces(ui: &Rc<Ui>) {
                     .and_then(|_| surface.upgrade())
             })
             .collect::<Vec<_>>()
-    });
-    for surface in surfaces {
+    })
+}
+
+pub(crate) fn refresh_emoji_surfaces(ui: &Rc<Ui>) {
+    for surface in live_surfaces(ui) {
         surface.refresh();
     }
 }
@@ -1561,7 +1616,6 @@ impl Ui {
             title: title.to_owned(),
             heading: RefCell::new(glib::WeakRef::new()),
             heading_opacity: Cell::new(0.),
-            emojis,
             row: choices.clone(),
             buttons,
             height: 40,
@@ -1761,7 +1815,7 @@ mod native_regressions {
     }
 
     #[test]
-    #[ignore = "requires isolated native 60Hz X11 display, xdotool, data roots and Secret Service"]
+    #[ignore = "requires private 60Hz KWin Wayland, data roots and Secret Service"]
     fn reaction_motion_keeps_frame_budget_and_text_selection() {
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramReactionMotionTest")
@@ -1907,7 +1961,7 @@ mod native_regressions {
                     gio::spawn_blocking(move ||texture.save_to_png(path)).await.unwrap().unwrap();
                 }
             }
-            let output = std::process::Command::new("xdotool")
+            let output = crate::native_input::command()
                 .args([
                     "search",
                     "--all",
@@ -1917,7 +1971,8 @@ mod native_regressions {
                     "--name",
                     "^Monogram$",
                 ])
-                .output()
+                .output_async()
+                .await
                 .unwrap();
             assert!(output.status.success());
             let window_id = String::from_utf8(output.stdout)
@@ -1926,12 +1981,11 @@ mod native_regressions {
                 .last()
                 .unwrap()
                 .to_owned();
-            let bounds = expand.compute_bounds(&ui.window).unwrap();
-            let x = (bounds.x() + bounds.width() / 2.).round().to_string();
-            let y = (bounds.y() + bounds.height() / 2.).round().to_string();
+            let (x, y) = crate::native_input::point(&expand, expand.width() as f32 / 2., expand.height() as f32 / 2.);
+            let (x, y) = (x.round().to_string(), y.round().to_string());
             gio::spawn_blocking(move || {
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args([
                             "mousemove",
                             "--sync",
@@ -1953,7 +2007,7 @@ mod native_regressions {
             assert!(morph.height() > 200);
             gio::spawn_blocking(|| {
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args(["click", "1"])
                         .status()
                         .unwrap()

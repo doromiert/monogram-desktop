@@ -624,7 +624,20 @@ impl Ui {
         true
     }
     pub(crate) fn pending_sticker_content(self:&Rc<Self>,message:&Message)->gtk::Box {
-        if let Some(item)=message.upload.as_ref().and_then(|draft|draft.local_sticker){self.pack_item_preview(item,168,false)}else{bx(true,0)}
+        let content = bx(true, 0);
+        if let Some(item) = message.upload.as_ref().and_then(|draft| draft.local_sticker) {
+            let button = gtk::Button::builder()
+                .child(&self.pack_item_preview(item, 168, false))
+                .tooltip_text("View sticker")
+                .halign(gtk::Align::Start)
+                .build();
+            button.add_css_class("shared-media-tile");
+            button.add_css_class("message-media-tile");
+            button.add_css_class("message-sticker-tile");
+            crate::picker_zoom::attach_chat(self, &button);
+            content.append(&button);
+        }
+        content
     }
     pub(crate) fn pack_item_preview(self:&Rc<Self>,item:i64,edge:i32,loading:bool)->gtk::Box {
         let content=bx(true,0);let picture=AspectImage::thumbnail(edge,true);let overlay=gtk::Overlay::new();overlay.set_child(Some(&picture));let spinner=gtk::Spinner::new();spinner.set_spinning(loading);spinner.set_visible(loading);spinner.set_halign(gtk::Align::Center);spinner.set_valign(gtk::Align::Center);overlay.add_overlay(&spinner);content.append(&overlay);let indicator=spinner.downgrade();

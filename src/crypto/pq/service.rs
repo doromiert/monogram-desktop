@@ -29,7 +29,7 @@ use std::{
 use tokio::sync::{mpsc as channel, oneshot};
 use tokio_xmpp::{jid::Jid, minidom::Element};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Review {
     pub peer: String,
     pub device: u32,
@@ -134,7 +134,7 @@ impl Handle {
         events: mpsc::Sender<Envelope>,
     ) -> Self {
         let (tx, requests) = channel::unbounded_channel();
-        let (incoming, frames) = channel::channel(32);
+        let (incoming, frames) = channel::channel(crate::crypto::INCOMING_CAPACITY);
         let (previews, preview) = channel::channel(150);
         let (stop, stopped) = oneshot::channel();
         let (account, notifications) = (owner.clone(), events.clone());
@@ -673,6 +673,14 @@ impl Worker {
                 {
                     continue;
                 }
+                // One missing session can put the entire device list on this path.
+                // Only fetch bundles for devices that still need one, except on recovery.
+                if !force && native::trust_record(&tx, peer, id)?.is_some()
+                    && native::has_session(&tx, peer, id)?
+                {
+                    result.push(Target { peer: peer.into(), device: id, bundle: None });
+                    continue;
+                }
             }
             let bundle = match self.observe(peer, id, force, conversation).await {
                 Ok(bundle) => bundle,
@@ -944,6 +952,9 @@ impl Worker {
                 .and_then(|header| bundle::positive(header.attr("sid")).ok())
                 == self.local.as_ref().map(|local| local.id)
         {
+            if frame.archive.is_some() {
+                self.archived_duplicate(&frame, room.as_ref(), true);
+            }
             return Ok(());
         }
         let (_, outer, _) = metadata(&self.owner, &frame, room.as_ref())
@@ -961,7 +972,28 @@ impl Worker {
         } else {
             &sender
         };
-        let blind = self.blind(&sender, Some(conversation))?;
+        // A message's own identity is never trusted. For a first-contact prekey message, take the
+        // sender's identity from their own PEP bundle (recorded under the blind policy) instead.
+        let local = self.local.as_ref().ok_or(Error::Incomplete)?;
+        let (local_id, owner) = (local.id, self.owner.clone());
+        if let Some(sid) = wire::prekey_sender(&frame.xml, &owner, local_id)
+            .filter(|sid| !(sender == owner && *sid == local_id))
+        {
+            let unknown = {
+                let key = native::peer_key(&sender, sid)?;
+                let tx = self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
+                tx.get(&format!("blocked/{key}"))?.is_none()
+                    && native::trust_record(&tx, &sender, sid)?.is_none()
+            };
+            if unknown && self.blind(&sender, Some(conversation))? {
+                // Failure only means receive() reports TrustRequired and the message is retried.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.observe(&sender, sid, false, Some(conversation)),
+                )
+                .await;
+            }
+        }
         let received = wire::receive(
             self.local.as_mut().unwrap(),
             &frame.xml,
@@ -974,7 +1006,6 @@ impl Worker {
                 receipt_to: frame.receipt_to,
                 room,
             },
-            blind,
         )
         .await?;
         self.deliver(received).await
@@ -1359,9 +1390,36 @@ impl Worker {
             }
         }
     }
+    // Duplicate ciphertext produces no decrypted event. Only acknowledge it
+    // when the original is already durable in this conversation.
+    fn archived_duplicate(&self, frame: &Frame, room: Option<&RoomContext>, own_echo: bool) {
+        let Some((peer, outer, _)) = metadata(&self.owner, frame, room) else { return };
+        let Ok(Some(history)) = self.history() else { return };
+        let id = if own_echo {
+            history.own_wire_id(&self.owner, &peer, &outer.wire_id).ok().flatten()
+        } else {
+            let route = match room {
+                Some(r) => Some((r.sender.author.clone(), r.sender.room.clone())),
+                None => payload::routing(&frame.xml).ok(),
+            };
+            route.and_then(|(sender, destination)| wire::digest(&frame.xml, &sender, &destination).ok())
+                .and_then(|digest| history.known(&self.owner, &peer, outer.own, &[format!("pq:{digest}")]))
+        };
+        if let Some(id) = id {
+            self.emit(BackendEvent::CryptoAliases {
+                peer, own: outer.own, id,
+                aliases: outer.aliases.into_iter().filter(|a| a.starts_with("archive:") || a.starts_with("room-archive:")).collect(),
+                markable_id: String::new(), legacy_sticker: false, legacy_reply: None,
+            });
+        }
+    }
+
     async fn receive(&mut self, frame: Frame, room: Option<RoomContext>) {
         if let Err(error) = self.incoming(frame.clone(), room.clone()).await {
             if matches!(error, Error::Invalid("PQ duplicate message")) {
+                if frame.archive.is_some() {
+                    self.archived_duplicate(&frame, room.as_ref(), false);
+                }
                 return;
             }
             if let Some(event) = unavailable(&self.owner, &frame, room.as_ref(), &describe(&error))
@@ -1409,12 +1467,17 @@ mod actor_tests {
             let hidden=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let hide=hidden.clone();
             let missing_contact=std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));let missing=missing_contact.clone();
             let missing_queries=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));let queried=missing_queries.clone();
+            let established_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let established = established_queries.clone();
             let (network,mut requests)=channel::unbounded_channel();let (events,_)=mpsc::channel();
             let server=tokio::spawn(async move{
                 const PUBSUB:&str="http://jabber.org/protocol/pubsub";
                 while let Some(Command::Iq{to,payload,reply,..})=requests.recv().await {
                     let requested=payload.get_child("items",PUBSUB).unwrap();let node=requested.attr("node").unwrap();let id=requested.children().next().unwrap().attr("id").unwrap();
                     if node==pep::BUNDLES && to==PEER && id=="84" {queried.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+                    if node == pep::BUNDLES && to == PEER && id == "83" {
+                        established.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let payload=if node==pep::DEVICES {
                         let ids=if to==OWNER {vec![81,82,84,85]}else {match missing.load(std::sync::atomic::Ordering::Acquire) {1=>vec![83,84],2=>vec![84],_=>vec![83]}};
                         let mut devices=Element::builder("devices",super::super::NS);
@@ -1442,6 +1505,16 @@ mod actor_tests {
             missing_contact.store(1,std::sync::atomic::Ordering::Release);
             let contact=worker.targets(PEER,false,true,Some(PEER)).await.unwrap().unwrap();
             assert_eq!(contact.iter().map(|target|target.device).collect::<Vec<_>>(),vec![83],"mobile skips stale contact entries while retaining valid recipient devices");
+            let before = established_queries.load(std::sync::atomic::Ordering::Relaxed);
+            let missing_before = missing_queries.load(std::sync::atomic::Ordering::Relaxed);
+            for (time, _) in worker.bundles.values_mut() {
+                *time -= Duration::from_secs(61);
+            }
+            let after_idle = worker.targets(PEER, false, false, Some(PEER)).await.unwrap().unwrap();
+            assert_eq!(after_idle.iter().map(|t| t.device).collect::<Vec<_>>(), [83]);
+            assert_eq!(missing_queries.load(std::sync::atomic::Ordering::Relaxed), missing_before + 1);
+            assert_eq!(established_queries.load(std::sync::atomic::Ordering::Relaxed), before,
+                "a stale sibling must not make an established device wait for its bundle after idle");
             missing_contact.store(2,std::sync::atomic::Ordering::Release);
             assert!(matches!(worker.targets(PEER,false,true,Some(PEER)).await,Err(Error::InvalidBundle(_))),"a required contact with no bundle/session must still fail closed");
             let before=missing_queries.load(std::sync::atomic::Ordering::Relaxed);
@@ -1629,7 +1702,12 @@ mod actor_tests {
                 let local_bundle =
                     Bundle::from_parts(worker.local.as_mut().unwrap().prepare().unwrap()).unwrap();
                 let mut other = Device::memory(owner, 83).unwrap();
-                other.prepare().unwrap();
+                let other_bundle = Bundle::from_parts(other.prepare().unwrap()).unwrap();
+                // A message never vouches for its own key: first-use trust comes from the sender's
+                // own published bundle, which the worker finds cached here.
+                worker
+                    .bundles
+                    .insert((owner.into(), 83), (Instant::now(), Some(other_bundle)));
                 other.observe(owner, 81, &local_bundle, false).unwrap();
                 other
                     .decide(owner, 81, &local_bundle.fingerprint().unwrap(), true)

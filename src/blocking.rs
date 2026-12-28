@@ -19,7 +19,7 @@ const MAX: usize = 10_000;
 const BYTES: usize = 2 * 1024 * 1024;
 static CACHE_IO: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 type Result<T> = std::result::Result<T, String>;
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub jids: Option<Vec<String>>,
     pub fresh: bool,
@@ -131,16 +131,14 @@ impl Drop for Lifecycle {
 impl Manager {
     pub async fn new(owner: String, generation: u64, events: mpsc::Sender<Envelope>) -> Self {
         let account = owner.clone();
-        let stored = tokio::task::spawn_blocking(move || -> SqlResult<_> {
-            let store = Store::open(false)?;
+        let stored = Store::run(move |store| -> SqlResult<_> {
             Ok((
                 store.cached_blocked(&account)?,
                 store.db.path().map(std::path::PathBuf::from),
             ))
         })
         .await
-        .ok()
-        .and_then(|v| v.ok());
+        .ok();
         let (cached, cache_path) = stored.unwrap_or_default();
         let cache_token = crate::model::new_id();
         CACHE_IO

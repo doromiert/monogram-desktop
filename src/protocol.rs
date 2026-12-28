@@ -341,6 +341,7 @@ fn normalize_content(
         .then(|| crate::packs::normalized_inline(xml, &m.text))
         .flatten();
     m.formatting = (!unavailable).then(|| crate::formatting::normalized(xml, &m.text)).flatten();
+    m.link_metadata = (!unavailable && !control && m.attachment.is_none()).then(|| crate::link_metadata::parse(xml)).flatten();
     m.preview_spoilers = if unavailable {
         None
     } else {
@@ -457,6 +458,9 @@ pub fn outgoing(peer: &str, message: &Message, quote: &str) -> Element {
     crate::formatting::decorate(message, &mut root);
     crate::read_markers::decorate(&mut root, message);
     crate::chat_states::decorate(&mut root);
+    if let Some(metadata) = &message.link_metadata {
+        root.append_child(crate::link_metadata::element(metadata));
+    }
     root
 }
 fn outgoing_content(peer: &str, message: &Message, quote: &str) -> Element {
@@ -564,7 +568,7 @@ fn outgoing_content(peer: &str, message: &Message, quote: &str) -> Element {
     crate::packs::decorate_inline(&mut root, message);
     root
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BackendEvent {
     StoriesChanged { owner: String },
     Read {
@@ -672,11 +676,18 @@ pub enum BackendEvent {
     ContactStatus {
         peer: String,
         detail: Option<crate::contact_status::Detail>,
+        #[serde(default)]
+        text: String,
+    },
+    ActivityChanged {
+        peer: String,
+        change: crate::activity::Change,
     },
     AvatarChanged {
         peer: String,
         hint: Option<String>,
     },
+    BannerChanged { peer: String },
     Typing {
         peer: String,
         sender: String,
@@ -702,6 +713,12 @@ pub enum BackendEvent {
         /// Short human-readable cause, shown in the toast. Empty when unknown.
         reason: String,
     },
+    /// Sent before dispatch to a crypto worker; <fin> can precede its reply.
+    ArchiveEntry {
+        peer: String,
+        alias: String,
+        stamp: String,
+    },
     History {
         peer: String,
         before: String,
@@ -712,6 +729,54 @@ pub enum BackendEvent {
     RequestCancelled(String),
     RoomInvitation(crate::rooms::invitations::Incoming),
     RoomInvitationsAccepted(Vec<String>),
+}
+impl BackendEvent {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::StoriesChanged { .. } => "StoriesChanged",
+            Self::Read { .. } => "Read",
+            Self::OwnRead { .. } => "OwnRead",
+            Self::InlineEmoji { .. } => "InlineEmoji",
+            Self::SentPartially { .. } => "SentPartially",
+            Self::Uncertain { .. } => "Uncertain",
+            Self::CryptoStatus(_) => "CryptoStatus",
+            Self::PqCrypto(_) => "PqCrypto",
+            Self::PqDevices { .. } => "PqDevices",
+            Self::PqEncrypted { .. } => "PqEncrypted",
+            Self::CryptoReview { .. } => "CryptoReview",
+            Self::CryptoError { .. } => "CryptoError",
+            Self::PreviewSpoilers { .. } => "PreviewSpoilers",
+            Self::CryptoAliases { .. } => "CryptoAliases",
+            Self::EncryptedMessage { .. } => "EncryptedMessage",
+            Self::LegacyStatus(_) => "LegacyStatus",
+            Self::LegacyReview { .. } => "LegacyReview",
+            Self::LegacyEncryptedMessage { .. } => "LegacyEncryptedMessage",
+            Self::Status { .. } => "Status",
+            Self::Roster(_) => "Roster",
+            Self::ContactAccessError(_) => "ContactAccessError",
+            Self::BlockingChanged(_) => "BlockingChanged",
+            Self::RoomBookmarks(_) => "RoomBookmarks",
+            Self::RoomPresence(_) => "RoomPresence",
+            Self::RoomRoster { .. } => "RoomRoster",
+            Self::RoomError(_) => "RoomError",
+            Self::Presence { .. } => "Presence",
+            Self::ContactStatus { .. } => "ContactStatus",
+            Self::ActivityChanged { .. } => "ActivityChanged",
+            Self::AvatarChanged { .. } => "AvatarChanged",
+            Self::BannerChanged { .. } => "BannerChanged",
+            Self::Typing { .. } => "Typing",
+            Self::Message { .. } => "Message",
+            Self::Sent { .. } => "Sent",
+            Self::Receipt { .. } => "Receipt",
+            Self::Failed { .. } => "Failed",
+            Self::ArchiveEntry { .. } => "ArchiveEntry",
+            Self::History { .. } => "History",
+            Self::Request(_) => "Request",
+            Self::RequestCancelled(_) => "RequestCancelled",
+            Self::RoomInvitation(_) => "RoomInvitation",
+            Self::RoomInvitationsAccepted(_) => "RoomInvitationsAccepted",
+        }
+    }
 }
 #[derive(Debug)]
 pub enum RoomPreparation {
@@ -729,6 +794,8 @@ pub enum RoomPreparation {
 #[derive(Debug)]
 pub enum Command {
     Profile {peer:String,reply:tokio::sync::oneshot::Sender<Result<crate::profiles::Profile,&'static str>>},
+    ActivityFetch { peer: String, reply: tokio::sync::oneshot::Sender<Result<Option<crate::activity::Activity>, &'static str>> },
+    ActivityPublish { publication: Option<crate::activity::Publication>, reply: tokio::sync::oneshot::Sender<Result<Option<crate::activity::Activity>, &'static str>> },
     StoriesFetch { peer: String, reply: tokio::sync::oneshot::Sender<crate::stories::Result<Vec<crate::stories::Entry>>> },
     StoryPublish { entry: crate::stories::Entry, reply: tokio::sync::oneshot::Sender<crate::stories::Result<crate::stories::Entry>> },
     StoryRetract { id: String, reply: tokio::sync::oneshot::Sender<crate::stories::Result<()>> },
@@ -1118,20 +1185,63 @@ impl Session {
         events: mpsc::Sender<Envelope>,
         choices: Vec<crate::rooms::LocalBookmark>,
     ) -> Self {
-        let (tx, mut rx) = channel::unbounded_channel();
+        let (tx, rx) = channel::unbounded_channel();
         let (cancel, stopped) = tokio::sync::oneshot::channel();
-        let network = tx.clone();
         thread::Builder::new().name("monogram-xmpp".into()).spawn(move||{
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().expect("network runtime");
-            runtime.block_on(async move{ tokio::select! { _ = stopped => {}, _ = async move {
-                let owner=config.jid.clone();let emit=|e|{let _=events.send((generation,owner.clone(),e));};
+            runtime.block_on(async move {
+                let (backend_tx, mut backend_rx) = channel::unbounded_channel();
+                let (client_wire_tx, client_wire_rx) = channel::unbounded_channel::<String>();
+                let (service_wire_tx, service_wire_rx) = channel::unbounded_channel::<String>();
+                let network = backend_tx.clone();
+                let (service_events_tx, service_events_rx) = mpsc::channel::<Envelope>();
+                let (stop_events, stop_events_rx) = mpsc::channel::<()>();
+                let event_wire_tx = service_wire_tx.clone();
+                let event_pump = thread::Builder::new().name("monogram-wire-events".into()).spawn(move|| {
+                    let forward = |(generation, owner, event)| {
+                        if let Ok(text) = crate::wire::encode_event(generation, owner, event) {
+                            let _ = event_wire_tx.send(text);
+                        }
+                    };
+                    loop {
+                        match service_events_rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(event) => forward(event),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        if stop_events_rx.try_recv().is_ok() {
+                            while let Ok(event) = service_events_rx.try_recv() {
+                                forward(event);
+                            }
+                            break;
+                        }
+                    }
+                }).expect("wire event thread");
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let client_bridge = tokio::spawn(crate::wire::run_client_bridge(
+                    rx,
+                    client_wire_tx,
+                    service_wire_rx,
+                    events,
+                    Some(ready_tx),
+                ));
+                let service_bridge = tokio::spawn(crate::wire::run_service_bridge(
+                    backend_tx.clone(),
+                    client_wire_rx,
+                    service_wire_tx,
+                ));
+                if ready_rx.await.is_err() {
+                    return;
+                }
+                tokio::select! { _ = stopped => {}, _ = async move {
+                let owner=config.jid.clone();let emit=|e|{let _=service_events_tx.send((generation,owner.clone(),e));};
                 let Ok(_jid)=bare(&config.jid)else{emit(BackendEvent::Status{online:false,error:true,text:"Invalid XMPP address".into()});return};
                 let mut client = Client::new(config, password);
-                let crypto=modern::Handle::start(owner.clone(),generation,network.clone(),events.clone());
-                let legacy=legacy::service::Handle::start(owner.clone(),generation,network.clone(),events.clone());
-                let pq=pq::Handle::start(owner.clone(),generation,network.clone(),events.clone());
-                let contacts=crate::contact_access::Manager::new(owner.clone(),generation,events.clone()).await;
-                let blocking=crate::blocking::Manager::new(owner.clone(),generation,events.clone()).await;
+                let crypto=modern::Handle::start(owner.clone(),generation,network.clone(),service_events_tx.clone());
+                let legacy=legacy::service::Handle::start(owner.clone(),generation,network.clone(),service_events_tx.clone());
+                let pq=pq::Handle::start(owner.clone(),generation,network.clone(),service_events_tx.clone());
+                let contacts=crate::contact_access::Manager::new(owner.clone(),generation,service_events_tx.clone()).await;
+                let blocking=crate::blocking::Manager::new(owner.clone(),generation,service_events_tx.clone()).await;
                 let _blocking_lifecycle=blocking.lifecycle();
                 let mut contact_queries=HashMap::<String,(u64,std::time::Instant,u64)>::new();
                 let mut displayed_policy=crate::read_markers::load_policy(&owner).await;
@@ -1150,8 +1260,19 @@ impl Session {
                 let mut crypto_ready=false;let mut legacy_ready=false;let mut pq_ready=false;let mut online=false;let mut mam:HashMap<String,archive::Page>=HashMap::new();let mut timer=tokio::time::interval(Duration::from_secs(1));let mut handshake=std::time::Instant::now();
                 emit(BackendEvent::Status{online:false,error:false,text:"Connecting…".into()});
                 loop{tokio::select!{
-                    command=rx.recv()=>{match command{
+                    command=backend_rx.recv()=>{match command{
                         None=>break,
+                        Some(Command::ActivityFetch{peer,reply})=>{
+                            if !online{let _=reply.send(Err("Connect to load activity."));continue}
+                            if peer!=owner&&!contacts.sees_presence(&peer){let _=reply.send(Err("Activity is not shared with this account."));continue}
+                            let iq=crate::iq::Client::new(network.clone());
+                            tokio::spawn(async move{let mut reply=reply;let result=tokio::select!{result=crate::activity::fetch(&iq,&peer)=>result,_=reply.closed()=>return};let _=reply.send(result);});
+                        },
+                        Some(Command::ActivityPublish{publication,reply})=>{
+                            if !online{let _=reply.send(Err("Connect to publish activity."));continue}
+                            let iq=crate::iq::Client::new(network.clone());let owner=owner.clone();
+                            tokio::spawn(async move{let mut reply=reply;let result=tokio::select!{result=crate::activity::publish(&iq,&owner,publication)=>result,_=reply.closed()=>return};let _=reply.send(result);});
+                        },
                         Some(Command::StoriesFetch{peer,reply})=>{
                             if !online{let _=reply.send(Err(crate::stories::Error::Request(crate::iq::Error::Closed)));continue}
                             let iq=crate::iq::Client::new(network.clone());
@@ -1167,9 +1288,9 @@ impl Session {
                             let iq=crate::iq::Client::new(network.clone());let owner=owner.clone();
                             tokio::spawn(async move{let mut reply=reply;let result=tokio::select!{result=crate::stories::retract(&iq,&owner,&id)=>result,_=reply.closed()=>return};let _=reply.send(result);});
                         },
-                        Some(Command::CryptoReady(ready))=>crypto_ready=ready,
-                        Some(Command::LegacyReady(ready))=>legacy_ready=ready,
-                        Some(Command::PqReady(ready))=>pq_ready=ready,
+                        Some(Command::CryptoReady(ready))=>{if crypto_ready!=ready{crypto_ready=ready;if online{send(&mut client,crate::caps::presence(&crate::caps::advertised_features(legacy_ready,crypto_ready,pq_ready))).await;}}},
+                        Some(Command::LegacyReady(ready))=>{if legacy_ready!=ready{legacy_ready=ready;if online{send(&mut client,crate::caps::presence(&crate::caps::advertised_features(legacy_ready,crypto_ready,pq_ready))).await;}}},
+                        Some(Command::PqReady(ready))=>{if pq_ready!=ready{pq_ready=ready;if online{send(&mut client,crate::caps::presence(&crate::caps::advertised_features(legacy_ready,crypto_ready,pq_ready))).await;}}},
                         Some(Command::Crypto(request))=>crypto.send(request),
                         Some(Command::Legacy(request))=>legacy.send(request),
                         Some(Command::PqCrypto(pq::Request::Review(peer))) if rooms.known(&peer)=>prepare_room(&rooms,peer,room_epoch,RoomPreparation::PqReview,&network),
@@ -1571,7 +1692,7 @@ impl Session {
                         Some(Command::Receipt{peer,id})=>{if online{send(&mut client,Element::builder("message",NS).attr("to".try_into().expect("static XML attribute"),peer).attr("type".try_into().expect("static XML attribute"),"chat").append(Element::builder("received","urn:xmpp:receipts").attr("id".try_into().expect("static XML attribute"),id).build()).build()).await;}},
                     }},
                     event=client.next()=>{match event{
-                        Some(Event::Online)=>{online=true;let block_epoch=blocking.online();let(manager,blocking_network)=(blocking.clone(),network.clone());tokio::spawn(async move{if let Err(error)=manager.refresh(&blocking_network,block_epoch).await{if manager.valid(block_epoch){eprintln!("Background blocked contacts refresh: {error}")}}});let contact_epoch=contacts.online();let (manager,contact_network)=(contacts.clone(),network.clone());tokio::spawn(async move{if let Err(error)=manager.refresh(&contact_network,contact_epoch).await{if manager.valid(contact_epoch){manager.error(error)}}});room_epoch=room_epoch.wrapping_add(1);preview_epoch.send_replace(room_epoch);let _=network.send(Command::LoadRoomBookmarks);crypto.send(modern::Request::Online(true));legacy.send(legacy::service::Request::Online(true));pq.send(pq::Request::Online(true));emit(BackendEvent::Status{online:true,error:false,text:"Connected · TLS".into()});send(&mut client,el("presence",NS)).await;send(&mut client,Element::builder("iq",NS).attr("type".try_into().expect("static XML attribute"),"set").attr("id".try_into().expect("static XML attribute"),"carbons").append(el("enable","urn:xmpp:carbons:2")).build()).await;},
+                        Some(Event::Online)=>{online=true;let block_epoch=blocking.online();let(manager,blocking_network)=(blocking.clone(),network.clone());tokio::spawn(async move{if let Err(error)=manager.refresh(&blocking_network,block_epoch).await{if manager.valid(block_epoch){eprintln!("Background blocked contacts refresh: {error}")}}});let contact_epoch=contacts.online();let (manager,contact_network)=(contacts.clone(),network.clone());tokio::spawn(async move{if let Err(error)=manager.refresh(&contact_network,contact_epoch).await{if manager.valid(contact_epoch){manager.error(error)}}});room_epoch=room_epoch.wrapping_add(1);preview_epoch.send_replace(room_epoch);let _=network.send(Command::LoadRoomBookmarks);crypto.send(modern::Request::Online(true));legacy.send(legacy::service::Request::Online(true));pq.send(pq::Request::Online(true));emit(BackendEvent::Status{online:true,error:false,text:"Connected · TLS".into()});send(&mut client,crate::caps::presence(&crate::caps::advertised_features(legacy_ready,crypto_ready,pq_ready))).await;send(&mut client,Element::builder("iq",NS).attr("type".try_into().expect("static XML attribute"),"set").attr("id".try_into().expect("static XML attribute"),"carbons").append(el("enable","urn:xmpp:carbons:2")).build()).await;},
                         Some(Event::Disconnected(error))=>{#[cfg(test)] eprintln!("fixture disconnect: {error:?}");online=false;preview_epoch.send_modify(|epoch|*epoch=epoch.wrapping_add(1));contacts.disconnect();blocking.disconnect();contact_queries.clear();room_jobs.disconnect();rooms.disconnect();loading_rooms=false;subscribing_rooms=false;crypto_ready=false;legacy_ready=false;pq_ready=false;crypto.send(modern::Request::Online(false));legacy.send(legacy::service::Request::Online(false));pq.send(pq::Request::Online(false));iq.disconnect();for (_,job) in preview_jobs.drain(){finish_preview_history(&mut preview_active,job,false);}preview_active.clear();mam.clear();handshake=std::time::Instant::now();let fatal = fatal_error(&error);eprintln!("Monogram connection lost: auto_retry={}; {}",!fatal,crate::message_failures::safe_log_detail(&error.to_string()));emit(BackendEvent::Status{online:false,error:fatal,text:if fatal{"Sign-in failed. Check credentials, TLS certificate and server configuration."}else{"Disconnected. Reconnecting…"}.into()});if fatal{break}},
                         None=>break,
                         Some(Event::Stanza(stanza))=>{
@@ -1592,6 +1713,7 @@ impl Session {
                                     legacy.send(legacy::service::Request::DeviceList{peer,ids}); continue;
                                 }
                                 if let Some(story_owner)=crate::stories::changed(&root,&owner){emit(BackendEvent::StoriesChanged{owner:story_owner});}
+                                if let Some((peer,change))=crate::activity::changed(&root,&owner).filter(|(peer,_)|peer==&owner||contacts.sees_presence(peer)){emit(BackendEvent::ActivityChanged{peer,change});}
                                 rooms.configuration_changed(&root);
                                 refresh_room_members(&mut rooms,&bare_of(from),room_epoch,&network);
                                 if crate::rooms::bookmark_changed(&root,&owner) { let _=network.send(Command::LoadRoomBookmarks); }
@@ -1621,7 +1743,8 @@ impl Session {
                                     }
                                     if page.room {
                                         deliver_room(&rooms,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)));
-                                    } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer) {
+                                    } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer)&&!private_room_message(result.xml,&owner,|peer|rooms.known(peer)) {
+                                        track_archive_entry(&emit, result.xml, &page.peer, false, result.uid, result.stamp);
                                         deliver(&crypto,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)),true,None);
                                     }
                                     continue;
@@ -1640,6 +1763,9 @@ impl Session {
                                 if crate::avatar::pep_changed(&root) && bare(from).ok().as_deref()==Some(from) {
                                     emit(BackendEvent::AvatarChanged{peer:from.into(),hint:None});
                                 }
+                                if crate::banner::changed(&root) && bare(from).ok().as_deref()==Some(from) {
+                                    emit(BackendEvent::BannerChanged{peer:from.into()});
+                                }
                                 if root.attr("type")==Some("error"){emit(BackendEvent::Failed{peer:bare_of(from),id:root.attr("id").unwrap_or("").into(),reason:server_said(stanza_error_reason(&root))});continue}
                                 if let Some(notice)=crate::read_markers::incoming_receipt(&root,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Receipt{peer:notice.peer,id:notice.id});}
                                 if let Some(notice)=crate::read_markers::incoming(&root,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Read{peer:notice.peer,id:notice.id});}
@@ -1653,10 +1779,10 @@ impl Session {
                                             if let Some(notice)=crate::read_markers::incoming_receipt(inner,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Receipt{peer:notice.peer,id:notice.id});}
                                             if let Some(notice)=crate::read_markers::incoming(inner,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Read{peer:notice.peer,id:notice.id});}
                                         }
-                                        deliver(&crypto,&legacy,&pq,&emit,inner,&owner,None,historical,None);
+                                        if !private_room_message(inner,&owner,|peer|rooms.known(peer)){deliver(&crypto,&legacy,&pq,&emit,inner,&owner,None,historical,None);}
                                     }continue
                                 }
-                                if let Some((_peer,message,historical))=normalize(&root,&owner,None){let receipt_to=(!historical&&!message.own&&!message.wire_id.is_empty()&&root.get_child("request","urn:xmpp:receipts").is_some()).then(||from.to_string());deliver(&crypto,&legacy,&pq,&emit,&root,&owner,None,historical,receipt_to);}
+                                if let Some((_peer,message,historical))=normalize(&root,&owner,None).filter(|_|!private_room_message(&root,&owner,|peer|rooms.known(peer))){let receipt_to=(!historical&&!message.own&&!message.wire_id.is_empty()&&root.get_child("request","urn:xmpp:receipts").is_some()).then(||from.to_string());deliver(&crypto,&legacy,&pq,&emit,&root,&owner,None,historical,receipt_to);}
                             }else if root.is("presence",NS){
                                 let room_presence=rooms.presence(&root);
                                 room_jobs.changed(&rooms,&bare_of(from));
@@ -1708,7 +1834,7 @@ impl Session {
                                     }
                                     continue;
                                 }
-                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
+                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let query=crate::caps::disco(&crate::caps::advertised_features(legacy_ready,crypto_ready,pq_ready));send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),root.attr("id").unwrap_or("")).append(query).build()).await;continue}
                             }
                         }
                     }},
@@ -1721,7 +1847,13 @@ impl Session {
                 }}
                 preview_epoch.send_modify(|epoch|*epoch=epoch.wrapping_add(1));for (_,job) in preview_jobs.drain(){finish_preview_history(&mut preview_active,job,false);}preview_active.clear();contacts.disconnect();blocking.disconnect();contact_queries.clear();room_jobs.disconnect();iq.disconnect();
                 let _=tokio::time::timeout(Duration::from_secs(2),client.send_end()).await;
-            } => {} } });
+            } => {} }
+                let _ = stop_events.send(());
+                let _ = tokio::task::spawn_blocking(move || event_pump.join()).await;
+                service_bridge.abort();
+                let _ = service_bridge.await;
+                let _ = client_bridge.await;
+            });
         }).expect("network thread");
         Self {
             tx,
@@ -1769,6 +1901,13 @@ fn fatal_error(error: &tokio_xmpp::Error) -> bool {
         ),
         _ => false,
     }
+}
+/// A chat/normal message to or from `room@service/nick` is a MUC private message. `normalize`
+/// collapses its peer to the bare room JID, so it must never reach the room's timeline.
+fn private_room_message(xml: &Element, owner: &str, known: impl Fn(&str) -> bool) -> bool {
+    let from = bare_of(xml.attr("from").unwrap_or(""));
+    let to = bare_of(xml.attr("to").unwrap_or(""));
+    known(if from == owner { &to } else { &from })
 }
 fn preview_metadata(
     rooms: &crate::rooms::Rooms,
@@ -1824,6 +1963,9 @@ fn preview_metadata(
         });
         return Ok(None);
     }
+    if private_room_message(xml, owner, |peer| rooms.known(peer)) {
+        return Ok(None);
+    }
     let modern = xml.get_child("encrypted", "urn:xmpp:omemo:2").is_some();
     let classic = xml.get_child("encrypted", legacy::NS).is_some();
     let post_quantum = xml.get_child("encrypted", crate::crypto::pq::NS).is_some();
@@ -1847,6 +1989,22 @@ fn preview_metadata(
     deliver(crypto, legacy, pq, emit, xml, owner, Some(archive), true, None);
     Ok(None)
 }
+fn track_archive_entry(
+    emit: &impl Fn(BackendEvent), xml: &Element, peer: &str, room: bool, uid: &str, stamp: &str,
+) {
+    // Key transport advances the crypto session but produces no timeline row.
+    let key_only = [legacy::NS, crate::crypto::pq::NS, "urn:xmpp:omemo:2"].into_iter().any(|ns| {
+        xml.get_child("encrypted", ns).is_some_and(|e| e.get_child("payload", ns).is_none())
+    });
+    if key_only && xml.get_child("reactions", crate::message_actions::REACTIONS).is_none() {
+        return;
+    }
+    let prefix = if room { "room-archive" } else { "archive" };
+    emit(BackendEvent::ArchiveEntry {
+        peer: peer.into(), alias: format!("{prefix}:{uid}"), stamp: stamp.into(),
+    });
+}
+
 fn deliver_room(
     rooms: &crate::rooms::Rooms,
     legacy: &legacy::service::Handle,
@@ -1867,6 +2025,9 @@ fn deliver_room(
     let Some((peer, mut metadata, historical)) = parsed else {
         return;
     };
+    if let Some((uid, stamp)) = archive {
+        track_archive_entry(emit, xml, &peer, true, uid, stamp);
+    }
     if xml.get_child("encrypted", crate::crypto::pq::NS).is_some() {
         if let Ok(sender) = rooms.sender(xml, archive.is_some()) {
             metadata.own = sender.author == owner;
@@ -1979,6 +2140,17 @@ async fn send(client: &mut Client, root: Element) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backend_event_kind_name_is_readable_and_excludes_payload() {
+        let event = BackendEvent::History {
+            peer: "private@example.invalid".into(),
+            before: "secret-id".into(),
+            complete: false,
+            error: true,
+        };
+        assert_eq!(event.kind_name(), "History");
+    }
+
     #[test]
     fn typing_routes_live_direct_and_joined_room_senders() {
         let owner = "alice@example.invalid";
@@ -2162,6 +2334,17 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn private_messages_from_room_occupants_never_reach_the_room_timeline() {
+        let known = |jid: &str| jid == "room@conference.example.org";
+        let private: Element = "<message xmlns='jabber:client' type='chat' from='room@conference.example.org/mallory' to='me@example.org'><body>x</body><replace xmlns='urn:xmpp:message-correct:0' id='victim'/></message>".parse().unwrap();
+        assert!(normalize(&private, "me@example.org", None).is_some_and(|(peer, _, _)| peer == "room@conference.example.org"));
+        assert!(private_room_message(&private, "me@example.org", known));
+        let sent: Element = "<message xmlns='jabber:client' type='chat' from='me@example.org/phone' to='room@conference.example.org/mallory'><body>x</body></message>".parse().unwrap();
+        assert!(private_room_message(&sent, "me@example.org", known));
+        let direct: Element = "<message xmlns='jabber:client' type='chat' from='friend@example.org/phone' to='me@example.org'><body>x</body></message>".parse().unwrap();
+        assert!(!private_room_message(&direct, "me@example.org", known));
     }
     #[test]
     fn empty_ids_are_not_shared_aliases() {

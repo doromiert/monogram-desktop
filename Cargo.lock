@@ -461,6 +461,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "claxon"
+version = "0.4.3"
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2562,13 +2566,14 @@ dependencies = [
 
 [[package]]
 name = "monogram-desktop"
-version = "0.3.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blake2",
  "cc",
  "chrono",
+ "claxon",
  "crypto_box",
  "curve25519-dalek",
  "flate2",
@@ -2590,6 +2595,7 @@ dependencies = [
  "qrcode",
  "quircs",
  "rand 0.9.4",
+ "regex",
  "reqwest",
  "rusqlite",
  "sasl",

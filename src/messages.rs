@@ -9,6 +9,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
+const EDIT_MIN_CONTENT_HEIGHT: i32 = 24;
 #[derive(Default)]
 pub(crate) struct RenderedRows {
     scope: (String, String),
@@ -17,6 +18,8 @@ pub(crate) struct RenderedRows {
     big_emoji: bool,
     group: bool,
     render_request: Option<ScrollTarget>,
+    /// The serial whose rows are being prepared on a worker thread.
+    preparing: Option<u64>,
     serial: u64,
     rendering: bool,
 }
@@ -30,7 +33,6 @@ pub(crate) struct CachedTimeline {
 struct PreparedMessages {
     messages: Vec<Message>,
     days: Vec<String>,
-    links: Vec<Vec<crate::link_previews::ClickableUrl>>,
     emoji_only: Vec<bool>,
     formatting:Vec<(crate::formatting::Display,crate::markdown::RichText,Option<crate::markdown::Document>)>,
     scope: (String, String),
@@ -130,6 +132,7 @@ fn same_content(a: &Message, b: &Message) -> bool {
         && a.formatting == b.formatting
         && a.preview_spoilers == b.preview_spoilers
         && a.inline_emoji == b.inline_emoji
+        && a.link_metadata == b.link_metadata
         && a.unavailable == b.unavailable
         && a.pinned == b.pinned
         && a.options == b.options
@@ -345,7 +348,7 @@ fn local_day(message: &Message) -> String {
         })
         .unwrap_or_else(|_| "Today".into())
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum ScrollTarget {
     Bottom,
     Message(String),
@@ -457,6 +460,12 @@ impl Ui {
         self.queue_message_scroll(position);
         true
     }
+    pub(crate) fn invalidate_link_preview_rows(self: &Rc<Self>) {
+        self.recent_timelines.borrow_mut().clear();
+        self.rendered_rows.borrow_mut().rows.clear();
+        self.render_messages(false);
+    }
+
     pub(crate) fn refresh_link_preview_rows(self: &Rc<Self>, url: &str) {
         let ids: Vec<_> = self
             .state
@@ -539,7 +548,11 @@ impl Ui {
             self.capture_scroll_position()
         };
         let mut rows = self.rendered_rows.borrow_mut();
-        rows.serial = rows.serial.wrapping_add(1);
+        // Superseding a preparation that is still running would throw it away. During a history
+        // sync the next request always arrives first, so no rows would ever be shown.
+        if rows.preparing != Some(rows.serial) {
+            rows.serial = rows.serial.wrapping_add(1);
+        }
         rows.rendering = true;
         let scheduled = rows.render_request.is_some();
         if !scheduled || bottom {
@@ -550,7 +563,13 @@ impl Ui {
             let weak = Rc::downgrade(self);
             self.scroll.add_tick_callback(move |_, _| {
                 if let Some(ui) = weak.upgrade() {
-                    let target = ui.rendered_rows.borrow_mut().render_request.take();
+                    let target = {
+                        let mut rows = ui.rendered_rows.borrow_mut();
+                        if rows.render_request.is_some() && rows.preparing == Some(rows.serial) {
+                            return glib::ControlFlow::Continue;
+                        }
+                        rows.render_request.take()
+                    };
                     if let Some(target) = target {
                         ui.render_messages_at(target);
                     }
@@ -565,8 +584,12 @@ impl Ui {
             rendered.render_request.take();
             rendered.serial = rendered.serial.wrapping_add(1);
             rendered.rendering = true;
+            rendered.preparing = Some(rendered.serial);
             rendered.serial
         };
+        if let ScrollTarget::Message(id) = &position {
+            self.history_window.jump.replace(Some(id.clone()));
+        }
         self.update_history_spinner();
         let state = self.state.borrow();
         let messages = state.current().messages.clone();
@@ -592,19 +615,9 @@ impl Ui {
                     })
                     .collect();
                 let formatting:Vec<_>=messages.iter().map(|m|{let(d,r)=crate::formatting_ui::display(m);(d,r,crate::formatting_ui::article(m))}).collect();
-                let links = messages
-                    .iter()
-                    .map(|message| {
-                        crate::link_previews::clickable_urls(
-                            &message.text,
-                            message.preview_spoilers.as_ref(),
-                        )
-                    })
-                    .collect();
                 PreparedMessages {
                     messages,
                     days,
-                    links,
                     emoji_only,
                     formatting,
                     scope,
@@ -615,6 +628,12 @@ impl Ui {
             })
             .await;
             if let Some(ui) = weak.upgrade() {
+                {
+                    let mut rendered = ui.rendered_rows.borrow_mut();
+                    if rendered.preparing == Some(serial) {
+                        rendered.preparing = None;
+                    }
+                }
                 if let Ok(planned) = planned {
                     ui.apply_message_batch(Rc::new(planned), position);
                 } else if ui.rendered_rows.borrow().serial == serial {
@@ -654,6 +673,7 @@ impl Ui {
                 group,
                 serial: planned.serial,
                 rendering: true,
+                render_request: rendered.render_request.take(),
                 ..Default::default()
             };
         }
@@ -1073,9 +1093,22 @@ impl Ui {
                         let l=wrap(&display.body,css);
                         l.set_max_width_chars(-1);
                         if let Some(preview)=preview {
-                            if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
-                            bubble.append(&crate::link_preview_ui::link_preview_card(&preview));
-                        }else if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
+                            // A message that is only a GIF or picture link shows just the media.
+                            let bare_gif=crate::link_preview_ui::is_bare_preview(&preview)&&crate::link_previews::is_only_a_link(&display.body);
+                            if bare_gif {
+                                // No bubble either: the GIF stands alone, the time sits on it.
+                                bubble.set_kind(BubbleKind::Sticker);
+                                let overlay=overlay_meta(&crate::preview_video::card(self, &preview),&meta);
+                                overlay.set_halign(gtk::Align::Start);
+                                bubble.append(&overlay);
+                            } else {
+                                if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
+                                bubble.append(&crate::preview_video::card(self, &preview));
+                            }
+                        }else{
+                            if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
+                            if let Some(prompt)=self.link_preview_consent_prompt(&m){bubble.append(&prompt);}
+                        }
                         }
                     }
                 }
@@ -1163,6 +1196,52 @@ impl Ui {
                 }
             });
             bubble.add_controller(right);
+            let press = gtk::GestureLongPress::new();
+            press.set_touch_only(true);
+            press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let id = m.id.clone();
+            let weak = Rc::downgrade(self);
+            let parent = bubble.as_box().downgrade();
+            press.connect_pressed(move |g, x, y| {
+                if parent.upgrade().is_some_and(|parent| {
+                    let Some(mut target) = parent.pick(x, y, gtk::PickFlags::DEFAULT) else {
+                        return false;
+                    };
+                    loop {
+                        if target.has_css_class("message-sticker-tile") {
+                            return true;
+                        }
+                        if target == parent {
+                            return false;
+                        }
+                        let Some(next) = target.parent() else {
+                            return false;
+                        };
+                        target = next;
+                    }
+                }) {
+                    return;
+                }
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    ui.message_menu(&parent, &id, x, y)
+                }
+            });
+            bubble.add_controller(press);
+            let keys = gtk::EventControllerKey::new();
+            let id = m.id.clone();
+            let weak = Rc::downgrade(self);
+            let parent = bubble.as_box().downgrade();
+            keys.connect_key_pressed(move |_, key, _, state| {
+                if !crate::context_menu::is_menu_key(key, state) {
+                    return glib::Propagation::Proceed;
+                }
+                if let (Some(ui), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    ui.message_menu(&parent, &id, f64::from(parent.width() / 2), f64::from(parent.height() / 2));
+                }
+                glib::Propagation::Stop
+            });
+            bubble.add_controller(keys);
             let entry = RenderedRow {
                 message: m.clone(),
                 row: row.clone(),
@@ -1262,13 +1341,29 @@ impl Ui {
     pub fn at_message_end(&self) -> bool {
         let adjustment = self.scroll.vadjustment();
         (self.state.borrow().account.is_empty() || self.history_window.newest())
+            && self.history_window.jump.borrow().is_none()
             && adjustment.upper() - adjustment.page_size() - adjustment.value() < 24.
     }
     pub(crate) fn deletion_scroll_target(&self, removed: &[String]) -> ScrollTarget {
         if self.at_message_end() { ScrollTarget::Bottom }
         else { self.capture_scroll_position_excluding(removed) }
     }
-    pub fn queue_message_scroll(self: &Rc<Self>, target: ScrollTarget) {
+    pub fn queue_message_scroll(self: &Rc<Self>, mut target: ScrollTarget) {
+        // An archive replay re-renders while a jump is still being laid out. Keeping the current
+        // position then would strand the view at the top, where it pages older history forever.
+        match &target {
+            ScrollTarget::Message(id) => {
+                self.history_window.jump.replace(Some(id.clone()));
+            }
+            ScrollTarget::Bottom => {
+                self.history_window.jump.take();
+            }
+            ScrollTarget::Position { .. } => {
+                if let Some(id) = self.history_window.jump.borrow().clone() {
+                    target = ScrollTarget::Message(id);
+                }
+            }
+        }
         let pending = self.message_scroll.borrow().is_some();
         // A receipt or an archive response may rebuild the rows in the same frame.
         if !pending || matches!(target, ScrollTarget::Bottom | ScrollTarget::Message(_)) {
@@ -1293,6 +1388,12 @@ impl Ui {
                         if let ScrollTarget::Message(id)=target {
                             if !ui.rendering_messages() && !ui.history_window.busy() { ui.timeline.set_opacity(1.); }
                             if let Some(value)=ui.highlight_position(id){ui.animate_reply_scroll(value);}
+                            else {
+                                ui.history_window.moving.set(false);
+                                // The target has no row, even though every row is built.
+                                if !ui.rendering_messages() { ui.history_window.jump.take(); }
+                                ui.schedule_history_maintenance();
+                            }
                             return None;
                         }
                         adjustment.set_value(match target {
@@ -1657,13 +1758,19 @@ impl Ui {
         let live = !self.state.borrow().account.is_empty();
         // Restoring focus from the search field must not select the message.
         let mut selections = Vec::new();
+        let mut selected_text: Option<String> = None;
         let mut pending = vec![parent.clone().upcast::<gtk::Widget>()];
         while let Some(widget) = pending.pop() {
             if let Some(label) = widget
                 .downcast_ref::<gtk::Label>()
                 .filter(|label| label.is_selectable())
             {
-                selections.push((label.downgrade(), label.selection_bounds().unwrap_or((0, 0))));
+                let bounds = label.selection_bounds().unwrap_or((0, 0));
+                if bounds.0 != bounds.1 && selected_text.is_none() {
+                    let (start, end) = (bounds.0.min(bounds.1).max(0) as usize, bounds.0.max(bounds.1).max(0) as usize);
+                    selected_text = Some(label.text().chars().skip(start).take(end - start).collect());
+                }
+                selections.push((label.downgrade(), bounds));
             }
             let mut child = widget.first_child();
             while let Some(widget) = child {
@@ -1722,9 +1829,17 @@ impl Ui {
             },
             "pin",
         ));
+        if message.attachment.as_ref().is_some_and(|f| !f.sticker && !f.voice && (f.mime.starts_with("image/") || f.mime.starts_with("video/"))) {
+            choices.push(("document-open-symbolic", "Open in App", "open-app"));
+        }
         choices.push(("object-select-symbolic", "Select", "select"));
         if !message.own && !live {
             choices.push(("dialog-warning-symbolic", "Report", "report"))
+        }
+        if selected_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            || !message.content_text().trim().is_empty()
+        {
+            choices.push(("find-location-symbolic", "Translate", "translate"));
         }
         choices.push(("info-outline-symbolic", "Message Details", "details"));
         for (icon, title, action) in choices {
@@ -1736,7 +1851,7 @@ impl Ui {
             l.set_hexpand(true);
             line.append(&l);
             b.set_child(Some(&line));
-            self.menu_callback(&b, &pop, id, action);
+            self.menu_callback(&b, &pop, id, action, selected_text.clone());
             items.append(&b)
         }
         action_menu.append(&items);
@@ -1752,7 +1867,7 @@ impl Ui {
             ("mail-forward-symbolic", "Forward", "forward"),
         ] {
             let b = icon_button(icon, title);
-            self.menu_callback(&b, &pop, id, action);
+            self.menu_callback(&b, &pop, id, action, selected_text.clone());
             tools.append(&b)
         }
         action_menu.append(&tools);
@@ -1783,6 +1898,7 @@ impl Ui {
         pop: &gtk::Popover,
         id: &str,
         action: &'static str,
+        selected_text: Option<String>,
     ) {
         let weak = Rc::downgrade(self);
         let p = pop.downgrade();
@@ -1823,12 +1939,22 @@ impl Ui {
                     "copy" if m.attachment.is_some() => ui.copy_attachment(&id),
                     "copy" => ui.window.clipboard().set_text(&m.content_text()),
                     "delete" => ui.delete_confirmation(vec![id.clone()]),
+                    "open-app" => ui.open_in_app(&id),
                     "forward" => ui.forward(vec![m]),
                     "edit" => ui.edit_message(&id),
                     "close-poll" => ui.close_poll(&id),
                     "retry" => ui.retry(&id),
                     "details" => ui.message_details(&m),
                     "report" => ui.notice("Local preview — no report was sent"),
+                    "translate" => {
+                        let text = selected_text.clone().unwrap_or_else(|| m.content_text());
+                        let provider = crate::translation::Provider::from_pref(
+                            &ui.store.pref(crate::translation::PREF_KEY, "libretranslate"),
+                        );
+                        if let Err(error) = crate::translation::launch(provider, &text) {
+                            ui.notice(error);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1861,6 +1987,11 @@ impl Ui {
         else {
             return;
         };
+        let editing_size = (bubble.width(), bubble.height());
+        bubble
+            .ancestor(MessageBubbleLimit::static_type())
+            .and_downcast::<MessageBubbleLimit>()
+            .map(|limit| limit.set_editing_size(editing_size.0, editing_size.1));
         clear(&bubble);bubble.add_css_class("message-editing");bubble.remove_css_class("emoji-only");
         let editor = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
@@ -1880,13 +2011,17 @@ impl Ui {
         editor.buffer().set_text(&initial.body);
         crate::formatting_ui::restore_editor_formatting(&editor,&edit_spoiler,Some(&initial));
         let scroll = scroll(&editor);
-        scroll.set_min_content_height(60);
+        scroll.set_min_content_height(EDIT_MIN_CONTENT_HEIGHT);
         bubble.append(&scroll);
         let actions = bx(false, 6);
         actions.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
         let weak=Rc::downgrade(self);let cancel_id=id.to_string();
-        cancel.connect_clicked(move |_|{if let Some(ui)=weak.upgrade(){ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);ui.render_messages(false);}});
+        cancel.connect_clicked(move |_|{if let Some(ui)=weak.upgrade(){
+            // The editor holds the focus and its row is rebuilt below. Dropping the cache entry hides that row from the
+            // focus guard in apply_message_batch, and GTK then focuses the first row and scrolls the timeline there.
+            ui.composer.grab_focus();
+            ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);ui.render_messages(false);}});
         actions.append(&cancel);
         let save = gtk::Button::with_label("Save");
         save.add_css_class("suggested-action");
@@ -1957,6 +2092,11 @@ mod action_command_tests {
     use super::*;
 
     #[test]
+    fn edit_editor_uses_single_line_minimum_height() {
+        assert_eq!(EDIT_MIN_CONTENT_HEIGHT, 24);
+    }
+
+    #[test]
     fn action_commands_preserve_body_and_match_exact_prefixes() {
         let chat = Chat {
             name: "Alex".into(),
@@ -2025,10 +2165,10 @@ mod editor_native_tests {
     }
     fn text_view(widget:&gtk::Widget)->Option<gtk::TextView>{if let Some(view)=widget.downcast_ref::<gtk::TextView>(){return Some(view.clone());}let mut child=widget.first_child();while let Some(current)=child{child=current.next_sibling();if let Some(view)=text_view(&current){return Some(view);}}None}
     fn key(widget:&impl IsA<gtk::Widget>,value:&str){
-        assert!(widget.grab_focus());let output=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram"]).output().unwrap();let id=String::from_utf8(output.stdout).unwrap().lines().next().unwrap().to_owned();let value=value.to_owned();let task=std::thread::spawn(move||assert!(std::process::Command::new("xdotool").args(["key","--window",&id,&value]).status().unwrap().success()));wait(||task.is_finished());task.join().unwrap();
+        assert!(widget.grab_focus());let output=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram"]).output().unwrap();let id=String::from_utf8(output.stdout).unwrap().lines().next().unwrap().to_owned();let value=value.to_owned();let task=std::thread::spawn(move||assert!(crate::native_input::command().args(["key","--window",&id,&value]).status().unwrap().success()));wait(||task.is_finished());task.join().unwrap();
     }
     #[test]
-    #[ignore="requires isolated native display, xdotool and Secret Service"]
+    #[ignore="requires private KWin Wayland and Secret Service"]
     fn editing_uses_composer_completion_and_native_keyboard_rules(){
         let app=adw::Application::builder().application_id("com.negzero.MonogramDesktop.EditFixture").flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);ui.window.set_default_size(1200,800);ui.window.present();
@@ -2119,7 +2259,7 @@ mod chat_switch_tests {
 mod hats_tests {
     use super::*;
     use crate::rooms::{hats::Hat, members::Participant};
-    use gtk::{gio, prelude::*};
+    use gtk::gio;
 
     const ROOM: &str = "room@conference.example.org";
 
@@ -2211,5 +2351,97 @@ mod hats_tests {
         assert_eq!(strip.chips().len(), 1);
         show_hats(&strip, &author, &[]);
         assert!(author.hexpands() && !strip.hexpands() && !strip.is_visible(), "and back again");
+    }
+}
+
+#[cfg(test)]
+mod edit_scroll_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn settle(milliseconds: u64) {
+        let context = glib::MainContext::default();
+        let until = Instant::now() + Duration::from_millis(milliseconds);
+        while Instant::now() < until {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Leaving the inline editor, with Cancel or Esc, must leave the timeline where it was.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn cancelling_an_edit_keeps_the_timeline_in_place() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.EditScrollFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.set_default_size(1100, 700);
+        ui.window.present();
+        settle(300);
+        for i in 0..80 {
+            let id = format!("fixture-{i:03}");
+            ui.state.borrow_mut().current_mut().messages.push(Message {
+                id: id.clone(),
+                wire_id: id,
+                text: format!("message number {i} with a little text so rows have some height"),
+                own: i % 3 == 0,
+                kind: "text".into(),
+                time: format!("12:{:02}", i % 60),
+                ..Default::default()
+            });
+        }
+        ui.render_messages(true);
+        settle(2500);
+        let adjustment = ui.scroll.vadjustment();
+        for (label, back) in [("at the bottom", 0usize), ("scrolled up", 25)] {
+            if back == 0 {
+                adjustment.set_value(adjustment.upper());
+            } else {
+                adjustment.set_value(adjustment.upper() - adjustment.page_size() - 25. * 60.);
+            }
+            settle(600);
+            // The own message nearest the bottom of what is visible.
+            let (target, _) = {
+                let state = ui.state.borrow();
+                let visible = state
+                    .current()
+                    .messages
+                    .iter()
+                    .filter(|m| m.own)
+                    .filter_map(|m| {
+                        let bubble = ui.bubbles.borrow().get(&m.id).cloned()?;
+                        let y = bubble.compute_bounds(&ui.timeline)?.y() as f64 - adjustment.value();
+                        (y >= 0. && y < adjustment.page_size() - 80.).then(|| (m.id.clone(), y))
+                    })
+                    .last()
+                    .expect("an own message is visible");
+                visible
+            };
+            let top = |ui: &Rc<Ui>| ui.capture_scroll_position();
+            let before = match top(&ui) {
+                ScrollTarget::Position { anchor: Some((id, offset)), .. } => (id, offset),
+                other => panic!("no anchor {other:?}"),
+            };
+            let value_before = adjustment.value();
+            ui.edit_message(&target);
+            settle(400);
+            let bubble = ui.bubbles.borrow()[&target].clone();
+            crate::smoke::button(&bubble, "Cancel").expect("Cancel").emit_clicked();
+            settle(1500);
+            let after = match top(&ui) {
+                ScrollTarget::Position { anchor: Some((id, offset)), .. } => (id, offset),
+                other => panic!("no anchor {other:?}"),
+            };
+            eprintln!(
+                "{label}: top message {} @ {:.0} px -> {} @ {:.0} px; scroll {:.0} -> {:.0}",
+                before.0, before.1, after.0, after.1, value_before, adjustment.value()
+            );
+            assert_eq!(before.0, after.0, "{label}: the timeline jumped after cancelling the edit");
+        }
+        ui.window.close();
     }
 }

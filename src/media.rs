@@ -10,7 +10,290 @@ use std::{
 #[path = "media/zoom.rs"]
 mod zoom;
 const FOCUS_MEDIA_INSET: i32 = 64;
+/// Preferences → Behavior: open downloaded photos and videos in the default app, not the viewer.
+pub(crate) const OPEN_EXTERNALLY: &str = "open_media_externally";
+/// Preferences → Behavior: show the desktop's application chooser each time.
+pub(crate) const ASK_APP: &str = "open_media_ask_app";
+
+/// Whether downloaded media goes to the default app. Builds without the `preview` feature
+/// always do; otherwise it follows the preference.
+pub(crate) fn opens_externally(setting: &str) -> bool {
+    external_for(cfg!(feature = "preview"), setting)
+}
+
+/// Whether to start the default app directly rather than through the portal: not when asking,
+/// not inside a Flatpak sandbox (only the portal can reach the host there), and not when the
+/// person forced the portal with `GTK_USE_PORTAL`.
+fn use_direct(sandboxed: bool, forced_portal: bool, ask: bool) -> bool {
+    !sandboxed && !forced_portal && !ask
+}
+
+/// Closing the application chooser is the person's choice, not a failure worth a notice.
+fn launch_dismissed(error: &glib::Error) -> bool {
+    error.matches(gtk::DialogError::Dismissed) || error.matches(gtk::DialogError::Cancelled)
+}
+
+fn external_for(preview_built: bool, setting: &str) -> bool {
+    !preview_built || setting == "true"
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    #[gtk::test]
+    #[ignore = "requires private GTK display (tools/headless-gtk-test.sh)"]
+    fn downloaded_media_skips_the_viewer_only_when_set_to_open_externally() {
+        let app = adw::Application::builder().application_id("com.negzero.MonogramExternalOpenFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, peer) = ("alice@example.invalid", "bob@example.invalid");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let file = crate::file_share::Attachment { wire_url: "https://example.invalid/p.png".into(), name: "p.png".into(), mime: "image/png".into(), size: Some(1), width: None, height: None, hashes: Default::default(), manual: false, sticker: false, voice: false };
+        let mut state = State::live(owner, vec![Chat { id: "friend".into(), jid: peer.into(), name: "Friend".into(), ..Default::default() }]);
+        state.current_mut().messages.push(Message { id: "m1".into(), sender: peer.into(), timestamp: "2026-11-15T10:00:00Z".into(), attachment: Some(file.clone()), ..Default::default() });
+        ui.store.save(&state).unwrap();
+        ui.activate_state(state);
+        let path = std::env::temp_dir().join(format!("monogram-external-{}.png", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        ui.downloads.borrow_mut().insert_ready(owner, &file, path.clone());
+        let missing = crate::file_share::Attachment { wire_url: "https://example.invalid/none.png".into(), ..file.clone() };
+        assert!(!ui.launch_downloaded(owner, Some(&missing)), "an undownloaded file launches nothing");
+        assert!(!ui.launch_downloaded(owner, None));
+        assert!(ui.launch_downloaded(owner, Some(&file)), "a downloaded file is handed to the desktop");
+        let tile = gtk::Button::new();
+        tile.set_widget_name("m1");
+        ui.store.set_pref(OPEN_EXTERNALLY, "true").unwrap();
+        ui.media_viewer(Some(tile.clone().upcast()));
+        assert!(ui.active_media.borrow().is_none(), "external setting must not open the viewer");
+        ui.store.set_pref(OPEN_EXTERNALLY, "false").unwrap();
+        ui.media_viewer(Some(tile.upcast()));
+        assert!(ui.active_media.borrow().is_some(), "default still opens the viewer");
+        // A viewer someone opened is a preview they asked for: previews being off does not hold it.
+        crate::focus_pause::set_previews_off(true);
+        assert!(!crate::focus_pause::frozen(), "an open viewer lifts the previews-off hold");
+        ui.active_media.borrow_mut().take();
+        assert!(crate::focus_pause::frozen(), "the hold is back once the viewer is gone");
+        crate::focus_pause::set_previews_off(false);
+        let _ = std::fs::remove_file(path);
+    }
+    #[gtk::test]
+    #[ignore = "requires private GTK display and D-Bus (tools/headless-gtk-test.sh)"]
+    fn open_externally_asks_the_openuri_portal_and_honours_the_chooser_setting() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        // GTK reads these once, when the display opens, which the test harness has already
+        // done, so they must come from the environment of the run.
+        assert!(
+            std::env::var("GDK_DEBUG").is_ok_and(|v| v.contains("portals")) && std::env::var_os("GTK_USE_PORTAL").is_some(),
+            "run with GDK_DEBUG=portals GTK_USE_PORTAL=1 tools/headless-gtk-test.sh --bin monogram-desktop -- --ignored external_tests"
+        );
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("run through tools/headless-gtk-test.sh");
+        assert!(!address.contains("/run/user/") && !address.is_empty(), "refusing the real session bus");
+        let ctx = glib::MainContext::default();
+        let pump = |ready: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < end && !ready() {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // A fake org.freedesktop.portal.Desktop with only OpenURI, on the private bus. It runs on
+        // its own thread: GTK asks for the portal's version synchronously on the main thread.
+        let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let owned = Arc::new(AtomicBool::new(false));
+        {
+            let (log, flag, address) = (calls.clone(), owned.clone(), address.clone());
+            std::thread::spawn(move || {
+                let fake = glib::MainContext::new();
+                let _ = fake.with_thread_default(|| {
+                    let connection = fake
+                        .block_on(gio::DBusConnection::for_address_future(&address, gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION, None))
+                        .unwrap();
+                    let info = gio::DBusNodeInfo::for_xml(r#"<node><interface name='org.freedesktop.portal.OpenURI'>
+                      <method name='OpenFile'><arg type='s' direction='in'/><arg type='h' direction='in'/><arg type='a{sv}' direction='in'/><arg type='o' direction='out'/></method>
+                      <method name='OpenURI'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='a{sv}' direction='in'/><arg type='o' direction='out'/></method>
+                      <property name='version' type='u' access='read'/></interface></node>"#).unwrap();
+                    let _registration = connection
+                        .register_object("/org/freedesktop/portal/desktop", &info.lookup_interface("org.freedesktop.portal.OpenURI").unwrap())
+                        .method_call(move |connection, sender, _, _, method, params, invocation| {
+                            let options = glib::VariantDict::new(Some(&params.child_value(2)));
+                            let ask = options.lookup::<bool>("ask").ok().flatten().unwrap_or(false);
+                            log.lock().unwrap().push((method.to_owned(), ask));
+                            let token = options.lookup::<String>("handle_token").ok().flatten().unwrap_or_default();
+                            let handle = format!("/org/freedesktop/portal/desktop/request/{}/{token}", sender.unwrap_or("").trim_start_matches(':').replace('.', "_"));
+                            invocation.return_value(Some(&(glib::variant::ObjectPath::try_from(handle.clone()).unwrap(),).to_variant()));
+                            let (connection, sender) = (connection.clone(), sender.map(str::to_owned));
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(20));
+                                let _ = connection.emit_signal(sender.as_deref(), &handle, "org.freedesktop.portal.Request", "Response",
+                                    Some(&glib::Variant::tuple_from_iter([0u32.to_variant(), glib::VariantDict::new(None).end()])));
+                            });
+                        })
+                        .property(|_, _, _, _, _| 3u32.to_variant())
+                        .build()
+                        .unwrap();
+                    let _name = gio::bus_own_name_on_connection(&connection, "org.freedesktop.portal.Desktop", gio::BusNameOwnerFlags::NONE, move |_, _| flag.store(true, Ordering::SeqCst), |_, _| panic!("name taken"));
+                    glib::MainLoop::new(Some(&fake), false).run();
+                });
+            });
+        }
+        pump(&|| owned.load(Ordering::SeqCst));
+        assert!(owned.load(Ordering::SeqCst), "the fake portal owns its name");
+
+        let app = adw::Application::builder().application_id("com.negzero.MonogramPortalOpenFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, peer) = ("alice@example.invalid", "bob@example.invalid");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let file = crate::file_share::Attachment { wire_url: "https://example.invalid/q.png".into(), name: "q.png".into(), mime: "image/png".into(), size: Some(1), width: None, height: None, hashes: Default::default(), manual: false, sticker: false, voice: false };
+        let mut state = State::live(owner, vec![Chat { id: "friend".into(), jid: peer.into(), name: "Friend".into(), ..Default::default() }]);
+        state.current_mut().messages.push(Message { id: "m1".into(), sender: peer.into(), timestamp: "2026-11-15T10:00:00Z".into(), attachment: Some(file.clone()), ..Default::default() });
+        ui.store.save(&state).unwrap();
+        ui.activate_state(state);
+        let path = std::env::temp_dir().join(format!("monogram-portal-{}.png", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        ui.downloads.borrow_mut().insert_ready(owner, &file, path.clone());
+        let tile = gtk::Button::new();
+        tile.set_widget_name("m1");
+        ui.store.set_pref(OPEN_EXTERNALLY, "true").unwrap();
+        for (ask, count) in [("false", 1), ("true", 2)] {
+            ui.store.set_pref(ASK_APP, ask).unwrap();
+            ui.media_viewer(Some(tile.clone().upcast()));
+            pump(&|| calls.lock().unwrap().len() >= count);
+            let seen = calls.lock().unwrap().clone();
+            assert_eq!(seen.len(), count, "one portal call per click: {seen:?}");
+            let (method, asked) = seen.last().unwrap();
+            assert_eq!(method, "OpenFile");
+            assert_eq!(*asked, ask == "true", "ask option follows the setting");
+            assert!(ui.active_media.borrow().is_none());
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    #[gtk::test]
+    #[ignore = "requires private GTK display (tools/headless-gtk-test.sh)"]
+    fn preferences_media_rows_show_follow_each_other_and_save() {
+        fn rows(root: &gtk::Widget, found: &mut Vec<adw::SwitchRow>) {
+            if let Some(row) = root.downcast_ref::<adw::SwitchRow>() {
+                found.push(row.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                rows(&widget, found);
+            }
+        }
+        let app = adw::Application::builder().application_id("com.negzero.MonogramMediaRowsFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        ui.preferences();
+        let ctx = glib::MainContext::default();
+        for _ in 0..200 {
+            ctx.iteration(false);
+        }
+        let dialog = ui.dialogs.borrow().iter().rev().find_map(|d| d.clone().downcast::<adw::PreferencesDialog>().ok()).expect("preferences dialog");
+        let mut all = vec![];
+        rows(dialog.upcast_ref(), &mut all);
+        let find = |title: &str| all.iter().find(|r| r.title() == title).cloned();
+        if !cfg!(feature = "preview") {
+            assert!(find("Open media in another app").is_none() && find("Ask which app to use").is_none(), "no external rows without the preview feature");
+            assert!(find("Pause videos and animations when the window loses focus").is_some());
+            return;
+        }
+        let external = find("Open media in another app").expect("external row");
+        let ask = find("Ask which app to use").expect("chooser row");
+        assert!(!external.is_active() && !ask.is_sensitive(), "off by default, chooser disabled");
+        assert!(!crate::focus_pause::previews_off());
+        external.set_active(true);
+        assert!(crate::focus_pause::previews_off(), "previews go off live with the switch");
+        assert!(ask.is_sensitive());
+        assert_eq!(ui.store.pref(OPEN_EXTERNALLY, "false"), "true");
+        ask.set_active(true);
+        assert_eq!(ui.store.pref(ASK_APP, "false"), "true");
+        external.set_active(false);
+        assert!(!crate::focus_pause::previews_off(), "and come back live");
+        assert!(!ask.is_sensitive());
+        assert_eq!(ui.store.pref(OPEN_EXTERNALLY, "false"), "false");
+    }
+    #[test]
+    fn preview_build_follows_the_setting() {
+        assert!(!external_for(true, "false"));
+        assert!(!external_for(true, ""));
+        assert!(external_for(true, "true"));
+    }
+    #[test]
+    fn the_default_app_is_started_directly_only_when_nothing_asks_for_the_portal() {
+        assert!(use_direct(false, false, false));
+        assert!(!use_direct(false, false, true), "ask shows the chooser");
+        assert!(!use_direct(true, false, false), "a sandbox needs the portal");
+        assert!(!use_direct(false, true, false), "GTK_USE_PORTAL forces the portal");
+    }
+    #[test]
+    fn closing_or_cancelling_the_chooser_is_not_reported_but_real_failures_are() {
+        assert!(launch_dismissed(&glib::Error::new(gtk::DialogError::Dismissed, "Dismissed by user")));
+        assert!(launch_dismissed(&glib::Error::new(gtk::DialogError::Cancelled, "Cancelled by user")));
+        assert!(!launch_dismissed(&glib::Error::new(gtk::DialogError::Failed, "No application")));
+        assert!(!launch_dismissed(&glib::Error::new(gio::IOErrorEnum::NotFound, "gone")));
+    }
+    #[test]
+    fn build_without_preview_always_opens_externally() {
+        for setting in ["true", "false", ""] {
+            assert!(external_for(false, setting));
+        }
+    }
+    #[test]
+    fn this_build_matches_its_feature() {
+        assert_eq!(opens_externally("false"), !cfg!(feature = "preview"));
+        assert!(opens_externally("true"));
+    }
+}
+
 impl Ui {
+    /// Hands a downloaded attachment to the desktop (freedesktop OpenURI portal, with the
+    /// application chooser when set). False when it is not downloaded yet; nothing is launched.
+    pub(crate) fn launch_downloaded(self: &Rc<Self>, owner: &str, file: Option<&crate::file_share::Attachment>) -> bool {
+        let Some(path) = file.and_then(|file| match self.downloads.borrow().status(owner, file) {
+            Some(crate::downloads::Status::Ready(path)) if path.is_file() => Some(path),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let ask = self.store.pref(ASK_APP, "false") == "true";
+        let file = gio::File::for_path(&path);
+        // Without "ask", the person's default app opens it at once. The portal would show its own
+        // chooser whenever it has no handler it likes, which is what "ask" is for.
+        if use_direct(std::path::Path::new("/.flatpak-info").exists(), std::env::var_os("GTK_USE_PORTAL").is_some(), ask) {
+            let (guess, _) = gio::content_type_guess(Some(&path), None::<&[u8]>);
+            if let Some(app) = gio::AppInfo::default_for_type(&guess, false) {
+                match app.launch(&[file.clone()], gio::AppLaunchContext::NONE) {
+                    Ok(()) => return true,
+                    Err(error) => {
+                        self.notice(&format!("Could not open the file: {}", error.message()));
+                        return true;
+                    }
+                }
+            }
+        }
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        // Portal app chooser (freedesktop OpenURI `ask`).
+        launcher.set_always_ask(ask);
+        let weak = Rc::downgrade(self);
+        launcher.launch(Some(&self.window), None::<&gio::Cancellable>, move |result| {
+            if let (Err(error), Some(ui)) = (result, weak.upgrade()) {
+                if !launch_dismissed(&error) {
+                    ui.notice(&format!("Could not open the file: {}", error.message()));
+                }
+            }
+        });
+        true
+    }
+    /// The "Open in App" menu entry: always opens externally, and says so when not downloaded.
+    pub(crate) fn open_in_app(self: &Rc<Self>, id: &str) {
+        let (owner, peer) = (self.state.borrow().account.clone(), self.state.borrow().current().jid.clone());
+        let file = self.store.message(&owner, &peer, id).filter(|m| !m.retracted).and_then(|m| m.attachment);
+        if !self.launch_downloaded(&owner, file.as_ref()) {
+            self.notice("Download this media before opening it in an app");
+        }
+    }
     pub fn track_sidebar(&self, widget: &impl IsA<gtk::Widget>) {
         widget.set_visible(self.utility.shows_sidebar());
         let utility = self.utility.downgrade();
@@ -368,11 +651,19 @@ impl Ui {
             })
             .collect()
     }
-    pub fn media_viewer(self: &Rc<Self>, source: Option<gtk::Widget>) {
+    /// Opens the picture viewer on one local picture, for instance a link preview's, where the
+    /// picture can be looked at in full and zoomed. `source` is the widget it opens from.
+    pub(crate) fn view_picture(self: &Rc<Self>, title: &str, path: std::path::PathBuf, source: Option<gtk::Widget>) {
         let old = self.active_media.borrow().clone();
         if let Some(old) = old {
             old.close()
         }
+        let viewer = MediaViewer::new(self, source, vec![MediaItem::file(title, path)], 0);
+        self.active_media.replace(Some(viewer.clone()));
+        self.overlay.add_overlay(&viewer.root);
+        viewer.open();
+    }
+    pub fn media_viewer(self: &Rc<Self>, source: Option<gtk::Widget>) {
         let (items, initial) = if self.state.borrow().account.is_empty() {
             let items = self.shared_media_items();
             let index = source
@@ -389,8 +680,17 @@ impl Ui {
                 .as_ref()
                 .and_then(|widget| self.store.message(&owner, &peer, &widget.widget_name()))
                 .filter(crate::media_store::carousel_candidate);
+            if opens_externally(&self.store.pref(OPEN_EXTERNALLY, "false"))
+                && selected.as_ref().is_some_and(|m| self.launch_downloaded(&owner, m.attachment.as_ref()))
+            {
+                return;
+            }
             (selected.into_iter().map(MediaItem::live).collect(), 0)
         };
+        let old = self.active_media.borrow().clone();
+        if let Some(old) = old {
+            old.close()
+        }
         if items.is_empty() {
             self.notice("No shared media in this conversation");
             return;
@@ -400,97 +700,20 @@ impl Ui {
         self.overlay.add_overlay(&viewer.root);
         viewer.open();
     }
-    pub fn refresh_stories(self: &Rc<Self>) {
-        clear(&self.stories);
-        let account=self.state.borrow().account.clone();
-        let key=|story:&Story|if story.jid.is_empty(){story.owner.clone()}else{story.jid.clone()};
-        let mut owners = vec![if account.is_empty(){"You".to_string()}else{account.clone()}];
-        for story in &self.state.borrow().stories {
-            if !story.url.is_empty() && chrono::Utc::now().timestamp_millis().saturating_sub(story.published)>=crate::stories::LIFETIME{continue;}
-            if !owners.contains(&key(story)) {
-                owners.push(key(story))
-            }
-        }
-        for owner_key in owners {
-            let stories: Vec<_> = self
-                .state
-                .borrow()
-                .stories
-                .iter()
-                .filter(|s| key(s) == owner_key && (s.url.is_empty()||chrono::Utc::now().timestamp_millis().saturating_sub(s.published)<crate::stories::LIFETIME))
-                .cloned()
-                .collect();
-            let owner=stories.first().map(|s|s.owner.clone()).unwrap_or_else(||"You".into());
-            let b = gtk::Button::new();
-            b.add_css_class("story-button");
-            let who = Chat {
-                name: owner.clone(),
-                jid: if account.is_empty(){String::new()}else{owner_key.clone()},
-                color: match owner.as_str() {
-                    "Mira" => "pink",
-                    "Sam" => "orange",
-                    "Alex" => "purple",
-                    _ => "blue",
-                }
-                .into(),
-                ..Default::default()
-            };
-            let icon = crate::components::StoryAvatar::new(&self.chat_avatar(&who, 44));
-            icon.set_unseen(stories.iter().any(|s| !s.seen));
-            if owner == "You" {
-                icon.set_add_badge(true);
-                self.context_actions(&b, vec![("Add Story…".into(), "story-new".into()),("Story History".into(),"story-history".into())]);
-            }
-            b.set_child(Some(&icon));
-            b.set_tooltip_text(Some(&if owner == "You" && stories.is_empty() {
-                "Add Story".into()
-            } else {
-                format!("{owner}’s stories")
-            }));
-            let content = bx(true, 4);
-            content.append(&b);
-            content.append(&label(
-                if owner == "You" && !stories.is_empty() {
-                    "My Story"
-                } else {
-                    &owner
-                },
-                "caption",
-            ));
-            let weak = Rc::downgrade(self);
-            b.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.open_story(&owner_key)
-                }
-            });
-            self.stories.append(&content)
-        }
-    }
-    pub fn show_stories(&self) {
-        self.search_toggle.set_active(false);
-        self.split.set_show_sidebar(true);
-        let adjustment = self.sidebar_scroll.vadjustment();
-        let target = adjustment.clone();
-        let animation = adw::TimedAnimation::new(
-            &self.sidebar_scroll,
-            adjustment.value(),
-            0.,
-            180,
-            adw::CallbackAnimationTarget::new(move |value| target.set_value(value)),
-        );
-        self.story_reveal.replace(Some(animation.clone()));
-        animation.play();
-    }
     pub fn open_story(self: &Rc<Self>, owner: &str) {
         let index = {
             let s = self.state.borrow();
             s.stories
                 .iter()
-                .position(|s| (s.jid==owner || s.jid.is_empty()&&s.owner==owner) && !s.seen)
-                .or_else(|| s.stories.iter().position(|s| s.jid==owner || s.jid.is_empty()&&s.owner==owner))
+                .position(|s| (s.jid==owner || s.jid.is_empty()&&s.owner==owner) && !s.seen && crate::stories_ui::is_active(s, chrono::Utc::now().timestamp_millis()))
+                .or_else(|| s.stories.iter().position(|s| (s.jid==owner || s.jid.is_empty()&&s.owner==owner) && crate::stories_ui::is_active(s, chrono::Utc::now().timestamp_millis())))
         };
         let Some(index) = index else {
-            self.new_story();
+            if owner==self.state.borrow().account || self.state.borrow().account.is_empty()&&owner=="You" {
+                self.new_story();
+            } else {
+                self.notice("No active stories from this contact.");
+            }
             return;
         };
         let viewer = StoryViewer::new(self, index);
@@ -719,6 +942,15 @@ pub struct MediaItem {
     message: Option<Message>,
 }
 impl MediaItem {
+    /// A picture that is just a local file, such as a link preview's.
+    fn file(title: &str, path: std::path::PathBuf) -> Self {
+        Self {
+            id: String::new(),
+            title: title.into(),
+            path,
+            message: None,
+        }
+    }
     fn live(message: Message) -> Self {
         Self {
             id: message.id.clone(),
@@ -751,15 +983,21 @@ pub struct MediaViewer {
     fullscreen: gtk::Button,
     /// Opens the picture in Edit Picture; the edited copy goes into the message being written.
     edit: gtk::Button,
+    /// Saves the GIF being viewed to Favorites; shown only for downloaded GIFs.
+    star: crate::gif_star::Star,
+    star_path: RefCell<Option<std::path::PathBuf>>,
     previous: gtk::Button,
     next: gtk::Button,
     video_controls: gtk::Revealer,
     controls_mount: gtk::Box,
     replay_mount: gtk::Box,
     motion_button: gtk::Button,
+    _open: crate::focus_pause::ViewerGuard,
     motions: RefCell<HashMap<String,Rc<crate::motion_photo_ui::MotionPhoto>>>,
     active_video: RefCell<Option<Rc<crate::video_ui::Playback>>>,
     playbacks: RefCell<HashMap<String, Rc<crate::video_ui::Playback>>>,
+    /// Playing the current video while it downloads, until the verified player takes over.
+    progressive: crate::progressive_video_ui::Viewer,
     progress: Cell<f64>,
     closing: Cell<bool>,
     was_fullscreen: bool,
@@ -886,14 +1124,19 @@ impl MediaViewer {
         let back = icon_button("go-previous-symbolic", "Back");
         header.pack_start(&back);
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        // A local file, such as a link preview's picture, is no chat attachment to download, but
+        // it can still be edited.
+        let signed_in = !ui.state.borrow().account.is_empty();
         let download = icon_button("folder-download-symbolic", "Download a copy");
-        download.set_visible(!ui.state.borrow().account.is_empty());
+        download.set_visible(signed_in && items.iter().all(|item| item.message.is_some()));
         let edit = icon_button("document-edit-symbolic", "Edit a copy and add it to your message");
-        edit.set_visible(!ui.state.borrow().account.is_empty());
+        edit.set_visible(signed_in);
         let fullscreen = icon_button("view-fullscreen-symbolic", "Fullscreen");
         let end_controls = bx(false, 0);
         let motion_button=crate::motion_photo_ui::button();
         end_controls.append(&motion_button);
+        let star = crate::gif_star::Star::toolbar();
+        end_controls.append(&star.button().clone());
         end_controls.append(&edit);
         end_controls.append(&download);
         end_controls.append(&fullscreen);
@@ -989,6 +1232,8 @@ impl MediaViewer {
             items: RefCell::new(items),
             fullscreen,
             edit: edit.clone(),
+            star: star.clone(),
+            star_path: RefCell::new(None),
             previous,
             next,
             video_controls,
@@ -996,8 +1241,10 @@ impl MediaViewer {
             replay_mount,
             motion_button,
             motions: RefCell::new(HashMap::new()),
+            _open: crate::focus_pause::ViewerGuard::new(),
             active_video: RefCell::new(None),
             playbacks: RefCell::new(HashMap::new()),
+            progressive: ui.progressive.viewer(),
             progress: Cell::new(0.),
             closing: Cell::new(false),
             was_fullscreen: ui.window.is_fullscreen(),
@@ -1028,21 +1275,26 @@ impl MediaViewer {
             }) else {
                 return;
             };
-            let id = viewer.items.borrow()[viewer.index.get()].id.clone();
-            let Some(file) = ui
-                .store
-                .message(&viewer.owner, &viewer.peer, &id)
-                .filter(|message| !message.retracted)
-                .and_then(|message| message.attachment)
-            else {
-                ui.notice("This media is no longer available");
-                return;
-            };
-            let path = match ui.downloads.borrow().status(&viewer.owner, &file) {
-                Some(crate::downloads::Status::Ready(path)) if path.is_file() => path,
-                _ => {
-                    ui.notice("Wait for this picture to finish downloading, then edit it");
+            let item = viewer.items.borrow()[viewer.index.get()].clone();
+            // A link preview's picture is already a local file; a chat picture must be downloaded.
+            let path = if item.message.is_none() {
+                item.path
+            } else {
+                let Some(file) = ui
+                    .store
+                    .message(&viewer.owner, &viewer.peer, &item.id)
+                    .filter(|message| !message.retracted)
+                    .and_then(|message| message.attachment)
+                else {
+                    ui.notice("This media is no longer available");
                     return;
+                };
+                match ui.downloads.borrow().status(&viewer.owner, &file) {
+                    Some(crate::downloads::Status::Ready(path)) if path.is_file() => path,
+                    _ => {
+                        ui.notice("Wait for this picture to finish downloading, then edit it");
+                        return;
+                    }
                 }
             };
             // Judged by what the file is, not what it is called.
@@ -1068,6 +1320,25 @@ impl MediaViewer {
                         ui.notice("Edited copy added to your message. Press Send to send it");
                     }
                     Err(reason) => ui.notice(reason),
+                }
+            });
+        });
+        let weak = Rc::downgrade(&viewer);
+        star.connect_requested(move |star, want| {
+            let Some(viewer) = weak.upgrade() else { return };
+            let Some(path) = viewer.star_path.borrow().clone() else {
+                star.set_saved(!want);
+                return;
+            };
+            let title = viewer.star_title();
+            star.set_busy(true);
+            let (star, owner) = (star.clone(), viewer.owner.clone());
+            glib::spawn_future_local(async move {
+                let result = crate::image_ui::set_gif_favorite(&owner, path, title, want).await;
+                star.set_busy(false);
+                if let Err(error) = result {
+                    star.set_saved(!want);
+                    star.button().set_tooltip_text(Some(&error.to_string()));
                 }
             });
         });
@@ -1221,7 +1492,7 @@ impl MediaViewer {
         });
         viewer.root.add_controller(swipe);
         viewer.install_zoom();
-        if !viewer.owner.is_empty() {
+        if viewer.live() {
             let pictures = viewer.pictures.borrow().clone();
             let items = viewer.items.borrow().clone();
             for (item, picture) in items.iter().zip(&pictures) {
@@ -1272,8 +1543,13 @@ impl MediaViewer {
         }
         *current = source.map(|source| source.downgrade());
     }
+    /// Whether the items are the chat's messages. A local file, such as a link preview's
+    /// picture, has no message: looking it up would find nothing and close the viewer.
+    fn live(&self) -> bool {
+        !self.owner.is_empty() && self.items.borrow().iter().all(|item| item.message.is_some())
+    }
     fn refresh_source(&self) -> Option<gtk::Widget> {
-        if self.owner.is_empty() {
+        if !self.live() {
             return self
                 .source
                 .borrow()
@@ -1319,6 +1595,11 @@ impl MediaViewer {
         }
     }
     pub fn open(self: &Rc<Self>) {
+        // A viewer that closed while it was being built must not come back: it would stay on
+        // screen with every way out ignoring it, since closing it again does nothing.
+        if self.closing.get() {
+            return;
+        }
         self.refresh_edit();
         if let Some(source) = self
             .source
@@ -1354,13 +1635,41 @@ impl MediaViewer {
     /// The Edit button is there on pictures and always clickable: what the editor can open is
     /// decided from the downloaded file's header when it is pressed, which can then say why not,
     /// instead of a button greyed out or missing for a reason nobody can see.
-    fn refresh_edit(&self) {
+    fn refresh_edit(self: &Rc<Self>) {
         let Some(ui) = self.ui.upgrade() else { return };
         let id = self.items.borrow().get(self.index.get()).map(|item| item.id.clone());
         let attachment = id.and_then(|id| ui.store.message(&self.owner, &self.peer, &id)).and_then(|message| message.attachment);
         self.edit.set_visible(edit_button_shown(!self.owner.is_empty(), attachment.as_ref()));
         self.edit.set_sensitive(true);
         self.edit.set_tooltip_text(Some("Edit a copy and add it to your message"));
+        self.refresh_star(&ui, attachment);
+    }
+    fn star_title(&self) -> String {
+        let ui = self.ui.upgrade();
+        let id = self.items.borrow().get(self.index.get()).map(|item| item.id.clone());
+        ui.zip(id)
+            .and_then(|(ui, id)| ui.store.message(&self.owner, &self.peer, &id))
+            .and_then(|message| message.attachment)
+            .map(|file| file.name.trim_end_matches(".gif").to_owned())
+            .unwrap_or_default()
+    }
+    /// The star is for GIFs that are fully downloaded; it reflects whether they are saved.
+    fn refresh_star(self: &Rc<Self>, ui: &Rc<Ui>, attachment: Option<crate::file_share::Attachment>) {
+        self.star_path.replace(None);
+        self.star.set_eligible(false);
+        let Some(file) = attachment.filter(|file| file.mime == "image/gif" && !file.sticker) else { return };
+        let Some(crate::downloads::Status::Ready(path)) = ui.downloads.borrow().status(&self.owner, &file) else { return };
+        if !path.is_file() {
+            return;
+        }
+        let (weak, owner, index) = (Rc::downgrade(self), self.owner.clone(), self.index.get());
+        glib::spawn_future_local(async move {
+            let saved = crate::image_ui::gif_is_favorite(&owner, path.clone()).await;
+            let Some(viewer) = weak.upgrade().filter(|v| v.index.get() == index && !v.closing.get()) else { return };
+            viewer.star_path.replace(Some(path));
+            viewer.star.set_saved(saved);
+            viewer.star.set_eligible(true);
+        });
     }
     fn move_by(self: &Rc<Self>, delta: i32) {
         if self.closing.get() {
@@ -1382,7 +1691,7 @@ impl MediaViewer {
         self.refresh_edit();
         self.update_position(delta);
         self.root.grab_focus();
-        if !self.owner.is_empty() {
+        if self.live() {
             let Some(ui) = self.ui.upgrade().filter(|ui| {
                 ui.generation.get() == self.generation
                     && ui.state.borrow().account == self.owner
@@ -1536,6 +1845,7 @@ impl MediaViewer {
         self.next.set_visible(items.len() > 1);
         self.previous.set_sensitive(i > 0);
         self.next.set_sensitive(i + 1 < items.len());
+        self.progressive.keep_only(&items[i].id);
     }
     fn watch_image(self: &Rc<Self>, id: String, picture: &gtk::Picture) {
         let weak = Rc::downgrade(self);
@@ -1610,9 +1920,13 @@ impl MediaViewer {
                         let status = ui.downloads.borrow().status(&viewer.owner, &file);
                         viewer.preview_status.set_text(&crate::attachment_ui::download_status(status.as_ref()));
                         viewer.preview_status.set_visible(true);
+                        viewer.progressive.offer(&ui, &viewer.owner, &id, &file, &viewer.root, &picture, &viewer.preview_status);
                     }
                     return glib::ControlFlow::Continue;
                 };
+                if viewer.progressive.hand_over(&ui, &id, &file, &path) {
+                    return glib::ControlFlow::Continue;
+                }
                 let player = viewer
                     .playbacks
                     .borrow()
@@ -1642,6 +1956,7 @@ impl MediaViewer {
                 if current {
                     // Clapper must be mapped before it can preroll its real controls and sink.
                     viewer.set_active_video(Some(player.clone()));
+                    viewer.progressive.settle(&id, &player.media);
                 }
                 if !player.media.is_prepared() || !player.media.has_video() {
                     if current {
@@ -1735,7 +2050,7 @@ impl MediaViewer {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = bx(true, 2);
         menu.add_css_class("message-menu-panel");
-        for (title, copy) in [("Copy Media", true), ("Save As…", false)] {
+        for (title, copy) in [("Copy Media", true), ("Save As…", false), ("Open in App", false)] {
             let button = gtk::Button::with_label(title);
             crate::widgets::style_context_button(&button);
             let weak = Rc::downgrade(&ui);
@@ -1755,7 +2070,9 @@ impl MediaViewer {
                 {
                     return;
                 }
-                if copy {
+                if title == "Open in App" {
+                    ui.open_in_app(&id);
+                } else if copy {
                     ui.copy_attachment(&id);
                 } else if let Some(file) = ui
                     .store
@@ -1857,6 +2174,8 @@ impl MediaViewer {
         }
         if let Some(player) = player {
             player.expanded.set(true);
+            // Shown in the viewer on purpose: previews being off does not hold it.
+            crate::focus_pause::mark_explicit(&player.media);
             player.media.set_loop(false);
             player.media.set_muted(false);
             self.controls_mount.append(&player.controls);
@@ -1872,6 +2191,7 @@ impl MediaViewer {
     pub fn close_immediate(self: &Rc<Self>) {
         self.closing.set(true);
         self.set_active_video(None);
+        self.progressive.clear();
         if let Some(source) = self
             .source
             .borrow()
@@ -1912,6 +2232,7 @@ impl MediaViewer {
         }
         self.reset_zoom();
         self.set_active_video(None);
+        self.progressive.clear();
         let Some(ui) = self.ui.upgrade() else { return };
         if let Some(a) = self.animation.borrow().as_ref() {
             a.pause()
@@ -1978,6 +2299,8 @@ pub struct StoryViewer {
     pub root: gtk::Overlay,
     ui: Weak<Ui>,
     index: Cell<usize>,
+    /// History may explicitly open expired media; live browsing must not reach it.
+    active_only: bool,
     picture: gtk::Picture,
     card: FlyFrame,
     caption: gtk::Label,
@@ -2000,6 +2323,8 @@ pub struct StoryViewer {
     load_revision: Cell<u64>,
     load_cancel: RefCell<Option<gio::Cancellable>>,
     player: RefCell<Option<Rc<crate::video_ui::Playback>>>,
+    progressive: crate::progressive_video_ui::Viewer,
+    _open: crate::focus_pause::ViewerGuard,
     status: gtk::Label,
     spinner: gtk::Spinner,
     retry: gtk::Button,
@@ -2014,18 +2339,110 @@ impl StoryViewer {
         if !story.asset.is_empty() {self.decode_story_media(std::path::PathBuf::from(&story.asset),attachment,story.mime.starts_with("video/"),revision,account);return;}
         if let Err(error)=ui.downloads.borrow_mut().start(&account,attachment.clone()){self.media_failed(error);return;}
         glib::timeout_add_local(Duration::from_millis(80),move||{
-            let Some(viewer)=weak.upgrade().filter(|v|!v.closing.get()&&v.load_revision.get()==revision)else{return glib::ControlFlow::Break;};let Some(ui)=viewer.ui.upgrade().filter(|ui|ui.state.borrow().account==account)else{return glib::ControlFlow::Break;};
+            let Some(viewer)=weak.upgrade().filter(|v|!v.closing.get()&&v.load_revision.get()==revision)else{return glib::ControlFlow::Break;};let Some(ui)=viewer.ui.upgrade().filter(|ui|ui.state.borrow().account==account)else{viewer.progressive.clear();return glib::ControlFlow::Break;};
             let status=ui.downloads.borrow().status(&account,&attachment);
             match status {
-                Some(crate::downloads::Status::Ready(path))=>{viewer.decode_story_media(path,attachment.clone(),story.mime.starts_with("video/"),revision,account.clone());return glib::ControlFlow::Break;},
-                Some(crate::downloads::Status::Running{bytes,total,reconnecting})=>viewer.status.set_text(&if reconnecting{"Reconnecting to download server…".into()}else if let Some(total)=total{format!("Downloading story: {} of {}",glib::format_size(bytes),glib::format_size(total))}else{format!("Downloading story: {}",glib::format_size(bytes))}),
+                Some(crate::downloads::Status::Ready(path))=>{
+                    if story.mime.starts_with("video/") {
+                        if viewer.ready_story_video(&ui,&story,&attachment,&path,&account) { return glib::ControlFlow::Break; }
+                    } else {
+                        viewer.decode_story_media(path,attachment.clone(),false,revision,account.clone());
+                        return glib::ControlFlow::Break;
+                    }
+                },
+                Some(crate::downloads::Status::Running{bytes,total,reconnecting})=>{
+                    viewer.status.set_visible(true);
+                    viewer.status.set_text(&if reconnecting{"Reconnecting to download server…".into()}else if let Some(total)=total{format!("Downloading story: {} of {}",glib::format_size(bytes),glib::format_size(total))}else{format!("Downloading story: {}",glib::format_size(bytes))});
+                    if story.mime.starts_with("video/") {
+                        viewer.progressive.autoplay(&ui,&account,&Self::video_id(&story),&attachment,&viewer.root,&viewer.picture,&viewer.status);
+                        viewer.sync_playback();
+                        if viewer.progressive.player().is_some_and(|p|p.fallback().is_none()&&!p.waiting()) {
+                            if viewer.loading.get() { viewer.media_loaded(&ui,&account); }
+                        } else {
+                            viewer.loading.set(true);
+                            viewer.spinner.set_visible(true);
+                            viewer.spinner.set_spinning(true);
+                        }
+                    }
+                },
                 Some(crate::downloads::Status::Failed(error))=>{viewer.media_failed(error);return glib::ControlFlow::Break;},
                 Some(crate::downloads::Status::Cancelled)=>{viewer.media_failed("Download cancelled. Retry to view this story.");return glib::ControlFlow::Break;},
                 _=>{},
             }glib::ControlFlow::Continue
         });
     }
-    fn media_failed(&self,reason:&str){self.spinner.set_spinning(false);self.spinner.set_visible(false);self.status.set_text(reason);self.retry.set_visible(true);self.loading.set(true);}
+    fn video_id(story: &Story) -> String {
+        format!("story:{}:{}:{}", story.jid, story.id, story.url)
+    }
+
+    /// Poll the same authenticated player that the progressive viewer prepares for handover.
+    fn ready_story_video(self: &Rc<Self>, ui: &Rc<Ui>, story: &Story, attachment: &crate::file_share::Attachment, path: &std::path::Path, account: &str) -> bool {
+        if self.progressive.player().is_none_or(|player|player.fallback().is_some()) {
+            // No live preview to carry: retain the normal download-first path, with a fresh
+            // player so revisiting a cached story starts from the beginning.
+            self.progressive.clear();
+            self.decode_story_media(path.to_path_buf(), attachment.clone(), true, self.load_revision.get(), account.to_owned());
+            return true;
+        }
+        let id = Self::video_id(story);
+        self.sync_playback();
+        if self.progressive.hand_over(ui, &id, attachment, path) { return false; }
+        let Some(player) = ui.video(attachment, path) else {
+            if ui.images.borrow().video_failures.contains_key(&attachment.key()) {
+                self.media_failed("Video playback could not start. Retry this story.");
+                return true;
+            }
+            return false;
+        };
+        crate::focus_pause::mark_explicit(&player.media);
+        player.media.set_loop(false);
+        player.media.set_muted(false);
+        self.picture.set_paintable(Some(&player.media));
+        self.progressive.settle(&id, &player.media);
+        self.player.replace(Some(player));
+        self.sync_playback();
+        self.media_loaded(ui, account);
+        true
+    }
+
+    fn sync_playback(&self) {
+        let playing = !self.closing.get() && !self.pause.is_active() && !self.held.get()
+            && !self.reply.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)
+            && self.ui.upgrade().is_some_and(|ui|ui.window.is_active());
+        if let Some(player) = self.progressive.player() {
+            if playing { player.resume(); } else { player.pause(); }
+        }
+        if let Some(player) = self.player.borrow().as_ref() {
+            if playing { player.media.play(); } else { player.media.pause(); }
+        }
+    }
+
+    fn media_loaded(&self, ui: &Rc<Ui>, account: &str) {
+        self.spinner.set_spinning(false);
+        self.spinner.set_visible(false);
+        self.status.set_text("");
+        self.status.set_visible(false);
+        self.retry.set_visible(false);
+        self.loading.set(false);
+        self.last.set(Instant::now());
+        if let Some(story) = self.current.borrow_mut().as_mut().filter(|story|!story.seen) {
+            story.seen = true;
+            let (peer,id) = (story.jid.clone(),story.id.clone());
+            for current in &mut ui.state.borrow_mut().stories {
+                if current.jid==peer && current.id==id { current.seen=true; }
+            }
+            let account = account.to_owned();
+            let weak = Rc::downgrade(ui);
+            glib::spawn_future_local(async move {
+                if let Some(ui)=weak.upgrade() {
+                    let _=ui.store.write_snapshot(move|store|store.stories_mark_seen(&account,&peer,&id)).await;
+                }
+            });
+            ui.refresh_stories();
+        }
+    }
+
+    fn media_failed(&self,reason:&str){self.progressive.clear();self.spinner.set_spinning(false);self.spinner.set_visible(false);self.status.set_visible(true);self.status.set_text(reason);self.retry.set_visible(true);self.loading.set(true);}
     fn decode_story_media(self:&Rc<Self>,path:std::path::PathBuf,attachment:crate::file_share::Attachment,video:bool,revision:u64,account:String){
         let cancel=gio::Cancellable::new();self.load_cancel.replace(Some(cancel.clone()));self.status.set_text("Opening story…");let weak=Rc::downgrade(self);
         let animated=matches!(attachment.mime.as_str(),"image/gif"|"image/webp");let animation_path=path.clone();let animation_file=attachment.clone();
@@ -2043,17 +2460,15 @@ impl StoryViewer {
             match result {
                 Ok(Ok((image,input)))=>{
                     if let Some(image)=image{viewer.picture.set_paintable(Some(&image));if animated{let visible=Rc::downgrade(&viewer);crate::image_loader::play(&viewer.picture,animation_path,animation_file,1080,move |_|visible.upgrade().is_some_and(|v|!v.closing.get()&&v.load_revision.get()==revision&&!v.pause.is_active()&&!v.held.get()),|picture,frame|picture.set_paintable(Some(&frame)));}}
-                    else if let Some(input)=input{let Some(player)=crate::video_ui::Playback::new(input)else{viewer.media_failed("Video playback could not start. Retry this story.");return;};player.media.set_loop(false);player.media.set_muted(false);viewer.picture.set_paintable(Some(&player.media));if !viewer.pause.is_active(){player.media.play();}viewer.player.replace(Some(player));}
-                    viewer.spinner.set_spinning(false);viewer.spinner.set_visible(false);viewer.status.set_text("");viewer.retry.set_visible(false);viewer.loading.set(false);viewer.last.set(Instant::now());
-                    if let Some(story)=viewer.current.borrow_mut().as_mut(){story.seen=true;let (peer,id)=(story.jid.clone(),story.id.clone());for current in &mut ui.state.borrow_mut().stories{if current.jid==peer&&current.id==id{current.seen=true;}}
-                        let weak=Rc::downgrade(&ui);glib::spawn_future_local(async move{if let Some(ui)=weak.upgrade(){let _=ui.store.write_snapshot(move|store|store.stories_mark_seen(&account,&peer,&id)).await;}});
-                    }ui.refresh_stories();
+                    else if let Some(input)=input{let Some(player)=crate::video_ui::Playback::new(input)else{viewer.media_failed("Video playback could not start. Retry this story.");return;};crate::focus_pause::mark_explicit(&player.media);player.media.set_loop(false);player.media.set_muted(false);viewer.picture.set_paintable(Some(&player.media));if !viewer.pause.is_active(){player.media.play();}viewer.player.replace(Some(player));}
+                    viewer.sync_playback();
+                    viewer.media_loaded(&ui,&account);
                 },
                 Ok(Err(error))=>viewer.media_failed(error),Err(_)=>viewer.media_failed("Opening this story was interrupted. Retry the download."),
             }
         });
     }
-    fn duration(&self)->f64{self.player.borrow().as_ref().map(|p|p.media.duration() as f64/1_000_000.).filter(|d|*d>0.).unwrap_or(5.).clamp(1.,600.)}
+    fn duration(&self)->f64{self.progressive.player().map(|p|p.duration_ms() as f64/1000.).or_else(||self.player.borrow().as_ref().map(|p|p.media.duration() as f64/1_000_000.)).filter(|d|*d>0.).unwrap_or(5.).clamp(1.,600.)}
     pub fn new(ui: &Rc<Ui>, index: usize) -> Rc<Self> {
         let root = gtk::Overlay::builder()
             .hexpand(true)
@@ -2144,8 +2559,11 @@ impl StoryViewer {
         root.add_overlay(&next);
         let v = Rc::new(Self {
             root,
+            _open: crate::focus_pause::ViewerGuard::new(),
             ui: Rc::downgrade(ui),
             index: Cell::new(index),
+            active_only: ui.state.borrow().stories.get(index)
+                .is_some_and(|story|crate::stories_ui::is_active(story,chrono::Utc::now().timestamp_millis())),
             picture,
             card,
             caption,
@@ -2163,10 +2581,10 @@ impl StoryViewer {
             closing: Cell::new(false),
             timer: RefCell::new(None),
             animation: RefCell::new(None),
-            current: RefCell::new(None), loading: Cell::new(false), load_revision: Cell::new(0), load_cancel: RefCell::new(None), player: RefCell::new(None), status, spinner, retry, edit:edit.clone(),delete:delete.clone(),
+            current: RefCell::new(None), loading: Cell::new(false), load_revision: Cell::new(0), load_cancel: RefCell::new(None), player: RefCell::new(None), progressive: ui.progressive.viewer(), status, spinner, retry, edit:edit.clone(),delete:delete.clone(),
         });
         let weak=Rc::downgrade(&v);v.retry.connect_clicked(move |_|{if let Some(v)=weak.upgrade(){v.load();}});
-        let weak=Rc::downgrade(&v);v.pause.connect_toggled(move |button|{if let Some(v)=weak.upgrade(){if let Some(player)=v.player.borrow().as_ref(){if button.is_active(){player.media.pause();}else{player.media.play();}}}});
+        let weak=Rc::downgrade(&v);v.pause.connect_toggled(move |_|{if let Some(v)=weak.upgrade(){v.sync_playback();}});
         let weak=Rc::downgrade(&v);edit.connect_clicked(move |_|{if let Some(v)=weak.upgrade(){let story=v.current.borrow().clone();if let (Some(ui),Some(story))=(v.ui.upgrade(),story){if story.own{v.close();ui.edit_story_caption(story);}}}});
         let weak=Rc::downgrade(&v);delete.connect_clicked(move |_|{if let Some(v)=weak.upgrade(){let story=v.current.borrow().clone();if let (Some(ui),Some(story))=(v.ui.upgrade(),story){if story.own{v.close();ui.delete_story(story);}}}});
         let weak = Rc::downgrade(&v);
@@ -2215,6 +2633,7 @@ impl StoryViewer {
         click.connect_pressed(move |_, _, _, _| {
             if let Some(v) = weak.upgrade() {
                 v.held.set(true);
+                v.sync_playback();
                 v.pressed.set(Instant::now())
             }
         });
@@ -2222,6 +2641,7 @@ impl StoryViewer {
         click.connect_released(move |_, _, x, _| {
             if let Some(v) = weak.upgrade() {
                 v.held.set(false);
+                v.sync_playback();
                 if v.pressed.get().elapsed() < Duration::from_millis(250) {
                     v.move_by(if x < v.picture.width() as f64 / 3. {
                         -1
@@ -2274,7 +2694,9 @@ impl StoryViewer {
         v
     }
     fn load(self: &Rc<Self>) {
+        self.progressive.clear();
         if let Some(cancel)=self.load_cancel.borrow_mut().take(){cancel.cancel();}
+        if let Some(player) = self.player.borrow().as_ref() { player.media.pause(); }
         self.load_revision.set(self.load_revision.get().wrapping_add(1));self.player.borrow_mut().take();
         let Some(ui) = self.ui.upgrade() else { return };
         let story = {
@@ -2298,13 +2720,14 @@ impl StoryViewer {
         if story.url.is_empty(){
             let path=std::path::PathBuf::from(&story.asset);self.picture.set_filename(Some(if path.is_absolute(){path}else{asset(&story.asset)}));self.loading.set(false);
         }else{
-            self.picture.set_paintable(None::<&gdk::Paintable>);self.loading.set(true);self.status.set_text("Downloading story…");self.spinner.set_spinning(true);self.spinner.set_visible(true);self.retry.set_visible(false);
+            self.picture.set_paintable(None::<&gdk::Paintable>);self.loading.set(true);self.status.set_visible(true);self.status.set_text("Downloading story…");self.spinner.set_spinning(true);self.spinner.set_visible(true);self.retry.set_visible(false);
             self.load_story_media(&ui,&story);
         }
         clear(&self.segments);
         self.bars.borrow_mut().clear();
         for (i, other) in ui.state.borrow().stories.iter().enumerate() {
-            if if story.jid.is_empty(){other.owner==story.owner}else{other.jid==story.jid} {
+            if (if story.jid.is_empty(){other.owner==story.owner}else{other.jid==story.jid})
+                && (!self.active_only || crate::stories_ui::is_active(other,chrono::Utc::now().timestamp_millis())) {
                 let p = gtk::ProgressBar::new();
                 p.set_hexpand(true);
                 self.segments.append(&p);
@@ -2359,6 +2782,7 @@ impl StoryViewer {
                 .as_secs_f64()
                 .min(0.1);
             let active = v.ui.upgrade().is_some_and(|u| u.window.is_active());
+            v.sync_playback();
             if active
                 && !v.loading.get()
                 && !v.held.get()
@@ -2368,9 +2792,19 @@ impl StoryViewer {
                     .state_flags()
                     .contains(gtk::StateFlags::FOCUS_WITHIN)
             {
-                v.elapsed.set(v.elapsed.get() + delta);
+                let video = v.current.borrow().as_ref().is_some_and(|story|story.mime.starts_with("video/"));
+                let ended = if let Some(player) = v.progressive.player() {
+                    v.elapsed.set(player.position_ms() as f64 / 1000.);
+                    player.at_end()
+                } else if let Some(player) = v.player.borrow().as_ref() {
+                    v.elapsed.set(player.media.timestamp().max(0) as f64 / 1_000_000.);
+                    player.media.is_ended()
+                } else {
+                    if !video { v.elapsed.set(v.elapsed.get() + delta); }
+                    false
+                };
                 v.progress();
-                if v.elapsed.get() >= v.duration() {
+                if ended || (!video && v.elapsed.get() >= v.duration()) {
                     v.move_by(1)
                 }
             }
@@ -2380,7 +2814,22 @@ impl StoryViewer {
     }
     pub fn move_by(self: &Rc<Self>, delta: i32) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let index = (self.index.get() as i32 + delta).max(0) as usize;
+        if delta==0 { return; }
+        let index = {
+            let state = ui.state.borrow();
+            let mut index = (self.index.get() as i64 + i64::from(delta)).max(0) as usize;
+            let now = chrono::Utc::now().timestamp_millis();
+            while index < state.stories.len() && self.active_only
+                && !crate::stories_ui::is_active(&state.stories[index],now) {
+                if delta<0 {
+                    let Some(previous)=index.checked_sub(1) else { return };
+                    index=previous;
+                } else {
+                    index+=1;
+                }
+            }
+            index
+        };
         if index >= ui.state.borrow().stories.len() {
             self.close();
             return;
@@ -2425,6 +2874,8 @@ impl StoryViewer {
             return;
         }
         if let Some(cancel)=self.load_cancel.borrow_mut().take(){cancel.cancel();}
+        self.progressive.clear();
+        if let Some(player) = self.player.borrow().as_ref() { player.media.pause(); }
         self.player.borrow_mut().take();
         if let Some(id) = self.timer.borrow_mut().take() {
             id.remove()
@@ -2468,12 +2919,276 @@ impl StoryViewer {
 
 #[cfg(test)]mod story_native_tests{
     use super::*;
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_navigation_excludes_expired_live_entries_but_keeps_history_access() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoryExpiryNavigationFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let now = chrono::Utc::now().timestamp_millis();
+        ui.state.borrow_mut().stories = (0..3).map(|index|Story {
+            owner: "Friend".into(), jid: "friend@example.invalid".into(), id: format!("story-{index}"),
+            url: format!("https://example.invalid/{index}.png"), asset: "avatar.png".into(), mime: "image/png".into(),
+            published: if index==1 { now-crate::stories::LIFETIME-1 } else { now },
+            ..Default::default()
+        }).collect();
+        let viewer = StoryViewer::new(&ui,0);
+        ui.overlay.add_overlay(&viewer.root);
+        assert_eq!(viewer.bars.borrow().len(),2,"expired stories do not get live progress segments");
+        viewer.move_by(1);
+        assert_eq!(viewer.index.get(),2,"Next skips an expired cached entry");
+        viewer.move_by(-1);
+        assert_eq!(viewer.index.get(),0,"Previous skips it too");
+        viewer.close();
+        let history = StoryViewer::new(&ui,1);
+        ui.overlay.add_overlay(&history.root);
+        assert_eq!(history.current.borrow().as_ref().unwrap().id,"story-1","history can still explicitly open expired media");
+        history.close();
+        ui.window.close();
+    }
+
+    fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if done() { return true; }
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_progressive_starts_before_download_and_stops_on_navigation() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoryProgressiveFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let account = "story-progressive@fixture.invalid";
+        ui.state.borrow_mut().account = account.into();
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video-with-aac.mp4")).unwrap();
+        let (port, pem) = crate::attachment_ui::bubble_progressive_tests::throttled_server(bytes, 4000, true);
+        let previous = crate::downloads::TEST_ROOT.lock().unwrap().replace(pem);
+        let url = format!("https://localhost:{port}/story.mp4");
+        ui.state.borrow_mut().stories = vec![
+            Story { id: "progressive".into(), url: url.clone(), mime: "video/mp4".into(), ..Default::default() },
+            Story { id: "still".into(), asset: "avatar.png".into(), ..Default::default() },
+        ];
+        let viewer = StoryViewer::new(&ui, 0);
+        ui.overlay.add_overlay(&viewer.root);
+        ui.window.present();
+        assert!(wait_for(Duration::from_secs(8), || ui.progressive.busy()),
+            "a video story starts progressive playback without waiting for its download");
+        let mut file = crate::file_share::Attachment::bare(&url).unwrap();
+        file.mime = "video/mp4".into();
+        assert!(matches!(ui.downloads.borrow().status(account, &file), Some(crate::downloads::Status::Running { .. })));
+        viewer.move_by(1);
+        assert!(!ui.progressive.busy(), "leaving the story stops its sandboxed player");
+        viewer.move_by(-1);
+        assert!(wait_for(Duration::from_secs(3), || ui.progressive.busy()));
+        ui.downloads.borrow_mut().cancel(account, &file);
+        assert!(wait_for(Duration::from_secs(3), || viewer.retry.is_visible()));
+        assert!(!ui.progressive.busy(), "cancellation stops the preview and offers retry");
+        assert!(viewer.status.is_visible(), "the cancellation error is visible");
+        viewer.load();
+        assert!(wait_for(Duration::from_secs(3), || ui.progressive.busy()));
+        viewer.close();
+        assert!(!ui.progressive.busy(), "close stops a downloading story preview");
+        ui.downloads.borrow_mut().cancel(account, &file);
+        ui.window.close();
+        *crate::downloads::TEST_ROOT.lock().unwrap() = previous;
+    }
+
+    #[gtk::test]
+    #[ignore = "requires HEADLESS_BACKEND=kwin for real window focus"]
+    fn story_progressive_short_clip_plays_before_the_media_finishes_downloading() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoryShortFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let account = "story-short@fixture.invalid";
+        ui.state.borrow_mut().account = account.into();
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video-with-aac.mp4")).unwrap();
+        let (port, pem) = crate::attachment_ui::bubble_progressive_tests::throttled_server(bytes, 4000, true);
+        let previous = crate::downloads::TEST_ROOT.lock().unwrap().replace(pem);
+        let url = format!("https://localhost:{port}/short.mp4");
+        ui.window.set_title(Some("Short story fixture"));
+        ui.window.present();
+        assert!(wait_for(Duration::from_secs(3), || ui.window.is_mapped()));
+        let window = crate::native_input::command().args(["search", "--onlyvisible", "--name", "^Short story fixture$"]).output().unwrap();
+        assert!(window.status.success());
+        let window = String::from_utf8(window.stdout).unwrap();
+        assert!(crate::native_input::command().args(["windowfocus", "--sync", window.trim()]).status().unwrap().success());
+        assert!(wait_for(Duration::from_secs(3), || ui.window.is_active()));
+        ui.open_story_item(Story { id: "short".into(), url: url.clone(), mime: "video/mp4".into(), ..Default::default() });
+        let viewer = ui.active_story.borrow().as_ref().unwrap().clone();
+        let mut file = crate::file_share::Attachment::bare(&url).unwrap();
+        file.mime = "video/mp4".into();
+        let playing = wait_for(Duration::from_secs(8), || viewer.progressive.player().is_some_and(|p|p.position_ms()>100));
+        let status = ui.downloads.borrow().status(account,&file);
+        let header = viewer.progressive.player().and_then(|p|p.header());
+        let waiting = viewer.progressive.player().map(|p|p.waiting());
+        viewer.close();
+        ui.downloads.borrow_mut().cancel(account,&file);
+        ui.window.close();
+        *crate::downloads::TEST_ROOT.lock().unwrap() = previous;
+        assert!(playing, "the short story must play actual media before the download finishes: status={status:?}, header={header:?}, waiting={waiting:?}");
+        assert!(matches!(status,Some(crate::downloads::Status::Running { .. })));
+    }
+
+    #[gtk::test]
+    #[ignore = "requires HEADLESS_BACKEND=kwin for real window focus"]
+    fn story_progressive_renders_pauses_and_hands_over_without_restarting() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoryHandoverFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let account = "story-handover@fixture.invalid";
+        ui.state.borrow_mut().account = account.into();
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video-with-aac.mp4")).unwrap();
+        let (port, pem) = crate::attachment_ui::bubble_progressive_tests::throttled_server(bytes, 4000, true);
+        let previous = crate::downloads::TEST_ROOT.lock().unwrap().replace(pem);
+        let url = format!("https://localhost:{port}/story.mp4");
+        ui.state.borrow_mut().stories = vec![Story {
+            id: "handover".into(), url: url.clone(), mime: "video/mp4".into(), ..Default::default()
+        }];
+        let viewer = StoryViewer::new(&ui, 0);
+        ui.overlay.add_overlay(&viewer.root);
+        ui.window.set_title(Some("Story handover fixture"));
+        ui.window.present();
+        viewer.open();
+        assert!(wait_for(Duration::from_secs(3), || ui.window.is_mapped()));
+        let window = crate::native_input::command().args(["search", "--onlyvisible", "--name", "^Story handover fixture$"]).output().unwrap();
+        assert!(window.status.success());
+        let window = String::from_utf8(window.stdout).unwrap();
+        assert!(crate::native_input::command().args(["windowfocus", "--sync", window.trim()]).status().unwrap().success());
+        assert!(wait_for(Duration::from_secs(3), || ui.window.is_active()));
+        assert!(wait_for(Duration::from_secs(10), || !viewer.loading.get()),
+            "a story renders before the download completes");
+        let mut file = crate::file_share::Attachment::bare(&url).unwrap();
+        file.mime = "video/mp4".into();
+        assert!(matches!(ui.downloads.borrow().status(account, &file), Some(crate::downloads::Status::Running { .. })));
+        assert!(wait_for(Duration::from_secs(2), || viewer.progressive.player().is_some_and(|p|p.position_ms()>100)),
+            "the progressive clock advances: active={}, reply_focus={}, loading={}, waiting={:?}, fallback={:?}",
+            ui.window.is_active(), viewer.reply.has_focus(), viewer.loading.get(),
+            viewer.progressive.player().map(|p|p.waiting()),
+            viewer.progressive.player().and_then(|p|p.fallback()));
+        viewer.held.set(true);
+        viewer.sync_playback();
+        wait_for(Duration::from_millis(200), || false);
+        let held_at = viewer.progressive.player().unwrap().position_ms();
+        wait_for(Duration::from_millis(300), || false);
+        assert!(viewer.progressive.player().unwrap().position_ms().abs_diff(held_at)<100,
+            "holding the story pauses its video, not just its progress bar");
+        viewer.pause.set_active(true);
+        viewer.held.set(false);
+        viewer.sync_playback();
+        assert!(wait_for(Duration::from_secs(20), || viewer.player.borrow().is_some()),
+            "the authenticated player takes over after the download");
+        let player = viewer.player.borrow().as_ref().unwrap().clone();
+        assert!(!player.media.is_playing(), "handover preserves pause");
+        assert!((player.media.timestamp().max(0) as u64/1000).abs_diff(held_at)<500,
+            "handover preserves the current position");
+        assert!(!ui.progressive.busy(), "handover releases the sandboxed preview");
+        player.media.seek(1_000_000);
+        assert!(wait_for(Duration::from_secs(3), || player.media.timestamp()>=900_000));
+        viewer.load();
+        assert!(wait_for(Duration::from_secs(5), || viewer.player.borrow().is_some()));
+        assert!(viewer.player.borrow().as_ref().unwrap().media.timestamp()<100_000,
+            "reopening a cached story starts from the beginning, not its previous position");
+        viewer.close();
+        assert!(!player.media.is_playing(), "close stops story audio");
+        ui.window.close();
+        *crate::downloads::TEST_ROOT.lock().unwrap() = previous;
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_hover_background_stays_circular_under_long_names() {
+        let css = gtk::CssProvider::new();
+        css.load_from_path(crate::widgets::asset("style.css"));
+        let display = gdk::Display::default().unwrap();
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoryHoverFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        ui.show_stories();
+        let dialog = ui.stories_dialog.borrow().as_ref().unwrap().clone();
+        for name in ["You", "Rabbit Disabler 8000", "Очень длинное имя пользователя"] {
+            ui.state.borrow_mut().stories = vec![Story {
+                owner: name.into(),
+                jid: "friend@example.invalid".into(),
+                ..Default::default()
+            }];
+            ui.refresh_stories();
+            let tile = ui.stories.last_child().unwrap();
+            let button = tile.first_child().unwrap().downcast::<gtk::Button>().unwrap();
+            assert!(wait_for(Duration::from_secs(3), ||tile.width()>0 && button.width()>0),
+                "wait for the story hub tile's real allocation");
+            for state in [
+                gtk::StateFlags::NORMAL,
+                gtk::StateFlags::PRELIGHT,
+                gtk::StateFlags::PRELIGHT | gtk::StateFlags::ACTIVE,
+            ] {
+                button.set_state_flags(state, true);
+                wait_for(Duration::from_millis(150), ||false);
+                assert!(tile.width() > button.height(),
+                    "exercise a wide caption column for {name} in {state:?}: tile={}×{}, button={}×{}, mapped={}",
+                    tile.width(), tile.height(), button.width(), button.height(), tile.is_mapped());
+                assert_eq!(
+                    button.width(), button.height(),
+                    "the hover/pressed background must stay circular for {name} in {state:?}"
+                );
+            }
+        }
+        gtk::style_context_remove_provider_for_display(&display, &css);
+        dialog.force_close();
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_captions_are_compact_with_full_name_tooltips() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramStoryCaptionFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        for name in ["Mira", "Rabbit Disabler 8000", "Очень длинное имя пользователя"] {
+            ui.state.borrow_mut().stories = vec![Story {
+                owner: name.into(),
+                jid: "friend@example.invalid".into(),
+                ..Default::default()
+            }];
+            ui.refresh_stories();
+            let tile = ui.stories.last_child().unwrap();
+            let caption = tile.last_child().unwrap().downcast::<gtk::Label>().unwrap();
+            assert_eq!(caption.text(), name, "keep the full accessible name");
+            assert_eq!(caption.tooltip_text().as_deref(), Some(name));
+            let reference = label("MMMMMMMMMMMM", "caption");
+            let (_, limit, _, _) = reference.measure(gtk::Orientation::Horizontal, -1);
+            let (_, width, _, _) = caption.measure(gtk::Orientation::Horizontal, -1);
+            assert!(width <= limit, "long names must not widen story tiles");
+        }
+        ui.window.close();
+    }
+
     fn wait(mut ready:impl FnMut()->bool){let ctx=glib::MainContext::default();let end=Instant::now()+Duration::from_secs(7);while Instant::now()<end{for _ in 0..50{if !ctx.pending(){break;}ctx.iteration(false);}if ready(){return;}std::thread::sleep(Duration::from_millis(2));}assert!(ready(),"story media did not settle");}
     #[test]#[ignore="requires private GTK display and image loader sandbox"]
     fn live_story_snapshot_decodes_off_thread_and_marks_seen(){
         let app=adw::Application::builder().application_id("com.negzero.MonogramStoryMediaFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();let ui=Ui::new(&app,true);let owner="alice@example.invalid";
         ui.store.save_account(&Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();let peer="bob@example.invalid";let mut state=State::live(owner,vec![Chat{id:"friend".into(),jid:peer.into(),name:"Friend".into(),..Default::default()}]);state.current_mut().messages.push(Message{id:"initial".into(),sender:peer.into(),text:"Initial chat row".into(),timestamp:"2026-11-15T10:00:00Z".into(),..Default::default()});ui.store.save(&state).unwrap();ui.activate_state(state);ui.window.present();wait(||ui.window.is_mapped());
-        let windows=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^Monogram$"]).output().unwrap();let window=String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&window]).status().unwrap().success());wait(||ui.reading_current_chat());
+        let windows=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^Monogram$"]).output().unwrap();let window=String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();assert!(crate::native_input::command().args(["windowfocus","--sync",&window]).status().unwrap().success());wait(||ui.reading_current_chat());
         let image=gdk::MemoryTexture::new(64,64,gdk::MemoryFormat::R8g8b8a8,&glib::Bytes::from_owned(vec![255;64*64*4]),64*4);let path=std::env::temp_dir().join(format!("monogram-story-fixture-{}.png",new_id()));std::fs::write(&path,image.save_to_png_bytes()).unwrap();
         let entry=crate::stories::Entry{id:"media-fixture".into(),owner:owner.into(),url:"https://example.invalid/story.png".into(),mime:"image/png".into(),caption:"Media fixture".into(),published:chrono::Utc::now().timestamp_millis()};ui.store.stories_replace(owner,owner,&[entry.clone()],entry.published).unwrap();
         gtk::Settings::default().unwrap().set_property("gtk-enable-animations",true);
@@ -2485,17 +3200,17 @@ impl StoryViewer {
         wait(||!viewer.loading.get()&&viewer.picture.paintable().is_some());wait(||ui.store.stories_seen(owner,owner,&entry.id).unwrap());assert!(viewer.edit.is_visible()&&viewer.delete.is_visible());assert!(!ui.reading_current_chat(),"story overlay suspends underlying-chat reads");
         ui.receive_message(owner,peer.into(),Message{id:"behind-story".into(),wire_id:"behind-story".into(),sender:peer.into(),text:"Arrived behind story".into(),timestamp:"2026-11-15T11:00:00Z".into(),..Default::default()},false,None);assert_eq!(ui.state.borrow().current().unread,1);
         let bounds=viewer.root.compute_bounds(&ui.window).unwrap();
-        assert!(std::process::Command::new("xdotool").args(["mousemove","--sync","--window",&window,&(bounds.x()+2.).round().to_string(),&(bounds.y()+bounds.height()-4.).round().to_string(),"click","1"]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["mousemove","--sync","--window",&window,&(bounds.x()+2.).round().to_string(),&(bounds.y()+bounds.height()-4.).round().to_string(),"click","1"]).status().unwrap().success());
         wait(||ui.active_story.borrow().is_none());
         assert!(frames.borrow().windows(2).any(|p|p[1]>0.&&p[1]<p[0]),"exit needs rendered intermediate transform frames");clock.disconnect(animation_signal);
         wait(||ui.state.borrow().current().unread==0&&ui.store.unread_count(owner,peer)==0);
         let video_path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reaction-video.mp4");let video_entry=crate::stories::Entry{id:"video-fixture".into(),owner:owner.into(),url:"https://example.invalid/story.mp4".into(),mime:"video/mp4".into(),caption:"Video fixture".into(),published:chrono::Utc::now().timestamp_millis()};ui.store.stories_replace(owner,owner,&[video_entry.clone()],video_entry.published).unwrap();
         ui.open_story_item(Story{owner:"You".into(),id:video_entry.id.clone(),jid:owner.into(),url:video_entry.url,mime:video_entry.mime,published:video_entry.published,caption:video_entry.caption,asset:video_path.to_string_lossy().into_owned(),own:true,..Default::default()});let video=ui.active_story.borrow().as_ref().unwrap().clone();video.pause.set_active(true);wait(||!video.loading.get()&&video.player.borrow().is_some());assert!(video.picture.paintable().is_some());ui.composer.buffer().set_text("Keep this draft");
         let again=video.current.borrow().clone().unwrap();video.root.grab_focus();
-        assert!(std::process::Command::new("xdotool").args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");
+        assert!(crate::native_input::command().args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");
         gtk::Settings::default().unwrap().set_property("gtk-enable-animations",false);
         ui.open_story_item(again);let video=ui.active_story.borrow().as_ref().unwrap().clone();assert_eq!(video.card.imp().progress.get(),1.);video.pause.set_active(true);wait(||!video.loading.get());video.reply.grab_focus();video.reply.set_text("Unsent reply");
-        assert!(std::process::Command::new("xdotool").args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");assert!(video.player.borrow().is_none());ui.window.close();std::fs::remove_file(path).unwrap();
+        assert!(crate::native_input::command().args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");assert!(video.player.borrow().is_none());ui.window.close();std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -2544,7 +3259,7 @@ mod edit_button_tests {
 mod panel_shortcut_tests {
     use super::*;
     #[gtk::test]
-    #[ignore = "requires a private GTK display, keyring and xdotool"]
+    #[ignore = "requires private KWin Wayland and keyring"]
     fn media_keys_switch_and_toggle_from_the_composer() {
         let app = adw::Application::builder().application_id("com.negzero.MediaKeysFixture")
             .flags(gio::ApplicationFlags::NON_UNIQUE).build();
@@ -2598,12 +3313,12 @@ mod panel_shortcut_tests {
         ui.toggle_media_tab("emoji");
         assert!(!ui.utility.shows_sidebar());
         pump();
-        let result=std::process::Command::new("xdotool").args(["search","--name","^Monogram media keys fixture$"]).output().unwrap();
+        let result=crate::native_input::command().args(["search","--name","^Monogram media keys fixture$"]).output().unwrap();
         let id=String::from_utf8(result.stdout).unwrap().lines().last().unwrap().to_owned();
-        assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&id]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["windowfocus","--sync",&id]).status().unwrap().success());
         for (key, tab, shown) in [("ctrl+e","emoji",true),("ctrl+s","stickers",true),("ctrl+g","gifs",true),("ctrl+g","gifs",false),("ctrl+e","emoji",true)] {
             ui.composer.grab_focus();
-            assert!(std::process::Command::new("xdotool").args(["key","--clearmodifiers",key]).status().unwrap().success());pump();
+            assert!(crate::native_input::command().args(["key","--clearmodifiers",key]).status().unwrap().success());pump();
             assert_eq!(ui.media_tabs.active_name().as_deref(),Some(tab),"{key}");
             assert_eq!(ui.media_stack.visible_child_name().as_deref(),Some(tab),"{key}");
             assert_eq!(ui.utility.shows_sidebar(),shown,"{key}");

@@ -15,20 +15,7 @@ pub(crate) fn shifted<T>(items: &mut Vec<T>, index: usize, delta: isize) -> Opti
     Some(target)
 }
 
-/// The first descendant of `root` (or `root` itself) whose widget name is `name`.
-fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
-    if root.widget_name() == name {
-        return Some(root.clone());
-    }
-    let mut child = root.first_child();
-    while let Some(current) = child {
-        if let Some(found) = named(&current, name) {
-            return Some(found);
-        }
-        child = current.next_sibling();
-    }
-    None
-}
+use crate::send_modes_ui::named;
 
 impl Ui {
     /// Number the cards in the order they will be sent and offer Move earlier or later only where it
@@ -140,6 +127,10 @@ impl Ui {
     }
 
     pub fn stage_attachment_files(self: &Rc<Self>, files: Vec<gio::File>) -> bool {
+        if self.send_modes.busy() {
+            self.notice("Wait until the attachments are ready, or cancel sending them");
+            return false;
+        }
         let available = 64usize.saturating_sub(self.attachments.borrow().len());
         let overflow = files.len() > available;
         let mut added = false;
@@ -204,13 +195,8 @@ impl Ui {
                 }
             }
             card.set_child(Some(&preview));
-            let name_label = label(&name, "attachment-preview-name");
-            name_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            name_label.set_max_width_chars(20);
-            name_label.set_single_line_mode(true);
-            name_label.set_halign(gtk::Align::Start);
-            name_label.set_valign(gtk::Align::End);
-            card.add_overlay(&name_label);
+            // Click the name to rename the file as it will be sent.
+            card.add_overlay(&crate::send_modes_ui::name_label(&card, &file, &name));
             if crate::picture_editor_ui::editable(&name) {
                 if let Some(path) = file.path() {
                     let edit = icon_button("document-edit-symbolic", "Edit picture");
@@ -232,7 +218,6 @@ impl Ui {
             }
             let remove = icon_button("window-close-symbolic", "Remove attachment");
             remove.add_css_class("attachment-preview-remove");
-            remove.set_halign(gtk::Align::End);
             remove.set_valign(gtk::Align::Start);
             let weak = Rc::downgrade(self);
             let card_weak = card.downgrade();
@@ -249,7 +234,15 @@ impl Ui {
                 ui.refresh_attachment_order();
                 ui.compose_changed();
             });
-            card.add_overlay(&remove);
+            // Top right: SD (compressed or original quality) where it applies, then remove.
+            let corner = bx(false, 0);
+            corner.set_halign(gtk::Align::End);
+            corner.set_valign(gtk::Align::Start);
+            if let Some(sd) = crate::send_modes_ui::compress_toggle(self, &file) {
+                corner.append(&sd);
+            }
+            corner.append(&remove);
+            card.add_overlay(&corner);
             // Where this file goes in the send order, and the buttons to change it.
             let position = label("", "attachment-preview-position");
             position.set_widget_name("attachment-position");
@@ -278,6 +271,7 @@ impl Ui {
                 order.append(&button);
             }
             card.add_overlay(&order);
+            crate::send_modes_ui::decorate_card(self, &card, &file);
             self.chips.append(&card);
             self.attachments.borrow_mut().push(file);
             added = true;

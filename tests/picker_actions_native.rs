@@ -72,7 +72,7 @@ fn physical(ui: &Ui, widget: &gtk::Widget, args: &[&str]) {
     physical_at(ui, widget, widget.width() as f32 / 2., widget.height() as f32 / 2., args);
 }
 fn physical_at(ui: &Ui, widget: &gtk::Widget, dx: f32, dy: f32, args: &[&str]) {
-    let out = std::process::Command::new("xdotool")
+    let out = crate::native_input::command()
         .args([
             "search",
             "--onlyvisible",
@@ -91,13 +91,15 @@ fn physical_at(ui: &Ui, widget: &gtk::Widget, dx: f32, dy: f32, args: &[&str]) {
         .to_owned();
     let bounds = widget.compute_bounds(&ui.window).unwrap();
     assert!(bounds.width() > 0. && bounds.height() > 0.);
-    let (tx, ty) = ui.window.surface_transform();
-    let x = (bounds.x() + dx + tx as f32) as i32;
-    let y = (bounds.y() + dy + ty as f32) as i32;
+    if std::env::var_os("MONOGRAM_INPUT_TRACE").is_some() {
+        eprintln!("input target: bounds={bounds:?} offset={dx},{dy}");
+    }
+    let (x, y) = crate::native_input::point(widget, dx, dy);
+    let (x, y) = (x.round() as i32, y.round() as i32);
     let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let task = std::thread::spawn(move || {
         assert!(
-            std::process::Command::new("xdotool")
+            crate::native_input::command()
                 .args(["mousemove", "--window", &id, &x.to_string(), &y.to_string()])
                 .args(args)
                 .status()
@@ -121,12 +123,12 @@ fn drag_between(ui:&Ui,source:&gtk::Widget,target:&gtk::Widget){
     // AdwDialog scales its contents while opening; screen coordinates need settled bounds.
     wait(||[source,target].iter().all(|widget|widget.is_mapped()&&widget.width()>0&&widget.compute_bounds(&ui.window).is_some_and(|bounds|bounds.width()+1.>=widget.width()as f32&&bounds.height()+1.>=widget.height()as f32)));
 
-    let out=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram Gesture Fixture"]).output().unwrap();let window=String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_string();
-    let a=source.compute_bounds(&ui.window).unwrap();let b=target.compute_bounds(&ui.window).unwrap();assert!(a.width()>0.&&a.height()>0.&&b.width()>0.&&b.height()>0.);let(tx,ty)=ui.window.surface_transform();let sx=a.x()+a.width()/2.-tx as f32;let sy=a.y()+a.height()/2.-ty as f32;let ex=b.x()+b.width()/2.-tx as f32;let ey=b.y()+b.height()/2.-ty as f32;
-    let task=std::thread::spawn(move||{let motion=|x:f32,y:f32|{assert!(std::process::Command::new("xdotool").args(["mousemove","--sync","--window",&window,&(x.round() as i32).to_string(),&(y.round() as i32).to_string()]).status().unwrap().success());};motion(sx,sy);std::process::Command::new("xdotool").args(["mousedown","1"]).status().unwrap();std::thread::sleep(Duration::from_millis(100));for n in 1..=8{motion(sx+(ex-sx)*n as f32/8.,sy+(ey-sy)*n as f32/8.);std::thread::sleep(Duration::from_millis(35));}std::thread::sleep(Duration::from_millis(150));std::process::Command::new("xdotool").args(["mouseup","1"]).status().unwrap();});wait(||task.is_finished());task.join().unwrap();
+    let out=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram Gesture Fixture"]).output().unwrap();let window=String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_string();
+    let a=source.compute_bounds(&ui.window).unwrap();let b=target.compute_bounds(&ui.window).unwrap();assert!(a.width()>0.&&a.height()>0.&&b.width()>0.&&b.height()>0.);let(sx,sy)=crate::native_input::point(source,source.width()as f32/2.,source.height()as f32/2.);let(ex,ey)=crate::native_input::point(target,target.width()as f32/2.,target.height()as f32/2.);
+    let task=std::thread::spawn(move||{let motion=|x:f32,y:f32|{assert!(crate::native_input::command().args(["mousemove","--sync","--window",&window,&(x.round() as i32).to_string(),&(y.round() as i32).to_string()]).status().unwrap().success());};motion(sx,sy);assert!(crate::native_input::command().args(["mousedown","1"]).status().unwrap().success());std::thread::sleep(Duration::from_millis(100));for n in 1..=8{motion(sx+(ex-sx)*n as f32/8.,sy+(ey-sy)*n as f32/8.);std::thread::sleep(Duration::from_millis(35));}std::thread::sleep(Duration::from_millis(150));assert!(crate::native_input::command().args(["mouseup","1"]).status().unwrap().success());});wait(||task.is_finished());task.join().unwrap();
 }
 #[test]
-#[ignore = "requires private display, xdotool and Secret Service"]
+#[ignore = "requires private KWin Wayland and Secret Service"]
 fn double_click_defaults_and_preferences_apply_to_real_messages() {
     let ui = app();
     {
@@ -208,7 +210,7 @@ fn double_click_defaults_and_preferences_apply_to_real_messages() {
 }
 
 #[test]
-#[ignore = "requires private display, xdotool and Secret Service"]
+#[ignore = "requires private KWin Wayland and Secret Service"]
 fn message_author_hover_underlines_without_reflow_and_opens_profile() {
     let ui = app();
     {
@@ -266,7 +268,7 @@ fn message_author_hover_underlines_without_reflow_and_opens_profile() {
     ui.window.close();
 }
 #[test]
-#[ignore = "requires private display, xdotool and Secret Service"]
+#[ignore = "requires private KWin Wayland and Secret Service"]
 fn picker_zoom_collapse_pack_editor_and_sticker_pending_bubble() {
     let ui = app();
     let owner = "picker-actions@fixture.invalid";
@@ -593,5 +595,137 @@ fn picker_zoom_collapse_pack_editor_and_sticker_pending_bubble() {
     assert!(find::<gtk::ProgressBar>(&bubble, &|_| true).is_none());
     assert!(find::<gtk::Spinner>(&bubble, &|_| true).is_some());
     assert!(find::<gtk::Label>(&bubble, &|l| l.text() == "not shown.webp").is_none());
+    let sticker = find::<gtk::Button>(&bubble, &|b| {
+        b.has_css_class("message-sticker-tile")
+    }).expect("chat stickers must offer lightweight enlargement");
+    physical(&ui, &sticker.clone().upcast(), &["click", "1"]);
+    assert!(!ui.picker_zoom.is_active(), "ordinary click opened sticker enlargement");
+    assert!(ui.active_media.borrow().is_none(), "sticker opened the media viewer");
+    let hold = sticker.observe_controllers().into_iter().flatten()
+        .find_map(|controller| controller.downcast::<gtk::GestureLongPress>().ok())
+    .expect("chat hold gesture");
+    assert!(!hold.is_touch_only(), "chat sticker preview must support mouse holds");
+    hold.emit_by_name::<()>("pressed", &[&0_f64, &0_f64]);
+    assert!(ui.picker_zoom.is_active(), "hold did not enlarge");
+    assert!(find::<gtk::Popover>(&bubble, &|p| p.is_visible()).is_none());
+    ui.picker_zoom.hide();
+    physical(&ui, &sticker.clone().upcast(), &["mousedown", "1", "sleep", "0.5"]);
+    assert!(ui.picker_zoom.is_active(), "mouse hold did not enlarge sticker");
+    physical(&ui, &sticker.clone().upcast(), &["mouseup", "1"]);
+    wait(|| !ui.picker_zoom.is_active());
+    assert_eq!(sent.get(), 0, "preview release sent a sticker");
+
+    // Exercise the received-attachment path too, including enlarged-resolution decoding.
+    let mut attachment = crate::file_share::Attachment::bare(
+        "https://fixture.invalid/enlarged-sticker.png",
+    ).unwrap();
+    attachment.sticker = true;
+    attachment.mime = "image/png".into();
+    let root = crate::downloads::account_root(owner).unwrap();
+    std::fs::copy(&pack.items[0].file, root.join(attachment.key())).unwrap();
+    ui.state.borrow_mut().current_mut().messages = vec![Message {
+        id: "received-sticker".into(),
+        kind: "file".into(),
+        attachment: Some(attachment),
+        ..Default::default()
+    }];
+    ui.render_messages(true);
+    let received = || {
+        ui.bubbles.borrow().get("received-sticker").and_then(|bubble| {
+            find::<gtk::Button>(bubble, &|b| b.has_css_class("message-sticker-tile") && b.is_visible())
+        })
+    };
+    wait(|| received().is_some_and(|b| b.is_mapped()));
+    let received = received().unwrap();
+    received.observe_controllers().into_iter().flatten()
+        .find_map(|controller| controller.downcast::<gtk::GestureLongPress>().ok())
+        .expect("received sticker hold gesture")
+        .emit_by_name::<()>("pressed", &[&0_f64, &0_f64]);
+    assert!(ui.picker_zoom.is_active(), "received sticker did not enlarge");
+    wait(|| {
+        // The thumbnail is removed only after the independent high-quality frame arrives.
+        find::<gtk::Picture>(&ui.picker_zoom.root.clone().upcast(), &|p| {
+            p.paintable().is_none()
+        }).is_some()
+            && find::<gtk::Picture>(&ui.picker_zoom.root.clone().upcast(), &|p| {
+                p.paintable().is_some()
+            }).is_some()
+    });
+    assert!(ui.active_media.borrow().is_none());
+    ui.state.borrow_mut().current_mut().messages.clear();
+    ui.render_messages(true);
+    assert!(!ui.picker_zoom.is_active(), "removed message retained its preview");
+    ui.window.close();
+}
+
+#[test]
+#[ignore = "requires private KWin Wayland and Secret Service"]
+fn chat_sticker_preview_uses_hold_not_click() {
+    let ui = app();
+    let sticker = gtk::Button::with_label("sticker fixture");
+    sticker.set_widget_name("chat-sticker");
+    sticker.add_css_class("message-sticker-tile");
+    crate::picker_zoom::attach_chat(&ui, &sticker);
+    ui.overlay.add_overlay(&sticker);
+    ui.window.present();
+    wait(|| sticker.is_mapped() && sticker.width() > 0);
+
+    physical(&ui, &sticker.clone().upcast(), &["click", "1"]);
+    assert!(!ui.picker_zoom.is_active(), "ordinary click opened sticker enlargement");
+
+    physical(&ui, &sticker.clone().upcast(), &["mousedown", "1", "sleep", "0.5"]);
+    assert!(ui.picker_zoom.is_active(), "mouse hold did not enlarge sticker");
+    physical(&ui, &sticker.clone().upcast(), &["mouseup", "1"]);
+    wait(|| !ui.picker_zoom.is_active());
+    ui.window.close();
+}
+
+#[test]
+#[ignore = "requires private KWin Wayland and Secret Service"]
+fn sticker_preview_stays_picker_sized_after_high_quality_frame() {
+    let ui = app();
+    // Chat bubbles retain a large decoded texture inside an AspectImage; unlike picker tiles,
+    // the texture is already larger than the enlargement's logical display size.
+    let source = crate::widgets::AspectImage::thumbnail(168, true);
+    source.set_paintable(Some(gtk::gdk::MemoryTexture::new(
+        1024,
+        1024,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(vec![0xff; 1024 * 1024 * 4]),
+        1024 * 4,
+    ).upcast()));
+    let button = gtk::Button::builder().child(&source)
+        .halign(gtk::Align::Start).valign(gtk::Align::Start).build();
+    ui.overlay.add_overlay(&button);
+    let pending = Rc::new(std::cell::RefCell::new(None));
+    let loading = pending.clone();
+    crate::picker_zoom::set_hq(&button, Rc::new(move |picture, ready, _| {
+        // Keep the worker's first frame pending until the initial preview has been laid out.
+        loading.replace(Some((picture.clone(), ready)));
+    }));
+    ui.window.present();
+    wait(|| button.is_mapped() && button.width() > 0);
+    crate::picker_zoom::attach_chat(&ui, &button);
+    button.observe_controllers().into_iter().flatten()
+        .find_map(|controller| controller.downcast::<gtk::GestureLongPress>().ok())
+        .unwrap()
+        .emit_by_name::<()>("pressed", &[&0_f64, &0_f64]);
+    wait(|| ui.picker_zoom.root.width() > 0);
+    assert_eq!(ui.picker_zoom.root.width(), 240, "initial chat texture inflated preview width");
+    assert_eq!(ui.picker_zoom.root.height(), 240, "initial chat texture inflated preview height");
+    let (high, ready) = pending.borrow_mut().take().unwrap();
+    high.set_paintable(Some(&gtk::gdk::MemoryTexture::new(
+        512,
+        512,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(vec![0xff; 512 * 512 * 4]),
+        512 * 4,
+    )));
+    ready();
+    wait(|| high.width() > 0);
+    assert_eq!(high.width(), 240, "high-quality handoff changed preview width");
+    assert_eq!(high.height(), 240, "high-quality handoff changed preview height");
+    assert_eq!(ui.picker_zoom.root.width(), 240);
+    assert_eq!(ui.picker_zoom.root.height(), 240);
     ui.window.close();
 }

@@ -16,6 +16,8 @@ pub const SEEN: i32 = 9;
 pub const DEVICES: i32 = 10;
 pub const REJECTED: i32 = 11;
 pub const INCOMING: i32 = 12;
+/// Keys the user approved by hand.
+pub const VERIFIED: i32 = 13;
 const MAX: usize = 2 * 1024 * 1024;
 pub struct Store {
     db: Connection,
@@ -44,6 +46,8 @@ impl Store {
         } else {
             Connection::open_in_memory()?
         };
+        // As in the PQ store: wait for a competing connection instead of failing at once.
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS omemo2_scopes(owner TEXT NOT NULL,device INTEGER NOT NULL,initialized INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(owner,device)); CREATE TABLE IF NOT EXISTS omemo2_records(owner TEXT NOT NULL,device INTEGER NOT NULL,kind INTEGER NOT NULL,peer TEXT NOT NULL,id INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(owner,device,kind,peer,id),FOREIGN KEY(owner,device) REFERENCES omemo2_scopes(owner,device) ON DELETE CASCADE);")?;
         db.execute(
             "INSERT OR IGNORE INTO omemo2_scopes(owner,device) VALUES(?,?)",
@@ -81,7 +85,7 @@ impl Tx<'_> {
         .expect("record scope")
     }
     fn valid(&self, kind: i32, peer: &str) -> Result<()> {
-        if !(IDENTITY..=INCOMING).contains(&kind)
+        if !(IDENTITY..=VERIFIED).contains(&kind)
             || peer.len() > 4096
             || (!peer.is_empty() && crate::protocol::bare(peer).ok().as_deref() != Some(peer))
         {

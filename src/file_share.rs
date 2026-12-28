@@ -262,7 +262,7 @@ impl Attachment {
             );
         }
     }
-    /// Audio the sandboxed preview does not handle (FLAC, raw AAC, anything else with an audio type).
+    /// Audio the sandboxed preview does not handle (raw AAC, anything else with an audio type).
     /// It plays through the media player on request; see `audio_ui.rs`.
     pub fn player_audio_candidate(&self)->bool {
         self.mime.starts_with("audio/") || matches!(self.name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(),"mp3"|"ogg"|"opus"|"m4a"|"aac"|"wav"|"flac")
@@ -291,7 +291,7 @@ impl Attachment {
     }
     pub fn audio_extension(&self) -> bool {
         self.name.rsplit_once('.').is_some_and(|(_, extension)| {
-            matches!(extension.to_ascii_lowercase().as_str(), "ogg" | "oga" | "opus" | "mp3" | "wav" | "wave" | "m4a")
+            matches!(extension.to_ascii_lowercase().as_str(), "ogg" | "oga" | "opus" | "mp3" | "wav" | "wave" | "flac" | "m4a")
         })
     }
     pub fn video_candidate(&self) -> bool {
@@ -322,12 +322,16 @@ impl Attachment {
             )
         })
     }
+    /// A GIF picture or animation sent as a file (not a sticker).
+    pub fn gif_candidate(&self) -> bool {
+        !self.sticker && (self.mime == "image/gif" || self.name.to_ascii_lowercase().ends_with(".gif"))
+    }
     pub fn image_label(&self) -> &'static str {
         if self.video_candidate() {
             "Video"
         } else if self.sticker {
             "Sticker"
-        } else if self.mime == "image/gif" || self.name.to_ascii_lowercase().ends_with(".gif") {
+        } else if self.gif_candidate() {
             "GIF"
         } else {
             "Image"

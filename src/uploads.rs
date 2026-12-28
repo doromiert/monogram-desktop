@@ -316,7 +316,7 @@ pub struct Prepared {
     pub size: u64,
     pub hash: Vec<u8>,
 }
-fn name(value: &str) -> String {
+pub(crate) fn name(value: &str) -> String {
     let mut units = 0;
     let text: String = value
         .chars()
@@ -784,6 +784,27 @@ async fn sticker_upload_present(client: &reqwest::Client, file: &Attachment, enc
 pub struct Uploaded {
     pub attachment: Attachment,
     pub snapshot: PathBuf,
+}
+/// Publishable profile artwork is deliberately unencrypted. Its PEP metadata
+/// controls discovery, but anyone with the upload URL can retrieve the image.
+pub(crate) async fn profile_image(iq: &Client, owner: &str, bytes: Vec<u8>) -> Result<String> {
+    if bytes.is_empty() || bytes.len() > crate::banner::MAX_BYTES { return Err("Banner image is too large."); }
+    let provider = discover(iq, owner).await?;
+    if bytes.len() as u64 > provider.limit { return Err("Banner exceeds the server's upload limit."); }
+    let request = Element::builder("request", NS)
+        .attr("filename".try_into().unwrap(), format!("{}.png", uuid::Uuid::new_v4()))
+        .attr("size".try_into().unwrap(), bytes.len().to_string())
+        .attr("content-type".try_into().unwrap(), "image/png").build();
+    let root = iq.request(&provider.jid, Kind::Get, request).await
+        .map_err(|_| "Banner upload slot request failed.")?.ok_or("Invalid upload slot")?;
+    let slot = slot(&root)?;
+    let client = crate::downloads::https_client_builder().timeout(Duration::from_secs(45))
+        .build().map_err(|_| "HTTPS unavailable")?;
+    let response = client.put(slot.put).headers(slot.headers)
+        .header(reqwest::header::CONTENT_TYPE, "image/png").body(bytes).send().await
+        .map_err(|_| "Banner upload failed.")?;
+    if !matches!(response.status().as_u16(), 200 | 201 | 204) { return Err("Banner upload was not accepted."); }
+    Ok(slot.get.to_string())
 }
 pub async fn run(
     iq: &Client,

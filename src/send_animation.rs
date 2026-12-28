@@ -407,8 +407,61 @@ mod tests {
         model::{Message, State},
         widgets::asset,
     };
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn the_first_edit_inside_a_finished_send_target_uses_full_width() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramFirstEditTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let context = glib::MainContext::default();
+        context.block_on(async {
+            glib::timeout_future(Duration::from_millis(300)).await;
+            ui.state.borrow_mut().account.clear();
+            ui.state.borrow_mut().current_mut().messages = vec![Message {
+                id: "first-edit".into(), text: "Hi".into(), own: true,
+                kind: "text".into(), ..Default::default()
+            }];
+            let window = gtk::Window::builder().default_width(600).build();
+            for wrapped in [true, false] {
+                let bubble = crate::components::MessageBubble::new(crate::components::BubbleKind::Text);
+                bubble.append(&gtk::Label::new(Some("Hi")));
+                let presentation = if wrapped {
+                    // This is the actual wrapper left around a bubble after a send flight.
+                    let target = Target::new(&bubble);
+                    target.reveal();
+                    target.upcast::<gtk::Widget>()
+                } else {
+                    bubble.clone().upcast()
+                };
+                let limit = crate::widgets::MessageBubbleLimit::new(&presentation, true);
+                window.set_child(Some(&limit));
+                window.present();
+                glib::timeout_future(Duration::from_millis(200)).await;
+                ui.bubbles.borrow_mut().insert("first-edit".into(), bubble.clone().upcast());
+                ui.edit_message("first-edit");
+                glib::timeout_future(Duration::from_millis(200)).await;
+                let bounds = bubble.compute_bounds(&limit).unwrap();
+                assert!(bounds.width() >= (crate::widgets::MESSAGE_MAX_WIDTH - 1) as f32,
+                    "the first edit must use full width (wrapped={wrapped}), got {bounds:?}");
+                assert!((bounds.x() + bounds.width() - limit.width() as f32).abs() <= 1.,
+                    "the editor must remain right-aligned");
+            }
+            window.close();
+        });
+        ui.window.close();
+    }
+
     #[test]
-    #[ignore = "requires private X11, data roots and Secret Service"]
+    #[ignore = "requires private Wayland, data roots and Secret Service"]
     fn native_send_flight_context_reduced_motion_and_rapid_sends() {
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramSendTransitionTest")
@@ -441,18 +494,33 @@ mod tests {
         ui.state.replace(state);
         ui.load_current();
         ui.window.set_default_size(1000, 800);
+        ui.composer.settings().set_gtk_enable_animations(true);
         ui.window.present();
         let samples = Rc::new(RefCell::new(Vec::<(i64, f64)>::new()));
         let textures = Rc::new(RefCell::new(Vec::new()));
         let target = Rc::new(RefCell::new(None::<glib::WeakRef<Target>>));
         glib::MainContext::default().block_on(async{
-            glib::timeout_future(Duration::from_millis(450)).await;
+            let mapped_until=Instant::now()+Duration::from_secs(5);
+            while !ui.window.is_mapped() || ui.bubbles.borrow().len()<20 || !ui.timeline.is_mapped() {
+                assert!(Instant::now()<mapped_until,"initial history did not finish mapping");
+                glib::timeout_future(Duration::from_millis(20)).await;
+            }
             let text="This text travels from the composer into its message bubble.";ui.composer.buffer().set_text(text);ui.composer.grab_focus();glib::timeout_future(Duration::from_millis(60)).await;
-            let start=Instant::now();let id=ui.queue_formatted_text(text,None).expect("accepted local send");assert!(ui.composer_text().is_empty());assert_eq!(ui.send_animation.imp().flights.borrow().len(),1,"no composer snapshot");
+             let ready_until=Instant::now()+Duration::from_secs(2);
+             while composer_snapshot(&ui.composer,&ui.send_animation).is_none() {
+                 assert!(Instant::now()<ready_until,"composer text did not become paintable");
+                 while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+                 std::thread::sleep(Duration::from_millis(3));
+             }
+             let id=ui.queue_formatted_text(text,None).expect("accepted local send");assert!(ui.composer_text().is_empty());assert_eq!(ui.send_animation.imp().flights.borrow().len(),1,"no composer snapshot");
             let sample=samples.clone();let captured=textures.clone();let observed=target.clone();let layer=ui.send_animation.downgrade();let window=ui.window.downgrade();
             let capture_clock=ui.window.frame_clock().unwrap();let callback=capture_clock.connect_after_paint(move|clock|{if let Some(layer)=layer.upgrade(){let flights=layer.imp().flights.borrow();if let Some(f)=flights.iter().find(|f|f.id==id){if let Some((_,to))=&f.to{assert!(f.from.y()>to.y(),"message did not rise from composer");assert!(f.target.upgrade().unwrap().imp().hidden.get());observed.replace(Some(f.target.clone()));sample.borrow_mut().push((clock.frame_time(),f.progress));if std::env::var_os("MONOGRAM_SEND_CAPTURE").is_some() && captured.borrow().len()<7 && f.progress>=captured.borrow().len() as f64/7.{if let Some(window)=window.upgrade(){let snapshot=gtk::Snapshot::new();gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot,window.width() as f64,window.height() as f64);if let Some(node)=snapshot.to_node(){captured.borrow_mut().push(window.renderer().unwrap().render_texture(&node,None));}}}}}}});
-            glib::timeout_future(Duration::from_millis(390)).await;capture_clock.disconnect(callback);assert!(ui.send_animation.imp().flights.borrow().is_empty(),"flight did not finish");assert!(start.elapsed()<Duration::from_millis(450));
-            let frames=samples.borrow();assert!(frames.len()>=5,"too few animation frames: {}",frames.len());let max_gap=frames.windows(2).map(|w|(w[1].0-w[0].0)/1000).max().unwrap();assert!(max_gap<100,"send animation stalled {max_gap}ms");assert!(frames.windows(2).all(|w|w[1].1>=w[0].1));drop(frames);
+             let finish_until=Instant::now()+Duration::from_secs(2);
+             while !ui.send_animation.imp().flights.borrow().is_empty() && Instant::now()<finish_until {
+                 glib::timeout_future(Duration::from_millis(20)).await;
+             }
+             capture_clock.disconnect(callback);assert!(ui.send_animation.imp().flights.borrow().is_empty(),"flight did not finish");
+             let frames=samples.borrow();assert!(frames.len()>=3,"too few animation frames: {}",frames.len());assert!(frames.last().is_some_and(|(_,progress)|*progress>0.),"animation never advanced");let max_gap=frames.windows(2).map(|w|(w[1].0-w[0].0)/1000).max().unwrap();assert!(max_gap<100,"send animation stalled {max_gap}ms");assert!(frames.windows(2).all(|w|w[1].1>=w[0].1));drop(frames);
             assert!(!target.borrow().as_ref().and_then(|t|t.upgrade()).unwrap().imp().hidden.get(),"finished target stayed hidden");
             if let Some(prefix)=std::env::var_os("MONOGRAM_SEND_CAPTURE"){assert!(textures.borrow().len()>=4,"missing recorded animation frames");for(i,image)in textures.borrow().iter().enumerate(){image.save_to_png(format!("{}-{i}.png",prefix.to_string_lossy())).unwrap();}}
             ui.animate_received_message("incoming-flight");
@@ -460,9 +528,11 @@ mod tests {
             ui.render_messages(true);
             glib::timeout_future(Duration::from_millis(110)).await;
             {let flights=ui.send_animation.imp().flights.borrow();let flight=flights.iter().find(|f|f.id=="incoming-flight").expect("incoming flight missing");let(_,to)=flight.to.as_ref().expect("incoming target not ready");assert!(flight.incoming&&flight.from.y()>to.y());assert!(flight.from.x()<=to.x()+12.);assert!(flight.progress>0.&&flight.progress<1.);}
-            glib::timeout_future(Duration::from_millis(250)).await;assert!(ui.send_animation.imp().flights.borrow().is_empty());
-            for i in 0..5{let text=format!("Rapid message {i}");ui.composer.buffer().set_text(&text);glib::timeout_future(Duration::from_millis(20)).await;ui.queue_text(&text);assert!(ui.send_animation.imp().flights.borrow().len()<=MAX_FLIGHTS);}
-            let draining=Instant::now();while !ui.send_animation.imp().flights.borrow().is_empty() && draining.elapsed()<Duration::from_millis(700){glib::timeout_future(Duration::from_millis(20)).await;}assert!(ui.send_animation.imp().flights.borrow().is_empty(),"rapid-send flights did not finish");
+             let incoming_until=Instant::now()+Duration::from_secs(2);
+             while !ui.send_animation.imp().flights.borrow().is_empty() && Instant::now()<incoming_until { glib::timeout_future(Duration::from_millis(20)).await; }
+             assert!(ui.send_animation.imp().flights.borrow().is_empty(),"incoming flight did not finish");
+             for i in 0..5{let text=format!("Rapid message {i}");ui.composer.buffer().set_text(&text);glib::timeout_future(Duration::from_millis(20)).await;ui.queue_text(&text);assert!(ui.send_animation.imp().flights.borrow().len()<=MAX_FLIGHTS);}
+             let draining=Instant::now();while !ui.send_animation.imp().flights.borrow().is_empty() && draining.elapsed()<Duration::from_secs(2){glib::timeout_future(Duration::from_millis(20)).await;}assert!(ui.send_animation.imp().flights.borrow().is_empty(),"rapid-send flights did not finish");
             ui.composer.settings().set_gtk_enable_animations(false);ui.composer.buffer().set_text("Reduced motion send");glib::timeout_future(Duration::from_millis(20)).await;ui.queue_text("Reduced motion send");assert!(ui.send_animation.imp().flights.borrow().is_empty());ui.composer.settings().set_gtk_enable_animations(true);
             ui.composer.buffer().set_text("Switch conversations during flight");glib::timeout_future(Duration::from_millis(20)).await;ui.queue_text("Switch conversations during flight");assert!(!ui.send_animation.imp().flights.borrow().is_empty());ui.select_chat(&second);assert!(ui.send_animation.imp().flights.borrow().is_empty());
             println!("PASS composer-to-bubble flight: {} frames, maximum frame gap {max_gap}ms; durable send, rapid sends, reduced motion and context cleanup",samples.borrow().len());

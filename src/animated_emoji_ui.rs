@@ -197,6 +197,11 @@ fn show(state: &State, texture: &gdk::Texture) {
 /// row is gone or off screen. A slow frame makes the next one skip ahead; frames never queue up.
 fn step(state: Rc<State>, decoder: crate::lottie::Decoder, started: std::time::Instant, delay: Duration) {
     glib::timeout_add_local_once(delay.max(Duration::from_millis(1)), move || {
+        if crate::focus_pause::frozen() {
+            // The clock is moved on by the wait, so the animation resumes where it stopped.
+            let wait = Duration::from_millis(100);
+            return step(state, decoder, started + wait, wait);
+        }
         let index = (started.elapsed().as_secs_f64() * decoder.fps) as u32;
         let end = decoder.rest_frame.map_or(decoder.frames, |rest| rest + 1);
         let ended = index >= end;

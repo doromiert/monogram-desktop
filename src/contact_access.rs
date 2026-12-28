@@ -4,7 +4,7 @@ use crate::{
     protocol::{BackendEvent, Command, Envelope},
     storage::Store,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex, Weak, mpsc},
@@ -15,7 +15,7 @@ use tokio_xmpp::{jid::Jid, minidom::Element};
 pub const ROSTER: &str = "jabber:iq:roster";
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Request,
     Allow,
@@ -24,7 +24,7 @@ pub enum Action {
     Cancel,
     Revoke,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub jid: String,
     pub name: String,
@@ -60,12 +60,12 @@ impl Item {
             .build()
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RosterUpdate {
     pub items: Vec<Item>,
     pub full: bool,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct State {
     pub listed: bool,
     pub sees_their_presence: bool,
@@ -173,7 +173,9 @@ impl Store {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn contact_allowed(&self, owner: &str, peer: &str) -> rusqlite::Result<bool> {
+        use rusqlite::OptionalExtension;
         self.init_contact_access()?;
         self.db
             .query_row(
@@ -219,9 +221,8 @@ struct Data {
     pending: BTreeSet<String>,
     resources: BTreeMap<String, HashSet<String>>,
     /// What each connected device last said (`show`, XEP-0319 idle time), by contact and device.
-    details: BTreeMap<String, BTreeMap<String, crate::contact_status::Detail>>,
+    details: BTreeMap<String, BTreeMap<String, (crate::contact_status::Detail, String)>>,
     jobs: BTreeMap<String, Weak<AsyncMutex<()>>>,
-    store_error: Option<String>,
     full_serial: u64,
     full_request: Option<FullRequest>,
 }
@@ -244,20 +245,14 @@ impl Drop for RefreshCleanup {
 }
 impl Manager {
     pub async fn new(owner: String, generation: u64, events: mpsc::Sender<Envelope>) -> Self {
-        let account = owner.clone();
-        let stored =
-            tokio::task::spawn_blocking(move || Store::open(false)?.contact_snapshot(&account))
-                .await;
         let mut data = Data::default();
-        match stored {
-            Ok(Ok((allowed, pending))) => {
-                data.allowed = allowed;
-                data.pending = pending;
-            }
-            _ => {
-                data.store_error =
-                    Some("Saved contact access preferences could not be loaded".into())
-            }
+        // `Store::run` retries busy/locked errors up to 5 times; a final failure stays silent.
+        let account = owner.clone();
+        if let Ok((allowed, pending)) =
+            Store::run(move |store| store.contact_snapshot(&account)).await
+        {
+            data.allowed = allowed;
+            data.pending = pending;
         }
         Self {
             owner,
@@ -284,14 +279,14 @@ impl Manager {
         data.resources.clear();
         data.details.clear();
         let epoch = data.epoch;
-        let error = data.store_error.clone();
         drop(data);
-        if let Some(error) = error {
-            self.error(error);
-        }
         epoch
     }
     pub fn available_resource(&self,peer:&str)->Option<String>{self.data.lock().unwrap().resources.get(peer)?.iter().next().cloned()}
+    pub fn sees_presence(&self, peer: &str) -> bool {
+        let data = self.data.lock().unwrap();
+        data.loaded && data.items.get(peer).is_some_and(Item::sees_their_presence)
+    }
     pub fn disconnect(&self) {
         let peers = {
             let mut data = self.data.lock().unwrap();
@@ -304,7 +299,7 @@ impl Manager {
             data.items.keys().cloned().collect::<Vec<_>>()
         };
         for peer in peers {
-            self.emit(BackendEvent::ContactStatus { peer: peer.clone(), detail: None });
+            self.emit(BackendEvent::ContactStatus { peer: peer.clone(), detail: None, text: String::new() });
             self.emit(BackendEvent::Presence {
                 peer,
                 online: false,
@@ -469,6 +464,9 @@ impl Manager {
         };
         self.emit(BackendEvent::Roster(update));
         for (peer, visible, online) in presence {
+            if !visible {
+                self.emit(BackendEvent::ContactStatus { peer: peer.clone(), detail: None, text: String::new() });
+            }
             self.emit(BackendEvent::Presence {
                 peer,
                 visible,
@@ -493,10 +491,7 @@ impl Manager {
             || root.children().any(|child| {
                 matches!(
                     child.ns().as_str(),
-                    "urn:xmpp:delay"
-                        | "jabber:x:delay"
-                        | "urn:xmpp:carbons:2"
-                        | "urn:xmpp:forward:0"
+                    "urn:xmpp:carbons:2" | "urn:xmpp:forward:0"
                 )
             })
         {
@@ -507,7 +502,7 @@ impl Manager {
             return;
         }
         let now = chrono::Utc::now();
-        let (visible, online, detail) = {
+        let (visible, online, detail, text) = {
             let mut data = self.data.lock().unwrap();
             if !data.online {
                 return;
@@ -523,7 +518,7 @@ impl Manager {
                 }
                 let devices = data.details.entry(peer.clone()).or_default();
                 if kind.is_empty() {
-                    devices.insert(from.into(), crate::contact_status::parse(root, now));
+                    devices.insert(from.into(), (crate::contact_status::parse(root, now), crate::contact_status::status_message(root)));
                 } else {
                     devices.remove(from);
                 }
@@ -534,7 +529,10 @@ impl Manager {
             let detail = data
                 .details
                 .get(&peer)
-                .and_then(|devices| crate::contact_status::best(devices.values().copied()));
+                .and_then(|devices| crate::contact_status::best(devices.values().map(|(detail, _)| *detail)));
+            let text = data.details.get(&peer)
+                .and_then(|devices| devices.values().find(|(value, _)| Some(*value) == detail))
+                .map(|(_, text)| text.clone()).unwrap_or_default();
             (
                 visible,
                 visible
@@ -543,11 +541,13 @@ impl Manager {
                         .get(&peer)
                         .is_some_and(|resources| !resources.is_empty()),
                 detail,
+                text,
             )
         };
         self.emit(BackendEvent::ContactStatus {
             peer: peer.clone(),
             detail: if visible { detail } else { None },
+            text: if visible { text } else { String::new() },
         });
         self.emit(BackendEvent::Presence {
             peer,
@@ -709,7 +709,6 @@ impl Manager {
         } else {
             data.allowed.remove(&peer);
         }
-        data.store_error = None;
         Ok(())
     }
     pub async fn act(
@@ -1019,6 +1018,29 @@ mod status_tests {
     }
 
     #[test]
+    fn profile_status_text_follows_the_selected_resource_and_clears() {
+        let (manager, receive, epoch) = manager();
+        manager.apply_roster(epoch, roster("both")).unwrap();
+        receive.try_iter().for_each(drop);
+        presence(&manager, "bot", "", "<show>dnd</show><status>I am a cat. Type me !help</status>");
+        let texts = |receive: &mpsc::Receiver<Envelope>| receive.try_iter().filter_map(|event| match event.2 {
+            BackendEvent::ContactStatus { text, .. } => Some(text),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(texts(&receive), ["I am a cat. Type me !help"]);
+        presence(&manager, "desktop", "", "<status>Available on desktop</status>");
+        assert_eq!(texts(&receive), ["Available on desktop"], "text belongs to the most reachable resource");
+        presence(&manager, "desktop", " type='unavailable'", "");
+        assert_eq!(texts(&receive), ["I am a cat. Type me !help"]);
+        presence(&manager, "bot", "", "<show>dnd</show>");
+        assert_eq!(texts(&receive), [""]);
+        presence(&manager, "bot", "", "<show>dnd</show><status>Cat\u{202e}help</status>");
+        assert_eq!(texts(&receive), ["Cathelp"]);
+        manager.apply_roster(epoch, roster("none")).unwrap();
+        assert_eq!(texts(&receive), [""], "revoking presence must discard status text");
+    }
+
+    #[test]
     fn a_visible_contacts_show_and_idle_time_are_reported() {
         let (manager, receive, epoch) = manager();
         manager.apply_roster(epoch, roster("both")).unwrap();
@@ -1088,9 +1110,13 @@ mod status_tests {
         let (manager, receive, epoch) = manager();
         manager.apply_roster(epoch, roster("both")).unwrap();
         receive.try_iter().for_each(drop);
-        // Delayed, forwarded or carbon-copied presence is history, not the contact's state now.
-        presence(&manager, "phone", "", "<delay xmlns='urn:xmpp:delay' stamp='2025-06-15T11:00:00Z'/><show>dnd</show>");
+        // Forwarded or carbon-copied presence is history, not the contact's state now.
+        presence(&manager, "phone", "", "<forwarded xmlns='urn:xmpp:forward:0'/><show>dnd</show>");
         assert!(status(&receive).is_none(), "ignored altogether");
+        // A delay stamp is not history: servers stamp the probe reply that tells us who is
+        // already online when we connect, and dropping it left those contacts offline.
+        presence(&manager, "phone", "", "<delay xmlns='urn:xmpp:delay' stamp='2025-06-15T11:00:00Z'/><show>dnd</show>");
+        assert_eq!(status(&receive).unwrap().unwrap().show, Show::DoNotDisturb);
         // A bad idle time costs only the idle time.
         presence(&manager, "phone", "", "<show>away</show><idle xmlns='urn:xmpp:idle:1' since='not a time'/>");
         let detail = status(&receive).unwrap().unwrap();

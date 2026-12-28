@@ -423,6 +423,7 @@ impl CropArea {
             self.queue_draw();
         }
     }
+    #[cfg(test)]
     fn update_drag(&self, dx: f64, dy: f64) {
         self.update_drag_pressed(dx, dy, None);
     }
@@ -1089,6 +1090,9 @@ mod tests {
     #[ignore = "requires a native display"]
     fn the_grid_shows_on_hover_while_cropping_and_goes_when_the_pointer_leaves() {
         let (area, _window) = shown();
+        // A virtual compositor may place its initial pointer inside the window.
+        // Test the explicit leave/enter state rather than the pointer's startup position.
+        area.set_hovered(false);
         assert!(!area.grid_visible(), "not before the pointer arrives");
         area.set_hovered(true);
         assert!(area.grid_visible(), "shown while the pointer is over the picture");

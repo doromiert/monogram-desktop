@@ -25,7 +25,12 @@ pub(crate) struct ProfileControls {
     room: Option<(String,String)>,
     title: gtk::Label,
     status: gtk::Label,
+    message: gtk::Label,
+    activity: gtk::Label,
+    clear_activity: Option<gtk::Button>,
     banner: gtk::Overlay,
+    banner_image: gtk::Picture,
+    remove_banner: Option<gtk::Button>,
 }
 
 impl Ui {
@@ -55,8 +60,144 @@ impl Ui {
         let chat=self.profile_chat(&card.peer,&card.fallback,card.room.as_ref());
         card.title.set_label(&crate::text_safety::visible(chat.display_name(),128));
         card.status.set_label(&self.profile_status_text(&chat,card.room.is_some()));
-        if let Some(old)=card.banner.last_child().filter(|old|old.is::<adw::Avatar>()||old.is::<crate::components::PresenceAvatar>()) {card.banner.remove_overlay(&old);}
+        let message = self.profile_message_text(&chat, card.room.is_some());
+        card.message.set_label(&message);
+        card.message.set_visible(!message.is_empty());
+        let activity=self.profile_activity_text(&card.peer,card.room.is_some()).unwrap_or_default();
+        card.activity.set_label(&activity);
+        card.activity.set_visible(!activity.is_empty());
+        card.status.set_visible(message.is_empty() && activity.is_empty());
+        if let Some(clear)=card.clear_activity.as_ref() {
+            clear.set_visible(self.contact_activity.borrow().contains_key(&card.peer));
+        }
+        if let Some(old)=card.banner.last_child().filter(|old|old.is::<adw::Avatar>()||old.is::<crate::profile_avatar::ProfileAvatar>()) {card.banner.remove_overlay(&old);}
         add_avatar(self,&card.banner,&chat,card.room.is_some());
+    }
+    fn profile_activity_text(&self,peer:&str,room:bool)->Option<String> {
+        if room {return None}
+        self.contact_activity
+            .borrow()
+            .get(peer)
+            .map(|activity|activity.label.clone())
+            .or_else(|| self.activity_errors.borrow().get(peer).cloned())
+    }
+    fn profile_message_text(&self, chat:&Chat, room:bool)->String {
+        if room || chat.group || chat.subtitle != "Online" || !self.shows_contact_status() { return String::new(); }
+        self.contact_status_text.borrow().get(&chat.jid).cloned().unwrap_or_default()
+    }
+    pub(crate) fn set_profile_banner(&self, peer:&str, texture:Option<&gtk::gdk::Texture>) {
+        let controls = self.profile_controls.borrow();
+        let Some(card) = controls.as_ref().filter(|card| card.peer == peer && card.owner == self.state.borrow().account) else { return; };
+        card.banner_image.set_paintable(texture);
+        card.banner_image.set_visible(texture.is_some());
+        if let Some(remove) = card.remove_banner.as_ref() { remove.set_visible(texture.is_some()); }
+    }
+    pub(crate) fn profile_banner_changed(self:&Rc<Self>, peer:&str) {
+        self.profile_banners.borrow_mut().invalidate(peer);
+        if self.profile_controls.borrow().as_ref().is_some_and(|card| card.peer == peer && card.room.is_none())
+            && self.active_profile.borrow().as_ref().is_some_and(|popup| popup.is_visible()) {
+            self.refresh_profile_banner(peer, true);
+        }
+    }
+    fn refresh_profile_activity(self:&Rc<Self>,peer:&str) {
+        let account=self.state.borrow().account.clone();
+        if peer.contains('/')||(!self.online.get()){return}
+        self.activity_errors.borrow_mut().remove(peer);
+        let (reply,receive)=tokio::sync::oneshot::channel();
+        if !self.command(Command::ActivityFetch{peer:peer.into(),reply}){return}
+        let mut revisions=self.activity_revisions.borrow_mut();
+        let revision=revisions.entry(peer.into()).or_default();
+        *revision=revision.wrapping_add(1);
+        let request_revision=*revision;
+        drop(revisions);
+        let ui=Rc::downgrade(self);let peer=peer.to_owned();let generation=self.generation.get();
+        glib::spawn_future_local(async move {
+            let result=receive.await;
+            let Some(ui)=ui.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==account)else{return};
+            if ui.activity_revisions.borrow().get(&peer).copied()!=Some(request_revision){return}
+            match result {
+                Ok(Ok(activity))=>{
+                    if let Some(activity)=activity {ui.contact_activity.borrow_mut().insert(peer.clone(),activity);}
+                    else {ui.contact_activity.borrow_mut().remove(&peer);}
+                    ui.activity_loaded.borrow_mut().insert(peer);
+                    ui.refresh_profile_card();
+                }
+                Ok(Err(error))=>{
+                    ui.activity_errors.borrow_mut().insert(peer, error.into());
+                    ui.refresh_profile_card();
+                }
+                Err(_)=>{
+                    ui.activity_errors.borrow_mut().insert(peer, "Activity loading was interrupted.".into());
+                    ui.refresh_profile_card();
+                }
+            }
+        });
+    }
+    fn publish_profile_activity(self:&Rc<Self>,publication:Option<crate::activity::Publication>) {
+        let account=self.state.borrow().account.clone();
+        let mut revisions=self.activity_revisions.borrow_mut();
+        let revision=revisions.entry(account.clone()).or_default();
+        *revision=revision.wrapping_add(1);
+        let request_revision=*revision;
+        drop(revisions);
+        let (reply,receive)=tokio::sync::oneshot::channel();
+        if !self.command(Command::ActivityPublish{publication,reply}) {
+            self.notice("Reconnect before changing your activity.");
+            return;
+        }
+        let generation=self.generation.get();
+        let ui=Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result=receive.await;
+            let Some(ui)=ui.upgrade().filter(|ui|ui.generation.get()==generation&&ui.state.borrow().account==account)else{return};
+            match result {
+                Ok(Ok(activity))=>{
+                    if ui.activity_revisions.borrow().get(&account).copied()!=Some(request_revision) {
+                        ui.notice("Activity updated.");
+                        return;
+                    }
+                    if let Some(activity)=activity {ui.contact_activity.borrow_mut().insert(account.clone(),activity);}
+                    else {ui.contact_activity.borrow_mut().remove(&account);}
+                    ui.activity_loaded.borrow_mut().insert(account);
+                    ui.refresh_profile_card();
+                    ui.notice("Activity updated.");
+                }
+                Ok(Err(error))=>ui.notice(error),
+                Err(_)=>ui.notice("Activity update was interrupted."),
+            }
+        });
+    }
+    fn show_activity_editor(self:&Rc<Self>) {
+        let form=bx(true,8);
+        let categories:Vec<_>=crate::activity::CATEGORIES.iter().map(|(_,label)|*label).collect();
+        let category=gtk::DropDown::from_strings(&categories);
+        category.set_hexpand(true);
+        let specific=gtk::Entry::builder().placeholder_text("Optional detail (for example: coding)").build();
+        let text=gtk::Entry::builder().placeholder_text("Optional message").max_length(512).build();
+        form.append(&category);form.append(&specific);form.append(&text);
+        let dialog=adw::AlertDialog::builder().heading("Set Activity").body("This activity is shared with contacts who can see your presence.").extra_child(&form).build();
+        dialog.add_responses(&[("cancel","Cancel"),("publish","Publish")]);
+        dialog.set_response_appearance("publish",adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("publish"));dialog.set_close_response("cancel");
+        let ui=Rc::downgrade(self);
+        dialog.connect_response(Some("publish"),move|_,_|if let Some(ui)=ui.upgrade(){
+            let index=category.selected() as usize;
+            let Some((category,_))=crate::activity::CATEGORIES.get(index)else{return};
+            let specific=specific.text().trim().to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join("_");
+            let specific=(!specific.is_empty()).then_some(specific);
+            let text=crate::text_safety::visible(&text.text(),512);
+            ui.publish_profile_activity(Some(crate::activity::Publication{category:(*category).into(),specific,text}));
+        });
+        dialog.present(Some(&self.window));
+    }
+    fn confirm_clear_profile_activity(self:&Rc<Self>) {
+        let dialog=adw::AlertDialog::builder().heading("Clear Activity?").body("Your contacts will be notified that you are no longer publishing an activity.").build();
+        dialog.add_responses(&[("cancel","Cancel"),("clear","Clear Activity")]);
+        dialog.set_response_appearance("clear",adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));dialog.set_close_response("cancel");
+        let ui=Rc::downgrade(self);
+        dialog.connect_response(Some("clear"),move|_,_|if let Some(ui)=ui.upgrade(){ui.publish_profile_activity(None);});
+        dialog.present(Some(&self.window));
     }
 
     pub(crate) fn profile_button(
@@ -129,9 +270,22 @@ impl Ui {
         body.set_width_request(300);
         let banner = gtk::Overlay::new();
         banner.set_height_request(108);
-        let color = bx(false, 0);
+        let color = gtk::Overlay::new();
         color.add_css_class("profile-card-banner");
+        color.set_overflow(gtk::Overflow::Hidden);
         color.set_margin_bottom(32);
+        let banner_image = gtk::Picture::new();
+        banner_image.add_css_class("profile-banner-image");
+        banner_image.set_content_fit(gtk::ContentFit::Cover);
+        banner_image.set_can_shrink(true);
+        banner_image.set_alternative_text(Some("Profile banner"));
+        let is_direct_profile=room.is_none()&&!chat.group;
+        let is_own_profile=is_direct_profile&&peer==self.state.borrow().account;
+        let banner_texture = if is_direct_profile { self.profile_banners.borrow().image(peer) } else { None };
+        banner_image.set_paintable(banner_texture.as_ref());
+        banner_image.set_visible(banner_texture.is_some());
+        color.set_child(Some(&bx(false,0)));
+        color.add_overlay(&banner_image);
         banner.set_child(Some(&color));
         add_avatar(self,&banner,&chat,room.is_some());
         body.append(&banner);
@@ -150,11 +304,52 @@ impl Ui {
         address.set_selectable(true);
         address.set_xalign(0.);
         address.set_max_width_chars(35);
+        address.add_css_class("profile-address");
+        address.set_halign(gtk::Align::Start);
         content.append(&address);
         let status = wrap(&self.profile_status_text(&chat,room.is_some()), "caption");
         if room.is_none() && !chat.group { self.refresh_last_activity(peer); }
         status.set_xalign(0.);
+        let message_text=self.profile_message_text(&chat,room.is_some());
+        let message=wrap(&message_text,"body");
+        message.set_xalign(0.);
+        message.set_selectable(true);
+        message.set_max_width_chars(40);
+        message.set_visible(!message_text.is_empty());
+        let activity_text=self.profile_activity_text(peer,room.is_some()).unwrap_or_default();
+        let activity=wrap(&activity_text,"body");
+        activity.set_xalign(0.);
+        activity.set_max_width_chars(40);
+        activity.set_selectable(true);
+        activity.set_visible(!activity_text.is_empty());
+        content.append(&activity);
+        content.append(&message);
+        status.set_visible(message_text.is_empty() && activity_text.is_empty());
         content.append(&status);
+        let clear_activity=if is_own_profile {
+            let set=gtk::Button::with_label("Set Activity…");
+            let ui=Rc::downgrade(self);
+            set.connect_clicked(move |_|if let Some(ui)=ui.upgrade(){ui.show_activity_editor();});
+            content.append(&set);
+            let clear=gtk::Button::with_label("Clear Activity");
+            clear.set_visible(self.contact_activity.borrow().contains_key(peer));
+            let ui=Rc::downgrade(self);
+            clear.connect_clicked(move |_|if let Some(ui)=ui.upgrade(){ui.confirm_clear_profile_activity();});
+            content.append(&clear);
+            Some(clear)
+        }else{None};
+        let remove_banner = if is_own_profile {
+            let change = gtk::Button::with_label("Change Banner…");
+            let ui=Rc::downgrade(self);
+            change.connect_clicked(move |_|if let Some(ui)=ui.upgrade(){ui.edit_profile_banner();});
+            content.append(&change);
+            let remove=gtk::Button::with_label("Remove Banner");
+            remove.set_visible(banner_texture.is_some());
+            let ui=Rc::downgrade(self);
+            remove.connect_clicked(move |_|if let Some(ui)=ui.upgrade(){ui.publish_profile_banner(None);});
+            content.append(&remove);
+            Some(remove)
+        } else {None};
         let fields = bx(true, 10);
         content.append(&fields);
         let feedback = wrap(
@@ -232,10 +427,11 @@ impl Ui {
         });
         self.profile_controls.replace(Some(ProfileControls {
             owner:self.state.borrow().account.clone(),peer:peer.into(),fallback:name.into(),room,
-            title:title.clone(),status:status.clone(),banner:banner.clone(),
+            title:title.clone(),status:status.clone(),message:message.clone(),activity:activity.clone(),clear_activity:clear_activity.clone(),banner:banner.clone(),banner_image:banner_image.clone(),remove_banner,
         }));
         self.active_profile.replace(Some(popup.clone()));
         popup.popup();
+        if is_direct_profile {self.refresh_profile_activity(peer);self.refresh_profile_banner(peer,false);}
         if let Some(button) = preferred_focus {
             button.grab_focus();
         }
@@ -279,12 +475,8 @@ impl Ui {
             match result {
                 Ok(Ok(card)) => {
                     render(&fields, &card);
-                    feedback.set_visible(card.fields.is_empty());
-                    feedback.set_label(if card.fields.is_empty() {
-                        "No public profile details."
-                    } else {
-                        ""
-                    });
+                    feedback.set_visible(false);
+                    feedback.set_label("");
                     if ui.profile_cache.borrow().len() >= 128 {
                         ui.profile_cache.borrow_mut().clear();
                     }
@@ -372,8 +564,8 @@ fn profile_status(chat:&Chat, room:bool)->&str {
 fn add_avatar(ui:&Ui,banner:&gtk::Overlay,chat:&Chat,room:bool) {
     let avatar=ui.chat_avatar(chat,72);
     // A person (not a room occupant or a group) gets the status circle.
-    let shown:gtk::Widget=if chat.group {avatar.upcast()} else {
-        let dot=crate::components::PresenceAvatar::new(&avatar);
+    let shown:gtk::Widget=if !chat.has_status_circle() {avatar.upcast()} else {
+        let dot=crate::profile_avatar::ProfileAvatar::new(&avatar);
         // In a room the status is the occupant's presence in it; otherwise the contact's own.
         dot.set_presence(if room {crate::components::Presence::from_status(&chat.subtitle)} else {ui.contact_presence(chat)});
         // A contact's circle follows the status privacy option; an occupant's is their room presence.
@@ -421,6 +613,58 @@ mod tests {
     }
     #[gtk::test]
     #[ignore="requires a private GTK display and D-Bus"]
+    fn direct_profile_shows_activity_message_pill_and_live_banner_without_redundant_status() {
+        use crate::protocol::BackendEvent;
+        adw::init().unwrap();
+        let app=adw::Application::builder().application_id("com.negzero.ProfileLayoutFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let ui=Ui::new(&app,true);
+        let (owner,peer)=("owner@example.invalid","bot@example.invalid");
+        ui.store.save_account(&Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();
+        let mut state=State::live(owner,vec![]);
+        let chat=state.chat_for(peer);chat.contact=true;chat.subtitle="Online".into();
+        ui.activate_state(state);ui.window.present();settle(150);
+        ui.backend_event(ui.generation.get(),owner,BackendEvent::ContactStatus{
+            peer:peer.into(),detail:Some(crate::contact_status::Detail{show:crate::contact_status::Show::DoNotDisturb,idle_since:None}),
+            text:"I am a cat. Type me !help".into(),
+        });
+        ui.backend_event(ui.generation.get(),owner,BackendEvent::ActivityChanged{
+            peer:peer.into(),change:crate::activity::Change::Published(crate::activity::Activity{id:"current".into(),label:"Working · Coding".into()}),
+        });
+        ui.profile_card(&ui.title,peer,peer);settle(100);
+        let popup=ui.active_profile.borrow().as_ref().unwrap().clone();
+        let controls=ui.profile_controls.borrow();let card=controls.as_ref().unwrap();
+        assert_eq!(card.activity.label(),"Working · Coding");assert!(card.activity.is_visible());
+        assert_eq!(card.message.label(),"I am a cat. Type me !help");assert!(card.message.is_visible());
+        assert!(!card.status.is_visible(),"the dot already describes DND");
+        assert!(card.remove_banner.is_none(),"contacts cannot edit someone else's shared banner");
+        let avatar=card.banner.last_child().unwrap().downcast::<crate::profile_avatar::ProfileAvatar>().unwrap();
+        assert_eq!(avatar.presence(),crate::components::Presence::Busy);
+        assert!(popup.width()<600,"banner artwork must not widen the profile");
+        drop(controls);
+        fn address(widget:&gtk::Widget)->Option<gtk::Label>{
+            if let Some(label)=widget.downcast_ref::<gtk::Label>().filter(|label|label.has_css_class("profile-address")){return Some(label.clone());}
+            let mut child=widget.first_child();while let Some(widget)=child{if let Some(label)=address(&widget){return Some(label);}child=widget.next_sibling();}None
+        }
+        assert_eq!(address(popup.upcast_ref()).unwrap().label(),peer);
+        let image:gdk::Texture=gdk::MemoryTexture::new(4,1,gdk::MemoryFormat::R8g8b8a8,&glib::Bytes::from_owned(vec![255;16]),16).upcast();
+        ui.set_profile_banner(peer,Some(&image));
+        assert!(ui.profile_controls.borrow().as_ref().unwrap().banner_image.is_visible());
+        ui.set_profile_banner(peer,None);
+        assert!(!ui.profile_controls.borrow().as_ref().unwrap().banner_image.is_visible());
+        ui.backend_event(ui.generation.get(),owner,BackendEvent::ActivityChanged{peer:peer.into(),change:crate::activity::Change::Cleared});
+        assert!(!ui.profile_controls.borrow().as_ref().unwrap().activity.is_visible());
+        popup.popdown();
+        ui.profile_card(&ui.title,owner,owner);settle(100);
+        let own=ui.active_profile.borrow().as_ref().unwrap().clone();
+        assert!(find_button(own.upcast_ref(),"Change Banner…").is_some());
+        assert!(!ui.profile_controls.borrow().as_ref().unwrap().remove_banner.as_ref().unwrap().is_visible());
+        ui.set_profile_banner(owner,Some(&image));
+        assert!(ui.profile_controls.borrow().as_ref().unwrap().remove_banner.as_ref().unwrap().is_visible());
+        own.popdown();ui.window.close();
+    }
+    #[gtk::test]
+    #[ignore="requires a private GTK display and D-Bus"]
     fn room_removal_confirms_reports_progress_and_waits_for_server_presence() {
         adw::init().unwrap();let app=adw::Application::builder().application_id("com.negzero.RoomRemovalUiFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);let owner="owner@example.invalid";let room="room@conference.example.invalid";
@@ -456,7 +700,7 @@ mod tests {
             ui.room_roster_changed(room,vec![person.clone()]);check(&ui.participant_chat(room,&person));
             ui.participant_profile_card(&ui.title,room,&person);
             let controls=ui.profile_controls.borrow();let card=controls.as_ref().unwrap();assert_eq!(card.peer,owner);assert_eq!(card.title.label(),"Room Nick");
-            let shown=card.banner.last_child().unwrap().downcast::<crate::components::PresenceAvatar>().unwrap();
+            let shown=card.banner.last_child().unwrap().downcast::<crate::profile_avatar::ProfileAvatar>().unwrap();
             let avatar=shown.child().unwrap().downcast::<gtk::Overlay>().unwrap().child().unwrap().downcast::<adw::Avatar>().unwrap();
             assert_eq!(avatar.custom_image().unwrap(),image.clone().upcast::<gdk::Paintable>());drop(controls);
             ui.room_roster_changed(room,vec![]);
@@ -496,14 +740,15 @@ mod tests {
     #[test]
     #[ignore="requires private GTK display and D-Bus"]
     fn the_profile_avatar_has_a_status_circle_that_follows_the_room_or_the_contact() {
-        use crate::components::{Presence,PresenceAvatar};
+        use crate::components::Presence;
+        use crate::profile_avatar::ProfileAvatar;
         adw::init().unwrap();
         let app=adw::Application::builder().application_id("com.negzero.ProfileCircleFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);
         let circle=|chat:&Chat,room:bool|{
             let banner=gtk::Overlay::new();add_avatar(&ui,&banner,chat,room);
             let shown=banner.last_child().unwrap();
-            let Some(dot)=shown.downcast_ref::<PresenceAvatar>().cloned() else{return None};
+            let Some(dot)=shown.downcast_ref::<ProfileAvatar>().cloned() else{return None};
             Some(dot.presence())
         };
         let chat=|subtitle:&str,group:bool|Chat{jid:"bob@example.invalid".into(),subtitle:subtitle.into(),group,..Default::default()};

@@ -8,7 +8,8 @@
 //! * [`MessageBubble`]: the timeline bubble; `kind`, `own`, `document`, `emoji-only` and
 //!   `highlighted` properties own the style classes the stylesheet keys on.
 //! * [`ChatRow`]: one conversation in the sidebar list.
-//! * [`PresenceAvatar`]: an avatar with a presence dot.
+//! * [`PresenceAvatar`]: an avatar with a presence dot. It moved to
+//!   [`crate::profile_avatar::ProfileAvatar`] and is re-exported here under the old name.
 //! * [`StoryAvatar`]: an avatar with the unseen/seen ring and an optional "add" badge.
 //! * [`HatChip`] and [`HatStrip`]: XEP-0317 hats, drawn as an outlined pill in the hat's own hue.
 //! * [`ContactRow`]: a list row for a person (avatar, name, optional address, optional check).
@@ -43,7 +44,9 @@ impl UtilityPane {
     pub fn new(title: Option<&str>) -> Self {
         let view = adw::ToolbarView::new();
         view.add_css_class("utility-sidebar");
-        let header = adw::HeaderBar::builder().show_start_title_buttons(false).build();
+        let header = adw::HeaderBar::builder()
+            .show_start_title_buttons(false)
+            .build();
         if let Some(title) = title {
             header.set_title_widget(Some(&label(title, "heading")));
         }
@@ -58,9 +61,14 @@ impl UtilityPane {
     /// the same chrome as a freshly built one.
     pub fn adopt(view: &adw::ToolbarView) -> Self {
         view.add_css_class("utility-sidebar");
-        let header = adw::HeaderBar::builder().show_start_title_buttons(false).build();
+        let header = adw::HeaderBar::builder()
+            .show_start_title_buttons(false)
+            .build();
         view.add_top_bar(&header);
-        Self { view: view.clone(), header }
+        Self {
+            view: view.clone(),
+            header,
+        }
     }
     /// A leading "back" button.
     pub fn back(&self, tooltip: &str, on_click: impl Fn() + 'static) -> gtk::Button {
@@ -233,7 +241,7 @@ impl MessageBubble {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PresenceAvatar
+// Presence
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, glib::Enum)]
@@ -249,7 +257,7 @@ pub enum Presence {
 }
 
 impl Presence {
-    fn class(self) -> &'static str {
+    pub(crate) fn class(self) -> &'static str {
         match self {
             Presence::Online => "presence-online",
             Presence::Away => "presence-away",
@@ -295,89 +303,7 @@ impl Presence {
     }
 }
 
-mod presence_imp {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-
-    #[derive(glib::Properties, Default)]
-    #[properties(wrapper_type = super::PresenceAvatar)]
-    pub struct PresenceAvatar {
-        #[property(get, set = Self::set_presence, explicit_notify, builder(Presence::Online))]
-        presence: Cell<Presence>,
-        pub overlay: gtk::Overlay,
-        pub dot: RefCell<Option<gtk::Box>>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for PresenceAvatar {
-        const NAME: &'static str = "MonogramPresenceAvatar";
-        type Type = super::PresenceAvatar;
-        type ParentType = adw::Bin;
-    }
-
-    #[glib::derived_properties]
-    impl ObjectImpl for PresenceAvatar {
-        fn constructed(&self) {
-            self.parent_constructed();
-            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            dot.add_css_class("presence-dot");
-            dot.add_css_class(self.presence.get().class());
-            dot.set_tooltip_text(Some(self.presence.get().meaning()));
-            dot.set_halign(gtk::Align::End);
-            dot.set_valign(gtk::Align::End);
-            dot.set_can_target(false);
-            self.overlay.add_overlay(&dot);
-            self.obj().set_child(Some(&self.overlay));
-            self.dot.replace(Some(dot));
-        }
-    }
-    impl WidgetImpl for PresenceAvatar {}
-    impl BinImpl for PresenceAvatar {}
-
-    impl PresenceAvatar {
-        fn set_presence(&self, value: Presence) {
-            let previous = self.presence.replace(value);
-            if previous == value {
-                return;
-            }
-            if let Some(dot) = self.dot.borrow().as_ref() {
-                dot.remove_css_class(previous.class());
-                dot.add_css_class(value.class());
-                // Colour alone must not carry the meaning.
-                dot.set_tooltip_text(Some(value.meaning()));
-            }
-            self.obj().update_property(&[gtk::accessible::Property::Label(&format!("Status: {}", value.meaning()))]);
-            self.obj().notify_presence();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct PresenceAvatar(ObjectSubclass<presence_imp::PresenceAvatar>)
-        @extends adw::Bin, gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-}
-
-impl PresenceAvatar {
-    pub fn new(avatar: &adw::Avatar) -> Self {
-        let this: Self = glib::Object::new();
-        this.set_avatar(avatar);
-        this
-    }
-    /// Show or hide the circle (a privacy option can turn status off without changing the avatar).
-    pub fn set_dot_visible(&self, visible: bool) {
-        if let Some(dot) = self.imp().dot.borrow().as_ref() {
-            dot.set_visible(visible);
-        }
-    }
-    pub fn dot_visible(&self) -> bool {
-        self.imp().dot.borrow().as_ref().is_some_and(|dot| dot.is_visible())
-    }
-    /// Swap the picture (a recycled list row binds a new person) and keep the dot on top.
-    pub fn set_avatar(&self, avatar: &adw::Avatar) {
-        self.imp().overlay.set_child(Some(avatar));
-    }
-}
+pub use crate::profile_avatar::ProfileAvatar as PresenceAvatar;
 
 // ---------------------------------------------------------------------------------------------
 // ChatRow
@@ -409,6 +335,7 @@ mod chat_row_imp {
         pub snippet: OnceCell<gtk::Label>,
         pub badge: OnceCell<gtk::Label>,
         pub pin: OnceCell<gtk::Image>,
+        pub muted: OnceCell<gtk::Image>,
     }
 
     #[glib::object_subclass]
@@ -425,6 +352,12 @@ mod chat_row_imp {
             let name = text("", "chat-name");
             name.set_hexpand(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let muted = gtk::Image::from_icon_name("audio-volume-muted-symbolic");
+            muted.set_widget_name("chat-muted");
+            muted.add_css_class("chat-muted");
+            muted.set_pixel_size(14);
+            muted.set_tooltip_text(Some("Notifications muted"));
+            muted.set_visible(false);
             let when = label("", "chat-time");
             let snippet = text("", "chat-preview");
             snippet.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -436,6 +369,7 @@ mod chat_row_imp {
 
             let top = bx(false, 8);
             top.append(&name);
+            top.append(&muted);
             top.append(&when);
             let bottom = bx(false, 6);
             bottom.append(&snippet);
@@ -454,6 +388,7 @@ mod chat_row_imp {
             let _ = self.snippet.set(snippet);
             let _ = self.badge.set(badge);
             let _ = self.pin.set(pin);
+            let _ = self.muted.set(muted);
         }
     }
     impl WidgetImpl for ChatRow {}
@@ -490,6 +425,11 @@ mod chat_row_imp {
             self.refresh_badges();
             self.obj().notify_pinned();
         }
+        pub(super) fn set_muted(&self, value: bool) {
+            if let Some(icon) = self.muted.get() {
+                icon.set_visible(value);
+            }
+        }
         /// The count (or dot) wins over the pin, exactly as the list always showed them.
         fn refresh_badges(&self) {
             let (badge, pin) = (self.badge.get().unwrap(), self.pin.get().unwrap());
@@ -525,15 +465,45 @@ impl ChatRow {
     /// avatar (or a button wrapping it).
     pub fn new(id: &str, leading: &impl IsA<gtk::Widget>) -> Self {
         let this: Self = glib::Object::builder().property("name", id).build();
-        let line = this.child().and_downcast::<gtk::Box>().expect("chat row layout");
+        let line = this
+            .child()
+            .and_downcast::<gtk::Box>()
+            .expect("chat row layout");
         line.prepend(leading);
         this
+    }
+
+    /// Show the preview as "someone is typing": in the accent colour, its trailing dots pulsing.
+    pub fn set_typing(&self, typing: bool) {
+        let Some(snippet) = self.imp().snippet.get() else {
+            return;
+        };
+        if typing {
+            snippet.add_css_class("typing");
+        } else {
+            snippet.remove_css_class("typing");
+        }
+        crate::typing_ui::animate(snippet, typing);
+    }
+
+    /// Show the theme-provided muted-audio glyph alongside the conversation name.
+    pub fn set_muted(&self, muted: bool) {
+        self.imp().set_muted(muted);
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // StoryAvatar
 // ---------------------------------------------------------------------------------------------
+
+/// Cap only the visual ring. Each segment represents a contiguous group, so an unseen story
+/// beyond the first 64 still makes its corresponding segment unread.
+fn story_ring_segments(unseen: &[bool]) -> Vec<bool> {
+    let count = unseen.len().min(64);
+    (0..count).map(|i| {
+        unseen[i*unseen.len()/count..(i+1)*unseen.len()/count].iter().any(|value|*value)
+    }).collect()
+}
 
 mod story_imp {
     use super::*;
@@ -551,6 +521,8 @@ mod story_imp {
         pub overlay: gtk::Overlay,
         pub badge: std::cell::OnceCell<gtk::Image>,
         pub avatar: std::cell::RefCell<Option<adw::Avatar>>,
+        pub segments: std::cell::RefCell<Vec<bool>>,
+        pub ring: std::cell::OnceCell<gtk::DrawingArea>,
     }
 
     #[glib::object_subclass]
@@ -564,7 +536,40 @@ mod story_imp {
     impl ObjectImpl for StoryAvatar {
         fn constructed(&self) {
             self.parent_constructed();
+            // The story tile can be as wide as its caption; keep the ring and
+            // add badge together at the avatar's natural, square size.
+            self.overlay.set_halign(gtk::Align::Center);
+            self.overlay.set_valign(gtk::Align::Center);
+            let ring = gtk::DrawingArea::new();
+            ring.set_can_target(false);
+            ring.set_visible(false);
+            ring.add_css_class("story-ring");
+            let weak = self.obj().downgrade();
+            ring.set_draw_func(move |area, context, width, height| {
+                let Some(story) = weak.upgrade() else { return };
+                let segments = story.imp().segments.borrow();
+                if segments.is_empty() { return; }
+                let radius = f64::from(width.min(height))/2.-2.;
+                if radius <= 0. { return; }
+                let step = std::f64::consts::TAU/segments.len() as f64;
+                let gap = if segments.len()==1 { 0. } else { (step*0.35).min(0.12) };
+                context.set_line_width(2.);
+                context.set_line_cap(if segments.len()>16 { gtk::cairo::LineCap::Butt } else { gtk::cairo::LineCap::Round });
+                for (i, unseen) in segments.iter().enumerate() {
+                    let color = if *unseen { area.color() } else { story.color() };
+                    context.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(),
+                        f64::from(color.alpha())*if *unseen { 1. } else { 0.4 });
+                    let start = -std::f64::consts::FRAC_PI_2+i as f64*step+gap/2.;
+                    context.arc(f64::from(width)/2., f64::from(height)/2., radius, start, start+step-gap);
+                    let _ = context.stroke();
+                }
+            });
+            self.overlay.add_overlay(&ring);
+            let _ = self.ring.set(ring);
             let badge = gtk::Image::from_icon_name("list-add-symbolic");
+            badge.set_pixel_size(12);
+            // Keep the circle's existing diameter, with breathing room around the plus.
+            badge.set_size_request(16, 16);
             badge.set_halign(gtk::Align::End);
             badge.set_valign(gtk::Align::End);
             badge.add_css_class("story-add");
@@ -612,6 +617,20 @@ impl StoryAvatar {
         imp.avatar.replace(Some(avatar.clone()));
         imp.style(avatar);
         this
+    }
+
+    /// One dash per active story, aggregating groups only when there are more than 64.
+    pub fn set_segments(&self, unseen: &[bool]) {
+        let imp = self.imp();
+        imp.segments.replace(story_ring_segments(unseen));
+        if let Some(avatar) = imp.avatar.borrow().as_ref() {
+            avatar.add_css_class("story-segmented");
+            crate::widgets::margins(avatar, 6);
+        }
+        self.set_unseen(unseen.iter().any(|value|*value));
+        let ring = imp.ring.get().unwrap();
+        ring.set_visible(!unseen.is_empty());
+        ring.queue_draw();
     }
 }
 
@@ -693,7 +712,10 @@ mod hat_chip_imp {
                 }
                 None => self.label.color(),
             };
-            let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(0.0, 0.0, width, height), height / 2.0);
+            let outline = gsk::RoundedRect::from_rect(
+                graphene::Rect::new(0.0, 0.0, width, height),
+                height / 2.0,
+            );
             snapshot.append_border(&outline, &[1.0; 4], &[color; 4]);
         }
     }
@@ -707,7 +729,11 @@ mod hat_chip_imp {
             if style.is_high_contrast() {
                 return None;
             }
-            let scheme = if style.is_dark() { Scheme::Dark } else { Scheme::Light };
+            let scheme = if style.is_dark() {
+                Scheme::Dark
+            } else {
+                Scheme::Light
+            };
             self.hue.get().map(|hue| hat_color::hat_color(hue, scheme))
         }
         pub fn recolor(&self) {
@@ -718,7 +744,11 @@ mod hat_chip_imp {
                 Some(rgb) => {
                     let list = gtk::pango::AttrList::new();
                     let scale = |c: u8| u16::from(c) * 257;
-                    list.insert(gtk::pango::AttrColor::new_foreground(scale(rgb.r), scale(rgb.g), scale(rgb.b)));
+                    list.insert(gtk::pango::AttrColor::new_foreground(
+                        scale(rgb.r),
+                        scale(rgb.g),
+                        scale(rgb.b),
+                    ));
                     self.label.set_attributes(Some(&list));
                 }
                 None => self.label.set_attributes(None),
@@ -744,7 +774,10 @@ impl HatChip {
         let this: Self = glib::Object::new();
         this.imp().label.set_label(&hat.title);
         this.set_tooltip_text(Some(&hat.title));
-        this.update_property(&[gtk::accessible::Property::Label(&format!("Hat: {}", hat.title))]);
+        this.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Hat: {}",
+            hat.title
+        ))]);
         this.imp().hue.set(hat.hue());
         this.imp().recolor();
         this
@@ -876,7 +909,10 @@ impl ContactRow {
     }
     /// Turn the row into a multi-select entry: the check is the row's activatable widget.
     pub fn with_check(&self, active: bool) -> gtk::CheckButton {
-        let check = gtk::CheckButton::builder().active(active).valign(gtk::Align::Center).build();
+        let check = gtk::CheckButton::builder()
+            .active(active)
+            .valign(gtk::Align::Center)
+            .build();
         self.set_activatable_widget(Some(&check));
         self.add_suffix(&check);
         check
@@ -1042,13 +1078,21 @@ impl ReplyQuote {
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let preview = quote_preview(quote);
         let snippet: gtk::Widget = if preview.starts_with("📎 ") {
-            let name = text(&preview.chars().take(4096).collect::<String>(), "reply-preview");
+            let name = text(
+                &preview.chars().take(4096).collect::<String>(),
+                "reply-preview",
+            );
             name.set_single_line_mode(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name.set_max_width_chars(52);
             name.upcast()
         } else {
-            crate::reply_preview_ui::Snippet::new(if preview.is_empty() { "Original message" } else { &preview }).upcast()
+            crate::reply_preview_ui::Snippet::new(if preview.is_empty() {
+                "Original message"
+            } else {
+                &preview
+            })
+            .upcast()
         };
         contents.append(&title);
         contents.append(&snippet);
@@ -1070,7 +1114,7 @@ impl ForwardedBanner {
         button.add_css_class("flat");
         button.set_halign(gtk::Align::Start);
         button.set_margin_bottom(4);
-        let title = text(&format!("Forwarded from {name}"), "caption");
+        let title = text(&format!("↪ Forwarded from {name}"), "caption");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.set_max_width_chars(36);
         title.set_single_line_mode(true);
@@ -1118,7 +1162,10 @@ mod tests {
         None
     }
     pub(super) fn label_text(root: &impl IsA<gtk::Widget>, class: &str) -> String {
-        find(root, class).and_downcast::<gtk::Label>().map(|l| l.label().to_string()).unwrap_or_default()
+        find(root, class)
+            .and_downcast::<gtk::Label>()
+            .map(|l| l.label().to_string())
+            .unwrap_or_default()
     }
 
     /// Every shared component keeps the style classes and structure the stylesheet and the
@@ -1167,7 +1214,11 @@ mod tests {
         assert_eq!(label_text(&row, "chat-time"), "12:30");
         assert_eq!(label_text(&row, "chat-preview"), "You: hi");
         let badge = find(&row, "unread-badge").unwrap();
-        let pin = row.child().and_then(|line| find(&line, "chat-preview")).and_then(|p| p.next_sibling().and_then(|b| b.next_sibling())).unwrap();
+        let pin = row
+            .child()
+            .and_then(|line| find(&line, "chat-preview"))
+            .and_then(|p| p.next_sibling().and_then(|b| b.next_sibling()))
+            .unwrap();
         assert!(!badge.is_visible() && !pin.is_visible());
         row.set_pinned(true);
         assert!(!badge.is_visible() && pin.is_visible());
@@ -1203,7 +1254,12 @@ mod tests {
 
         // NavRow: arrow on by default, can be removed; the row is activatable.
         let nav = NavRow::new("system-search-symbolic", "Browse", Some("Look around"));
-        assert!(nav.is_activatable() && nav.chevron() && nav.title() == "Browse" && nav.subtitle().as_deref() == Some("Look around"));
+        assert!(
+            nav.is_activatable()
+                && nav.chevron()
+                && nav.title() == "Browse"
+                && nav.subtitle().as_deref() == Some("Look around")
+        );
         assert_eq!(nav.icon(), "system-search-symbolic");
         let arrow = nav.imp().arrow.get().unwrap().clone();
         assert!(arrow.is_visible());
@@ -1211,12 +1267,22 @@ mod tests {
         assert!(!nav.chevron() && !arrow.is_visible());
 
         // ContactRow: names from other people are never read as markup.
-        let contact = ContactRow::new("<b>Eve</b>", Some("eve@example.org"), &adw::Avatar::new(36, None, true));
+        let contact = ContactRow::new(
+            "<b>Eve</b>",
+            Some("eve@example.org"),
+            &adw::Avatar::new(36, None, true),
+        );
         assert!(!contact.uses_markup() && !contact.is_activatable());
         assert_eq!(contact.title(), "<b>Eve</b>");
         let check = contact.with_check(true);
-        assert!(check.is_active() && contact.activatable_widget().as_ref() == Some(check.upcast_ref()));
-        assert!(ContactRow::new("x", None, &adw::Avatar::new(36, None, true)).pickable().is_activatable());
+        assert!(
+            check.is_active() && contact.activatable_widget().as_ref() == Some(check.upcast_ref())
+        );
+        assert!(
+            ContactRow::new("x", None, &adw::Avatar::new(36, None, true))
+                .pickable()
+                .is_activatable()
+        );
 
         // ReplyQuote: button > grid > [author, quote], thumbnail column left free.
         let quote = ReplyQuote::new("Mira", "> first\n> second");
@@ -1224,7 +1290,13 @@ mod tests {
         let grid = quote.child().and_downcast::<gtk::Grid>().unwrap();
         assert_eq!(&grid, quote.grid());
         let contents = grid.child_at(1, 0).and_downcast::<gtk::Box>().unwrap();
-        assert!(contents.first_child().and_downcast::<gtk::Label>().unwrap().has_css_class("reply-author"));
+        assert!(
+            contents
+                .first_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap()
+                .has_css_class("reply-author")
+        );
         assert!(grid.child_at(0, 0).is_none());
         let file_quote = ReplyQuote::new("Sam", "📎 notes.pdf");
         assert_eq!(label_text(&file_quote, "reply-preview"), "📎 notes.pdf");
@@ -1232,7 +1304,10 @@ mod tests {
         // overlay_meta, FileCard, ForwardedBanner.
         let meta = bx(false, 4);
         let overlay = overlay_meta(&gtk::Label::new(Some("x")), &meta);
-        assert!(meta.has_css_class("sticker-meta") && meta.parent().as_ref() == Some(overlay.upcast_ref()));
+        assert!(
+            meta.has_css_class("sticker-meta")
+                && meta.parent().as_ref() == Some(overlay.upcast_ref())
+        );
         assert!(!meta.can_target() && meta.halign() == gtk::Align::End);
         let card = FileCard::new("application-pdf-symbolic", "a.pdf", "1 MB");
         assert_eq!(label_text(&card, "heading"), "a.pdf");
@@ -1245,16 +1320,28 @@ mod tests {
 
         // UtilityPane: heading, back at the start, close at the requested edge.
         let pane = UtilityPane::new(Some("Shared Media")).with_class("shared-media-sidebar");
-        assert!(pane.view.has_css_class("utility-sidebar") && pane.view.has_css_class("shared-media-sidebar"));
-        assert_eq!(pane.view.top_bar_style(), adw::ToolbarStyle::Flat, "libadwaita default: flat");
+        assert!(
+            pane.view.has_css_class("utility-sidebar")
+                && pane.view.has_css_class("shared-media-sidebar")
+        );
+        assert_eq!(
+            pane.view.top_bar_style(),
+            adw::ToolbarStyle::Flat,
+            "libadwaita default: flat"
+        );
         assert_eq!(label_text(&pane.header, "heading"), "Shared Media");
         let went = std::rc::Rc::new(std::cell::Cell::new(0));
         let (a, b) = (went.clone(), went.clone());
         pane.back("Back", move || a.set(a.get() + 1)).emit_clicked();
-        pane.close("Close", true, move || b.set(b.get() + 10)).emit_clicked();
+        pane.close("Close", true, move || b.set(b.get() + 10))
+            .emit_clicked();
         assert_eq!(went.get(), 11);
         let kept = adw::ToolbarView::new();
-        assert!(UtilityPane::adopt(&kept).view.has_css_class("utility-sidebar"));
+        assert!(
+            UtilityPane::adopt(&kept)
+                .view
+                .has_css_class("utility-sidebar")
+        );
         assert!(titled_page().content().is_none());
     }
 }
@@ -1292,7 +1379,11 @@ mod edge_cases {
         n
     }
     fn class_count(widget: &impl IsA<gtk::Widget>, class: &str) -> usize {
-        widget.css_classes().iter().filter(|c| c.as_str() == class).count()
+        widget
+            .css_classes()
+            .iter()
+            .filter(|c| c.as_str() == class)
+            .count()
     }
 
     // ---- pure logic: no display needed --------------------------------------------------
@@ -1302,7 +1393,11 @@ mod edge_cases {
         assert_eq!(badge_text(0, false), None);
         assert_eq!(badge_text(0, true).as_deref(), Some("•"));
         assert_eq!(badge_text(1, false).as_deref(), Some("1"));
-        assert_eq!(badge_text(7, true).as_deref(), Some("7"), "a count beats the manual mark");
+        assert_eq!(
+            badge_text(7, true).as_deref(),
+            Some("7"),
+            "a count beats the manual mark"
+        );
         assert_eq!(badge_text(999_999, false).as_deref(), Some("999999"));
         assert_eq!(badge_text(u32::MAX, false).as_deref(), Some("4294967295"));
     }
@@ -1317,10 +1412,30 @@ mod edge_cases {
         }
         assert_eq!(Presence::default(), Presence::Online);
         assert_eq!(BubbleKind::default(), BubbleKind::Text);
-        let classes = [Presence::Online, Presence::Away, Presence::Busy, Presence::Unknown].map(Presence::class);
-        assert_eq!(classes, ["presence-online", "presence-away", "presence-busy", "presence-unknown"]);
+        let classes = [
+            Presence::Online,
+            Presence::Away,
+            Presence::Busy,
+            Presence::Unknown,
+        ]
+        .map(Presence::class);
         assert_eq!(
-            [Presence::Online, Presence::Away, Presence::Busy, Presence::Unknown].map(Presence::meaning),
+            classes,
+            [
+                "presence-online",
+                "presence-away",
+                "presence-busy",
+                "presence-unknown"
+            ]
+        );
+        assert_eq!(
+            [
+                Presence::Online,
+                Presence::Away,
+                Presence::Busy,
+                Presence::Unknown
+            ]
+            .map(Presence::meaning),
             ["Online", "Away", "Do not disturb", "Status unknown"]
         );
     }
@@ -1331,10 +1446,26 @@ mod edge_cases {
         assert_eq!(quote_preview("hello"), "hello");
         assert_eq!(quote_preview("> a\n> b"), "a b");
         assert_eq!(quote_preview("> a\r\n> b\r\n"), "a b", "CRLF line ends");
-        assert_eq!(quote_preview("> a\n\n> b"), "a  b", "a blank line keeps its gap");
-        assert_eq!(quote_preview(">no space"), ">no space", "only `> ` is a marker");
-        assert_eq!(quote_preview(">  two spaces"), " two spaces", "only one space belongs to the marker");
-        assert_eq!(quote_preview("> > nested"), "> nested", "only the outer marker goes");
+        assert_eq!(
+            quote_preview("> a\n\n> b"),
+            "a  b",
+            "a blank line keeps its gap"
+        );
+        assert_eq!(
+            quote_preview(">no space"),
+            ">no space",
+            "only `> ` is a marker"
+        );
+        assert_eq!(
+            quote_preview(">  two spaces"),
+            " two spaces",
+            "only one space belongs to the marker"
+        );
+        assert_eq!(
+            quote_preview("> > nested"),
+            "> nested",
+            "only the outer marker goes"
+        );
         assert_eq!(quote_preview("> "), "");
         assert_eq!(quote_preview(">"), ">");
         assert_eq!(quote_preview("a > b"), "a > b", "mid-line markers stay");
@@ -1349,8 +1480,15 @@ mod edge_cases {
     fn a_bubble_starts_plain_and_every_kind_has_exactly_its_own_classes() {
         init();
         let managed = [
-            "message-bubble", "date-pill", "action-pill", "own", "sticker-bubble", "media-bubble",
-            "document-bubble", "emoji-only", "reply-target",
+            "message-bubble",
+            "date-pill",
+            "action-pill",
+            "own",
+            "sticker-bubble",
+            "media-bubble",
+            "document-bubble",
+            "emoji-only",
+            "reply-target",
         ];
         let expected = |kind| match kind {
             BubbleKind::Text => vec!["message-bubble"],
@@ -1358,9 +1496,18 @@ mod edge_cases {
             BubbleKind::Sticker => vec!["message-bubble", "sticker-bubble"],
             BubbleKind::Action => vec!["date-pill", "action-pill"],
         };
-        for kind in [BubbleKind::Text, BubbleKind::Media, BubbleKind::Sticker, BubbleKind::Action] {
+        for kind in [
+            BubbleKind::Text,
+            BubbleKind::Media,
+            BubbleKind::Sticker,
+            BubbleKind::Action,
+        ] {
             let bubble = MessageBubble::new(kind);
-            let have: Vec<_> = managed.iter().copied().filter(|c| bubble.has_css_class(c)).collect();
+            let have: Vec<_> = managed
+                .iter()
+                .copied()
+                .filter(|c| bubble.has_css_class(c))
+                .collect();
             let mut want = expected(kind);
             want.sort();
             let mut have_sorted = have.clone();
@@ -1392,13 +1539,19 @@ mod edge_cases {
         bubble.set_kind(BubbleKind::Sticker);
         bubble.set_document(true);
         assert!(bubble.has_css_class("sticker-bubble") && bubble.has_css_class("document-bubble"));
-        assert!(!bubble.has_css_class("media-bubble"), "kinds exclude each other");
+        assert!(
+            !bubble.has_css_class("media-bubble"),
+            "kinds exclude each other"
+        );
         // Flags survive a kind change in both directions.
         bubble.set_highlighted(true);
         bubble.set_kind(BubbleKind::Action);
         assert!(!bubble.has_css_class("own") && !bubble.has_css_class("message-bubble"));
         assert!(bubble.has_css_class("reply-target") && bubble.has_css_class("emoji-only"));
-        assert!(bubble.own(), "the property is remembered while the class is suppressed");
+        assert!(
+            bubble.own(),
+            "the property is remembered while the class is suppressed"
+        );
         bubble.set_kind(BubbleKind::Text);
         assert!(bubble.has_css_class("own") && bubble.has_css_class("message-bubble"));
         assert!(!bubble.has_css_class("date-pill") && !bubble.has_css_class("action-pill"));
@@ -1409,8 +1562,17 @@ mod edge_cases {
         bubble.set_highlighted(false);
         let left: Vec<_> = bubble.css_classes().iter().map(|c| c.to_string()).collect();
         assert!(left.contains(&"message-bubble".to_string()));
-        for gone in ["own", "emoji-only", "document-bubble", "reply-target", "sticker-bubble"] {
-            assert!(!left.contains(&gone.to_string()), "{gone} still set: {left:?}");
+        for gone in [
+            "own",
+            "emoji-only",
+            "document-bubble",
+            "reply-target",
+            "sticker-bubble",
+        ] {
+            assert!(
+                !left.contains(&gone.to_string()),
+                "{gone} still set: {left:?}"
+            );
         }
     }
 
@@ -1419,16 +1581,38 @@ mod edge_cases {
     fn a_bubble_only_notifies_when_a_property_really_changes() {
         init();
         let bubble = MessageBubble::new(BubbleKind::Text);
-        assert_eq!(notifications(&bubble, "own", || bubble.set_own(false)), 0, "same value");
+        assert_eq!(
+            notifications(&bubble, "own", || bubble.set_own(false)),
+            0,
+            "same value"
+        );
         assert_eq!(notifications(&bubble, "own", || bubble.set_own(true)), 1);
         assert_eq!(notifications(&bubble, "own", || bubble.set_own(true)), 0);
-        assert_eq!(notifications(&bubble, "emoji-only", || bubble.set_emoji_only(true)), 1);
-        assert_eq!(notifications(&bubble, "highlighted", || bubble.set_highlighted(true)), 1);
-        assert_eq!(notifications(&bubble, "document", || bubble.set_document(true)), 1);
-        assert_eq!(notifications(&bubble, "kind", || bubble.set_kind(BubbleKind::Text)), 0);
-        assert_eq!(notifications(&bubble, "kind", || bubble.set_kind(BubbleKind::Media)), 1);
+        assert_eq!(
+            notifications(&bubble, "emoji-only", || bubble.set_emoji_only(true)),
+            1
+        );
+        assert_eq!(
+            notifications(&bubble, "highlighted", || bubble.set_highlighted(true)),
+            1
+        );
+        assert_eq!(
+            notifications(&bubble, "document", || bubble.set_document(true)),
+            1
+        );
+        assert_eq!(
+            notifications(&bubble, "kind", || bubble.set_kind(BubbleKind::Text)),
+            0
+        );
+        assert_eq!(
+            notifications(&bubble, "kind", || bubble.set_kind(BubbleKind::Media)),
+            1
+        );
         // Setting through the GObject property path takes the same route.
-        assert_eq!(notifications(&bubble, "own", || bubble.set_property("own", false)), 1);
+        assert_eq!(
+            notifications(&bubble, "own", || bubble.set_property("own", false)),
+            1
+        );
         assert!(!bubble.has_css_class("own"));
         bubble.set_property("emoji-only", false);
         assert!(!bubble.has_css_class("emoji-only"));
@@ -1445,9 +1629,17 @@ mod edge_cases {
         bubble.set_own(true);
         bubble.set_emoji_only(true);
         bubble.set_highlighted(true);
-        assert_eq!(bubble.halign(), gtk::Align::Start, "flags must not touch the alignment");
+        assert_eq!(
+            bubble.halign(),
+            gtk::Align::Start,
+            "flags must not touch the alignment"
+        );
         bubble.set_kind(BubbleKind::Media);
-        assert_eq!(bubble.halign(), gtk::Align::Start, "text to media keeps it too");
+        assert_eq!(
+            bubble.halign(),
+            gtk::Align::Start,
+            "text to media keeps it too"
+        );
         bubble.set_kind(BubbleKind::Action);
         assert_eq!(bubble.halign(), gtk::Align::Center);
         bubble.set_kind(BubbleKind::Text);
@@ -1469,7 +1661,10 @@ mod edge_cases {
         assert_eq!(bubble.first_child().as_ref(), Some(b.upcast_ref()));
         let weak = bubble.downgrade();
         drop(bubble);
-        assert!(weak.upgrade().is_none(), "nothing keeps a dropped bubble alive");
+        assert!(
+            weak.upgrade().is_none(),
+            "nothing keeps a dropped bubble alive"
+        );
     }
 
     // ---- ChatRow ------------------------------------------------------------------------
@@ -1484,13 +1679,42 @@ mod edge_cases {
             assert_eq!(label_text(&row, class), "", "{class}");
         }
         assert!(!find(&row, "unread-badge").unwrap().is_visible());
-        assert_eq!((row.title().as_str(), row.time().as_str(), row.preview().as_str()), ("", "", ""));
-        assert_eq!((row.unread(), row.unread_mark(), row.pinned()), (0, false, false));
+        assert_eq!(
+            (
+                row.title().as_str(),
+                row.time().as_str(),
+                row.preview().as_str()
+            ),
+            ("", "", "")
+        );
+        assert_eq!(
+            (row.unread(), row.unread_mark(), row.pinned()),
+            (0, false, false)
+        );
         // The leading widget comes first, the text block fills the rest.
         let line = row.child().and_downcast::<gtk::Box>().unwrap();
         assert_eq!(n_children(&line), 2);
         assert!(line.first_child().unwrap().is::<adw::Avatar>());
         assert!(line.last_child().unwrap().hexpands());
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_muted_chat_shows_a_theme_symbolic_icon_next_to_its_name() {
+        init();
+        let row = ChatRow::new("muted-chat", &avatar());
+        row.set_muted(true);
+        let icon = find(&row, "chat-muted")
+            .and_downcast::<gtk::Image>()
+            .unwrap();
+        assert_eq!(
+            icon.icon_name().as_deref(),
+            Some("audio-volume-muted-symbolic")
+        );
+        assert!(icon.is_visible());
+        assert_eq!(icon.tooltip_text().as_deref(), Some("Notifications muted"));
+        row.set_muted(false);
+        assert!(!icon.is_visible());
     }
 
     #[gtk::test]
@@ -1501,10 +1725,17 @@ mod edge_cases {
         let hostile = "<b>bold</b> & <span foreground=\"red\">red</span>\u{202e}rtl";
         row.set_title(hostile);
         row.set_preview(hostile);
-        let name = find(&row, "chat-name").and_downcast::<gtk::Label>().unwrap();
-        let preview = find(&row, "chat-preview").and_downcast::<gtk::Label>().unwrap();
+        let name = find(&row, "chat-name")
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        let preview = find(&row, "chat-preview")
+            .and_downcast::<gtk::Label>()
+            .unwrap();
         assert_eq!(name.label(), hostile);
-        assert!(!name.uses_markup() && !preview.uses_markup(), "never parsed as markup");
+        assert!(
+            !name.uses_markup() && !preview.uses_markup(),
+            "never parsed as markup"
+        );
         for label in [&name, &preview] {
             assert_eq!(label.ellipsize(), gtk::pango::EllipsizeMode::End);
             assert!(label.hexpands());
@@ -1514,7 +1745,10 @@ mod edge_cases {
         row.set_preview(long.as_str());
         assert_eq!(row.title().len(), 50_000);
         let (min, _, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
-        assert!(min < 600, "a very long title must not set the sidebar width ({min})");
+        assert!(
+            min < 600,
+            "a very long title must not set the sidebar width ({min})"
+        );
         row.set_title("日本語 🙂 ünï");
         assert_eq!(row.title(), "日本語 🙂 ünï");
         // Multi-line previews pass through as given (the caller flattens them).
@@ -1530,7 +1764,13 @@ mod edge_cases {
         let badge = find(&row, "unread-badge").unwrap();
         let pin = badge.next_sibling().unwrap();
         assert!(pin.is::<gtk::Image>());
-        let state = |row: &ChatRow| (badge.is_visible(), pin.is_visible(), label_text(row, "unread-badge"));
+        let state = |row: &ChatRow| {
+            (
+                badge.is_visible(),
+                pin.is_visible(),
+                label_text(row, "unread-badge"),
+            )
+        };
         // (unread, marked, pinned) -> (badge visible, pin visible)
         for unread in [0u32, 1, 99, u32::MAX] {
             for marked in [false, true] {
@@ -1540,9 +1780,20 @@ mod edge_cases {
                     row.set_pinned(pinned);
                     let shown = unread > 0 || marked;
                     let (b, p, text) = state(&row);
-                    assert_eq!((b, p), (shown, !shown && pinned), "{unread} {marked} {pinned}");
+                    assert_eq!(
+                        (b, p),
+                        (shown, !shown && pinned),
+                        "{unread} {marked} {pinned}"
+                    );
                     if shown {
-                        assert_eq!(text, if unread > 0 { unread.to_string() } else { "•".into() });
+                        assert_eq!(
+                            text,
+                            if unread > 0 {
+                                unread.to_string()
+                            } else {
+                                "•".into()
+                            }
+                        );
                     }
                 }
             }
@@ -1554,7 +1805,10 @@ mod edge_cases {
         assert!(!badge.is_visible() && pin.is_visible());
         row.set_unread(5);
         row.set_unread(0);
-        assert!(pin.is_visible() && !badge.is_visible(), "clearing the count brings the pin back");
+        assert!(
+            pin.is_visible() && !badge.is_visible(),
+            "clearing the count brings the pin back"
+        );
     }
 
     #[gtk::test]
@@ -1562,7 +1816,10 @@ mod edge_cases {
     fn a_chat_row_is_a_list_row_that_reports_changes_and_can_be_looked_up() {
         init();
         let list = gtk::ListBox::new();
-        let (a, b) = (ChatRow::new("alpha", &avatar()), ChatRow::new("beta", &avatar()));
+        let (a, b) = (
+            ChatRow::new("alpha", &avatar()),
+            ChatRow::new("beta", &avatar()),
+        );
         list.append(&a);
         list.append(&b);
         list.select_row(Some(&b));
@@ -1570,12 +1827,18 @@ mod edge_cases {
         assert_eq!(list.selected_row().unwrap().widget_name(), "beta");
         assert_eq!(notifications(&a, "unread", || a.set_unread(2)), 1);
         assert_eq!(notifications(&a, "title", || a.set_title("t")), 1);
-        assert_eq!(notifications(&a, "unread-mark", || a.set_unread_mark(true)), 1);
+        assert_eq!(
+            notifications(&a, "unread-mark", || a.set_unread_mark(true)),
+            1
+        );
         a.set_property("pinned", true);
         assert!(a.pinned());
         assert_eq!(a.property::<u32>("unread"), 2);
         list.remove(&a);
-        assert_eq!(list.first_child().map(|w| w.widget_name()).as_deref(), Some("beta"));
+        assert_eq!(
+            list.first_child().map(|w| w.widget_name()).as_deref(),
+            Some("beta")
+        );
         // A clicked leading widget (the profile button) must still be reachable and clickable.
         let clicked = Rc::new(Cell::new(false));
         let button = gtk::Button::new();
@@ -1609,10 +1872,24 @@ mod edge_cases {
         for i in 0..5 {
             person.set_avatar(&adw::Avatar::new(40, Some(&format!("n{i}")), true));
         }
-        assert_eq!(dots(overlay.upcast_ref()), 1, "swapping the picture never adds a dot");
-        assert_eq!(overlay.first_child().and_downcast::<adw::Avatar>().unwrap().text().as_deref(), Some("n4"));
+        assert_eq!(
+            dots(overlay.upcast_ref()),
+            1,
+            "swapping the picture never adds a dot"
+        );
+        assert_eq!(
+            overlay
+                .first_child()
+                .and_downcast::<adw::Avatar>()
+                .unwrap()
+                .text()
+                .as_deref(),
+            Some("n4")
+        );
         assert!(dot.parent().as_ref() == Some(overlay.upcast_ref()));
-        assert!(!dot.can_target() && dot.halign() == gtk::Align::End && dot.valign() == gtk::Align::End);
+        assert!(
+            !dot.can_target() && dot.halign() == gtk::Align::End && dot.valign() == gtk::Align::End
+        );
         // The same avatar set twice is fine.
         let same = avatar();
         person.set_avatar(&same);
@@ -1634,7 +1911,12 @@ mod edge_cases {
         };
         for sequence in [
             vec![Presence::Busy, Presence::Away, Presence::Online],
-            vec![Presence::Online, Presence::Online, Presence::Busy, Presence::Busy],
+            vec![
+                Presence::Online,
+                Presence::Online,
+                Presence::Busy,
+                Presence::Busy,
+            ],
             vec![Presence::Away; 4],
         ] {
             for presence in sequence {
@@ -1643,17 +1925,114 @@ mod edge_cases {
                 assert_eq!(person.presence(), presence);
             }
         }
-        assert_eq!(notifications(&person, "presence", || person.set_presence(Presence::Away)), 0, "unchanged");
-        assert_eq!(notifications(&person, "presence", || person.set_presence(Presence::Busy)), 1);
+        assert_eq!(
+            notifications(&person, "presence", || person.set_presence(Presence::Away)),
+            0,
+            "unchanged"
+        );
+        assert_eq!(
+            notifications(&person, "presence", || person.set_presence(Presence::Busy)),
+            1
+        );
         person.set_property("presence", Presence::Online);
         assert_eq!(active(&dot), vec!["presence-online"]);
         // Built with the default constructor, before any avatar exists.
         let bare: PresenceAvatar = glib::Object::new();
-        assert!(find(&bare, "presence-dot").is_some(), "the dot exists without an avatar");
-        assert!(bare.imp().overlay.first_child().unwrap().has_css_class("presence-dot"));
+        assert!(
+            find(&bare, "presence-dot").is_some(),
+            "the dot exists without an avatar"
+        );
+        assert!(
+            bare.imp()
+                .overlay
+                .first_child()
+                .unwrap()
+                .has_css_class("presence-dot")
+        );
     }
 
     // ---- StoryAvatar --------------------------------------------------------------------
+
+    #[test]
+    fn story_segments_cap_the_ring_without_losing_late_unseen_stories() {
+        assert!(story_ring_segments(&[]).is_empty());
+        assert_eq!(story_ring_segments(&[true, false, true]), vec![true, false, true]);
+        let mut stories = vec![false; 130];
+        stories[129] = true;
+        let segments = story_ring_segments(&stories);
+        assert_eq!(segments.len(), 64);
+        assert!(segments[..63].iter().all(|unseen|!*unseen));
+        assert!(segments[63], "late unseen stories remain represented beyond the visual cap");
+        stories[0] = true;
+        assert!(story_ring_segments(&stories)[0]);
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_rings_stay_circular_under_long_names() {
+        init();
+        let window = gtk::Window::new();
+        for size in [40, 44] {
+            for unseen in [false, true] {
+                let inner = adw::Avatar::new(size, None, true);
+                let story = StoryAvatar::new(&inner);
+                story.set_unseen(unseen);
+                story.set_add_badge(true);
+                let button = gtk::Button::new();
+                button.add_css_class("story-button");
+                button.set_child(Some(&story));
+                let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                column.append(&button);
+                column.append(&gtk::Label::new(Some("Rabbit Disabler 8000")));
+                window.set_child(Some(&column));
+                window.present();
+                let context = glib::MainContext::default();
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < deadline {
+                    context.iteration(false);
+                }
+                assert!(button.width() > size, "reproduce the wide story tile");
+                assert_eq!(
+                    (inner.width(), inner.height()),
+                    (size, size),
+                    "the ring must hug the avatar, not stretch to the name"
+                );
+                let badge = find(&story, "story-add").unwrap();
+                let bounds = badge.compute_bounds(&inner).unwrap();
+                assert!(
+                    bounds.x() < size as f32 && bounds.y() < size as f32,
+                    "the add badge must stay attached to the avatar"
+                );
+            }
+        }
+        window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn story_add_plus_is_inset_without_shrinking_the_badge() {
+        init();
+        let story = StoryAvatar::new(&avatar());
+        story.set_add_badge(true);
+        let badge = find(&story, "story-add")
+            .unwrap()
+            .downcast::<gtk::Image>()
+            .unwrap();
+        let glyph_size = if badge.pixel_size() > 0 {
+            badge.pixel_size()
+        } else {
+            16
+        };
+        for orientation in [gtk::Orientation::Horizontal, gtk::Orientation::Vertical] {
+            let (_, natural, _, _) = badge.measure(orientation, -1);
+            assert_eq!(natural, 16, "keep the badge's existing content diameter");
+            assert!(
+                natural - glyph_size >= 4,
+                "leave space on both sides of the plus"
+            );
+        }
+    }
 
     #[gtk::test]
     #[ignore = "requires a private GTK display and D-Bus"]
@@ -1666,7 +2045,10 @@ mod edge_cases {
             story.set_unseen(unseen);
             assert_eq!(inner.has_css_class("story-unread"), unseen);
             assert_eq!(inner.has_css_class("story-seen"), !unseen);
-            assert_eq!(class_count(&inner, "story-unread") + class_count(&inner, "story-seen"), 1);
+            assert_eq!(
+                class_count(&inner, "story-unread") + class_count(&inner, "story-seen"),
+                1
+            );
         }
         let badge = find(&story, "story-add").unwrap();
         assert!(!badge.is_visible() && !story.add_badge());
@@ -1675,8 +2057,14 @@ mod edge_cases {
         story.set_add_badge(false);
         assert!(!badge.is_visible());
         assert_eq!(badge.halign(), gtk::Align::End);
-        assert_eq!(notifications(&story, "unseen", || story.set_unseen(true)), 1);
-        assert_eq!(notifications(&story, "add-badge", || story.set_add_badge(true)), 1);
+        assert_eq!(
+            notifications(&story, "unseen", || story.set_unseen(true)),
+            1
+        );
+        assert_eq!(
+            notifications(&story, "add-badge", || story.set_add_badge(true)),
+            1
+        );
         // Setting the ring before an avatar exists must not panic.
         let bare: StoryAvatar = glib::Object::new();
         bare.set_unseen(true);
@@ -1693,7 +2081,11 @@ mod edge_cases {
         // Built without the constructor: the arrow must already agree with the default.
         let bare: NavRow = glib::Object::new();
         let arrow = bare.imp().arrow.get().unwrap().clone();
-        assert_eq!(bare.chevron(), arrow.is_visible(), "default and arrow disagree");
+        assert_eq!(
+            bare.chevron(),
+            arrow.is_visible(),
+            "default and arrow disagree"
+        );
         assert!(bare.chevron() && bare.is_activatable());
         let row = NavRow::new("go-home-symbolic", "Home", None);
         let image = row.imp().image.get().unwrap().clone();
@@ -1708,7 +2100,10 @@ mod edge_cases {
             assert_eq!(row.imp().arrow.get().unwrap().is_visible(), chevron);
         }
         assert_eq!(notifications(&row, "chevron", || row.set_chevron(true)), 1);
-        assert_eq!(notifications(&row, "icon", || row.set_icon("x-symbolic")), 1);
+        assert_eq!(
+            notifications(&row, "icon", || row.set_icon("x-symbolic")),
+            1
+        );
         // No subtitle given: none shown. Empty title is allowed.
         let plain = NavRow::new("go-home-symbolic", "", None);
         assert!(plain.subtitle().map_or(true, |s| s.is_empty()) && plain.title().is_empty());
@@ -1742,11 +2137,18 @@ mod edge_cases {
         let empty = ContactRow::new("", None, &avatar());
         assert!(empty.title().is_empty() && empty.subtitle().map_or(true, |s| s.is_empty()));
         assert!(!empty.is_activatable(), "not pickable until asked");
-        assert!(ContactRow::new("a", Some(""), &avatar()).subtitle().map_or(true, |s| s.is_empty()));
+        assert!(
+            ContactRow::new("a", Some(""), &avatar())
+                .subtitle()
+                .map_or(true, |s| s.is_empty())
+        );
         // The avatar is the prefix: the first thing in the row.
         assert!(find(&row, "prefixes").is_some());
         let long = "n".repeat(10_000);
-        assert_eq!(ContactRow::new(&long, None, &avatar()).title().len(), 10_000);
+        assert_eq!(
+            ContactRow::new(&long, None, &avatar()).title().len(),
+            10_000
+        );
     }
 
     #[gtk::test]
@@ -1763,7 +2165,12 @@ mod edge_cases {
         assert!(check.is_active(), "activating the row ticks the check");
         adw::prelude::ActionRowExt::activate(&row);
         assert!(!check.is_active());
-        assert!(ContactRow::new("B", None, &avatar()).with_check(true).is_active(), "starts ticked");
+        assert!(
+            ContactRow::new("B", None, &avatar())
+                .with_check(true)
+                .is_active(),
+            "starts ticked"
+        );
         // Toggling reports through the usual signal.
         let toggles = Rc::new(Cell::new(0));
         let seen = toggles.clone();
@@ -1802,24 +2209,43 @@ mod edge_cases {
         assert!(snippet.is::<crate::reply_preview_ui::Snippet>());
         // Only the marker: still the placeholder.
         let marker = ReplyQuote::new("Mira", "> ");
-        assert!(contents(&marker).last_child().unwrap().is::<crate::reply_preview_ui::Snippet>());
+        assert!(
+            contents(&marker)
+                .last_child()
+                .unwrap()
+                .is::<crate::reply_preview_ui::Snippet>()
+        );
         // Empty author is allowed and ellipsized.
         let author = ReplyQuote::new("", "hi");
-        let title = contents(&author).first_child().and_downcast::<gtk::Label>().unwrap();
+        let title = contents(&author)
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
         assert_eq!(title.label(), "");
         assert_eq!(title.ellipsize(), gtk::pango::EllipsizeMode::End);
         // A file reference becomes a one-line label, cut at 4096 characters.
         let file = ReplyQuote::new("Sam", &format!("📎 {}", "é".repeat(9_000)));
-        let name = contents(&file).last_child().and_downcast::<gtk::Label>().unwrap();
+        let name = contents(&file)
+            .last_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
         assert!(name.has_css_class("reply-preview") && name.is_single_line_mode());
         assert_eq!(name.label().chars().count(), 4096);
         assert_eq!(name.max_width_chars(), 52);
         // A "📎" without the space is plain text, not a file.
         let near = ReplyQuote::new("Sam", "📎notes");
-        assert!(contents(&near).last_child().unwrap().is::<crate::reply_preview_ui::Snippet>());
+        assert!(
+            contents(&near)
+                .last_child()
+                .unwrap()
+                .is::<crate::reply_preview_ui::Snippet>()
+        );
         // Hostile author text is shown literally.
         let hostile = ReplyQuote::new("<b>x</b>", "q");
-        let title = contents(&hostile).first_child().and_downcast::<gtk::Label>().unwrap();
+        let title = contents(&hostile)
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
         assert_eq!(title.label(), "<b>x</b>");
         assert!(!title.uses_markup());
     }
@@ -1857,13 +2283,24 @@ mod edge_cases {
         assert_eq!(class_count(&meta, "sticker-meta"), 1);
         overlay.remove_overlay(&meta);
         let again = overlay_meta(&gtk::Label::new(None), &meta);
-        assert_eq!(class_count(&meta, "sticker-meta"), 1, "the class is not stacked");
+        assert_eq!(
+            class_count(&meta, "sticker-meta"),
+            1,
+            "the class is not stacked"
+        );
         assert!(meta.parent().as_ref() == Some(again.upcast_ref()));
         // FileCard: empty text, a missing icon name, and a huge name wrap instead of growing.
         let empty = FileCard::new("", "", "");
         assert_eq!(label_text(&empty, "heading"), "");
         let missing = FileCard::new("no-such-icon-symbolic", "a", "b");
-        assert_eq!(missing.first_child().and_downcast::<gtk::Image>().unwrap().pixel_size(), 32);
+        assert_eq!(
+            missing
+                .first_child()
+                .and_downcast::<gtk::Image>()
+                .unwrap()
+                .pixel_size(),
+            32
+        );
         let huge = FileCard::new("text-x-generic-symbolic", &"w".repeat(20_000), "d");
         let heading = find(&huge, "heading").and_downcast::<gtk::Label>().unwrap();
         assert!(heading.wraps() && heading.max_width_chars() == 52);
@@ -1875,10 +2312,13 @@ mod edge_cases {
         let shown = banner.child().and_downcast::<gtk::Label>().unwrap();
         assert!(shown.is_single_line_mode() && shown.max_width_chars() == 36);
         assert_eq!(shown.ellipsize(), gtk::pango::EllipsizeMode::End);
-        assert!(shown.label().starts_with("Forwarded from "));
+        assert!(shown.label().starts_with("↪ Forwarded from "));
         assert!(!shown.uses_markup());
         let blank = ForwardedBanner::new("", || {});
-        assert_eq!(blank.child().and_downcast::<gtk::Label>().unwrap().label(), "Forwarded from ");
+        assert_eq!(
+            blank.child().and_downcast::<gtk::Label>().unwrap().label(),
+            "↪ Forwarded from "
+        );
         // The callback runs once per click, however many times it is pressed.
         let n = Rc::new(Cell::new(0));
         let seen = n.clone();
@@ -1896,14 +2336,28 @@ mod edge_cases {
     fn a_utility_pane_places_its_buttons_and_title_where_the_guidelines_say() {
         init();
         let pane = UtilityPane::new(None);
-        assert!(pane.header.title_widget().is_none(), "no title widget unless asked");
-        assert!(!pane.header.shows_start_title_buttons(), "window buttons stay with the main header");
+        assert!(
+            pane.header.title_widget().is_none(),
+            "no title widget unless asked"
+        );
+        assert!(
+            !pane.header.shows_start_title_buttons(),
+            "window buttons stay with the main header"
+        );
         assert!(pane.view.has_css_class("utility-sidebar"));
-        assert_eq!(pane.view.top_bar_style(), adw::ToolbarStyle::Flat, "flat is libadwaita's default");
+        assert_eq!(
+            pane.view.top_bar_style(),
+            adw::ToolbarStyle::Flat,
+            "flat is libadwaita's default"
+        );
         let back = pane.back("Go back", || {});
         let close = pane.close("Close it", false, || {});
         let end = pane.close("Close at end", true, || {});
-        for (button, tip) in [(&back, "Go back"), (&close, "Close it"), (&end, "Close at end")] {
+        for (button, tip) in [
+            (&back, "Go back"),
+            (&close, "Close it"),
+            (&end, "Close at end"),
+        ] {
             assert_eq!(button.tooltip_text().as_deref(), Some(tip));
             assert!(button.has_css_class("flat") && button.icon_name().is_some());
         }
@@ -1911,11 +2365,20 @@ mod edge_cases {
         assert_eq!(close.icon_name().as_deref(), Some("sidebar-show-symbolic"));
         // All three live inside the header; the back button comes before the close at the start.
         for button in [&back, &close, &end] {
-            assert!(button.ancestor(adw::HeaderBar::static_type()).as_ref() == Some(pane.header.upcast_ref()));
+            assert!(
+                button.ancestor(adw::HeaderBar::static_type()).as_ref()
+                    == Some(pane.header.upcast_ref())
+            );
         }
         // Builders chain and a heading with odd text is shown literally.
-        let odd = UtilityPane::new(Some("<i>Odd & ends</i>")).with_class("a").with_class("b");
-        let title = odd.header.title_widget().and_downcast::<gtk::Label>().unwrap();
+        let odd = UtilityPane::new(Some("<i>Odd & ends</i>"))
+            .with_class("a")
+            .with_class("b");
+        let title = odd
+            .header
+            .title_widget()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
         assert_eq!(title.label(), "<i>Odd & ends</i>");
         assert!(!title.uses_markup() && title.has_css_class("heading"));
         assert!(odd.view.has_css_class("a") && odd.view.has_css_class("b"));
@@ -1979,7 +2442,9 @@ mod edge_cases {
         assert!(page.content().is_none());
         assert_eq!(page.top_bar_style(), adw::ToolbarStyle::Flat);
         // The standard header keeps the window buttons, unlike a pane header.
-        let standard = find(&page, "titlebar").or_else(|| page.first_child()).is_some();
+        let standard = find(&page, "titlebar")
+            .or_else(|| page.first_child())
+            .is_some();
         assert!(standard);
     }
 
@@ -1993,7 +2458,7 @@ mod edge_cases {
     #[gtk::test]
     #[ignore = "requires a private GTK display and D-Bus"]
     fn a_hat_chip_is_coloured_from_its_hue_for_the_current_scheme_and_follows_changes() {
-        use crate::hat_color::{contrast, backgrounds, hat_color, Scheme, MIN_CONTRAST};
+        use crate::hat_color::{MIN_CONTRAST, Scheme, backgrounds, contrast, hat_color};
         init();
         let style = adw::StyleManager::default();
         let chip = HatChip::new(&hat("Host", "urn:h", Some(327.255)));
@@ -2008,16 +2473,25 @@ mod edge_cases {
             let color = chip.color().expect("a hue gives a colour");
             assert_eq!(color, hat_color(327.255, scheme), "{scheme:?}");
             for background in backgrounds(scheme) {
-                assert!(contrast(color, *background) >= MIN_CONTRAST, "{scheme:?} on {background:?}");
+                assert!(
+                    contrast(color, *background) >= MIN_CONTRAST,
+                    "{scheme:?} on {background:?}"
+                );
             }
         }
         // Every hue the chip can be given is readable in the scheme in force.
-        for scheme in [(adw::ColorScheme::ForceLight, Scheme::Light), (adw::ColorScheme::ForceDark, Scheme::Dark)] {
+        for scheme in [
+            (adw::ColorScheme::ForceLight, Scheme::Light),
+            (adw::ColorScheme::ForceDark, Scheme::Dark),
+        ] {
             style.set_color_scheme(scheme.0);
             for hue in (0..360).step_by(15) {
                 let chip = HatChip::new(&hat("H", "u", Some(f64::from(hue))));
                 for background in backgrounds(scheme.1) {
-                    assert!(contrast(chip.color().unwrap(), *background) >= MIN_CONTRAST, "{hue}");
+                    assert!(
+                        contrast(chip.color().unwrap(), *background) >= MIN_CONTRAST,
+                        "{hue}"
+                    );
                 }
             }
         }
@@ -2030,7 +2504,10 @@ mod edge_cases {
         init();
         let chip = HatChip::new(&hat("Plain", "urn:p", None));
         assert_eq!(chip.color(), None);
-        assert!(chip.imp().label.attributes().is_none(), "no colour is forced on the text");
+        assert!(
+            chip.imp().label.attributes().is_none(),
+            "no colour is forced on the text"
+        );
         let coloured = HatChip::new(&hat("Tinted", "urn:t", Some(10.0)));
         assert!(coloured.imp().label.attributes().is_some());
     }
@@ -2041,13 +2518,19 @@ mod edge_cases {
         init();
         let chip = HatChip::new(&hat("<b>Boss</b> & co", "urn:x", Some(90.0)));
         assert_eq!(chip.title(), "<b>Boss</b> & co");
-        assert!(!chip.imp().label.uses_markup(), "titles come from other people");
+        assert!(
+            !chip.imp().label.uses_markup(),
+            "titles come from other people"
+        );
         let long = HatChip::new(&hat(&"w".repeat(500), "urn:long", Some(90.0)));
         let label = &long.imp().label;
         assert_eq!(label.ellipsize(), gtk::pango::EllipsizeMode::End);
         assert_eq!(label.max_width_chars(), 24);
         let (_, natural, _, _) = long.measure(gtk::Orientation::Horizontal, -1);
-        assert!(natural < 400, "a 40-character title stays a small chip ({natural}px)");
+        assert!(
+            natural < 400,
+            "a 40-character title stays a small chip ({natural}px)"
+        );
         // Fill is never drawn: the chip has no background class of its own.
         for class in ["suggested-action", "destructive-action", "accent", "card"] {
             assert!(!chip.has_css_class(class));
@@ -2059,13 +2542,31 @@ mod edge_cases {
     fn a_hat_strip_hides_when_empty_and_replaces_its_chips_each_time() {
         init();
         let strip = HatStrip::new();
-        assert!(!strip.is_visible() && strip.chips().is_empty(), "a room without hats looks unchanged");
+        assert!(
+            !strip.is_visible() && strip.chips().is_empty(),
+            "a room without hats looks unchanged"
+        );
         strip.set_hats(&[hat("Host", "a", Some(10.0)), hat("Scribe", "b", None)]);
         assert!(strip.is_visible());
-        assert_eq!(strip.chips().iter().map(HatChip::title).collect::<Vec<_>>(), ["Host", "Scribe"]);
+        assert_eq!(
+            strip.chips().iter().map(HatChip::title).collect::<Vec<_>>(),
+            ["Host", "Scribe"]
+        );
         strip.set_hats(&[hat("Only", "c", Some(200.0))]);
-        assert_eq!(strip.chips().len(), 1, "the old chips are gone, not added to");
-        let eight: Vec<_> = (0..8).map(|i| hat(&format!("H{i}"), &format!("u{i}"), Some(f64::from(i) * 40.0))).collect();
+        assert_eq!(
+            strip.chips().len(),
+            1,
+            "the old chips are gone, not added to"
+        );
+        let eight: Vec<_> = (0..8)
+            .map(|i| {
+                hat(
+                    &format!("H{i}"),
+                    &format!("u{i}"),
+                    Some(f64::from(i) * 40.0),
+                )
+            })
+            .collect();
         strip.set_hats(&eight);
         assert_eq!(strip.chips().len(), 8);
         strip.set_hats(&[]);
@@ -2079,13 +2580,27 @@ mod edge_cases {
     fn a_hat_strip_wraps_instead_of_widening_a_narrow_pane() {
         init();
         let strip = HatStrip::new();
-        let hats: Vec<_> = (0..6).map(|i| hat(&format!("A fairly long hat {i}"), &format!("u{i}"), Some(f64::from(i) * 50.0))).collect();
+        let hats: Vec<_> = (0..6)
+            .map(|i| {
+                hat(
+                    &format!("A fairly long hat {i}"),
+                    &format!("u{i}"),
+                    Some(f64::from(i) * 50.0),
+                )
+            })
+            .collect();
         strip.set_hats(&hats);
         let (min, _, _, _) = strip.measure(gtk::Orientation::Horizontal, -1);
-        assert!(min < 260, "the strip's minimum width must stay narrow so it can wrap ({min}px)");
+        assert!(
+            min < 260,
+            "the strip's minimum width must stay narrow so it can wrap ({min}px)"
+        );
         let (_, height_wide, _, _) = strip.measure(gtk::Orientation::Vertical, 1200);
         let (_, height_narrow, _, _) = strip.measure(gtk::Orientation::Vertical, 200);
-        assert!(height_narrow > height_wide, "narrow space means more lines ({height_wide} vs {height_narrow})");
+        assert!(
+            height_narrow > height_wide,
+            "narrow space means more lines ({height_wide} vs {height_narrow})"
+        );
     }
 
     // ---- the status circle (XEP-0319 and `show`) ----------------------------------------
@@ -2129,24 +2644,41 @@ mod edge_cases {
         init();
         let person = PresenceAvatar::new(&avatar());
         let dot = find(&person, "presence-dot").unwrap();
-        for presence in [Presence::Away, Presence::Busy, Presence::Unknown, Presence::Online, Presence::Unknown] {
+        for presence in [
+            Presence::Away,
+            Presence::Busy,
+            Presence::Unknown,
+            Presence::Online,
+            Presence::Unknown,
+        ] {
             person.set_presence(presence);
             assert!(dot.has_css_class(presence.class()), "{presence:?}");
             assert_eq!(dot.tooltip_text().as_deref(), Some(presence.meaning()));
-            let others = [Presence::Online, Presence::Away, Presence::Busy, Presence::Unknown]
-                .into_iter()
-                .filter(|other| *other != presence && dot.has_css_class(other.class()))
-                .count();
+            let others = [
+                Presence::Online,
+                Presence::Away,
+                Presence::Busy,
+                Presence::Unknown,
+            ]
+            .into_iter()
+            .filter(|other| *other != presence && dot.has_css_class(other.class()))
+            .count();
             assert_eq!(others, 0, "only one colour at a time");
         }
         assert_eq!(dot.tooltip_text().as_deref(), Some("Status unknown"));
         // Built grey from the start (a contact whose presence is not shared).
-        let refused: PresenceAvatar = glib::Object::builder().property("presence", Presence::Unknown).build();
+        let refused: PresenceAvatar = glib::Object::builder()
+            .property("presence", Presence::Unknown)
+            .build();
         refused.set_avatar(&avatar());
         // The property-built avatar still has its dot, and it is grey once set.
         refused.set_presence(Presence::Online);
         refused.set_presence(Presence::Unknown);
-        assert!(find(&refused, "presence-dot").unwrap().has_css_class("presence-unknown"));
+        assert!(
+            find(&refused, "presence-dot")
+                .unwrap()
+                .has_css_class("presence-unknown")
+        );
     }
 
     #[gtk::test]
@@ -2165,18 +2697,27 @@ mod edge_cases {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        assert!(errors.borrow().is_empty(), "style.css has errors: {:?}", errors.borrow());
+        assert!(
+            errors.borrow().is_empty(),
+            "style.css has errors: {:?}",
+            errors.borrow()
+        );
         let window = gtk::Window::new();
         let row = bx(false, 8);
-        let dots: Vec<_> = [Presence::Online, Presence::Away, Presence::Busy, Presence::Unknown]
-            .into_iter()
-            .map(|presence| {
-                let person = PresenceAvatar::new(&avatar());
-                person.set_presence(presence);
-                row.append(&person);
-                find(&person, "presence-dot").unwrap()
-            })
-            .collect();
+        let dots: Vec<_> = [
+            Presence::Online,
+            Presence::Away,
+            Presence::Busy,
+            Presence::Unknown,
+        ]
+        .into_iter()
+        .map(|presence| {
+            let person = PresenceAvatar::new(&avatar());
+            person.set_presence(presence);
+            row.append(&person);
+            find(&person, "presence-dot").unwrap()
+        })
+        .collect();
         window.set_child(Some(&row));
         window.present();
         let context = glib::MainContext::default();
@@ -2185,8 +2726,14 @@ mod edge_cases {
             context.iteration(false);
         }
         for dot in &dots {
-            assert!(dot.width() >= 12 && dot.height() >= 12, "{}x{}", dot.width(), dot.height());
-            assert_eq!(dot.width(), dot.height(), "a circle, not an oval");
+            let bounds = dot.compute_bounds(&row).unwrap();
+            assert!(
+                bounds.width() >= 12. && bounds.height() >= 12.,
+                "{}x{}",
+                bounds.width(),
+                bounds.height()
+            );
+            assert_eq!(bounds.width(), bounds.height(), "a circle, not an oval");
         }
         window.close();
     }

@@ -5,8 +5,29 @@ verified sign-in. Open **Conversation Security → OMEMO 2** to review contact
 and own-device fingerprints. Compare them through a trusted channel before
 approving. **Sending Encryption** affects outgoing messages only. Automatic
 checks OMEMO 2 first and then [Legacy OMEMO](LEGACY_OMEMO.md). Explicit OMEMO 2
-never falls back to plaintext. Incoming `urn:xmpp:omemo:2` and its fingerprints
+never falls back to plaintext. Automatic never falls back to plaintext in a
+conversation that has used encryption; choose Unencrypted to send in plain text.
+An unreviewed key stops the send. Incoming `urn:xmpp:omemo:2` and its fingerprints
 remain available under any sending choice.
+
+## Trust rules
+
+These rules cover trust and sending for OMEMO 2 and [Legacy OMEMO](LEGACY_OMEMO.md).
+
+- Blind trust accepts only the first key seen for a device. A changed key for a
+  known device always needs review.
+- After you approve any fingerprint of a contact by hand, that contact's new
+  devices also need review.
+- Turning blind trust off for a contact overrides any shared room's automatic
+  trust.
+- A key inside an incoming OMEMO 2 message is never trusted by itself. First-use
+  trust uses the key published on the sender's own account.
+- Automatic sending never falls back to plaintext in a conversation (one-to-one
+  or room) that has used encryption. Only Unencrypted, chosen explicitly, sends
+  plain text. An unreviewed key stops the send.
+- Link previews and automatic media downloads happen only for contacts, joined
+  rooms and your own messages. Encryption alone does not count.
+- Private messages sent through a room are ignored rather than shown in the room.
 
 ## Persistence
 
@@ -134,3 +155,6 @@ usable when an unrelated background metadata refresh fails; metadata failures do
 not revoke the local identity or ratchet. Explicit review and bootstrap/recovery
 can still discover keys. Tests cover a failed background refresh followed by a
 send with zero key IQs, in addition to stalled discovery and empty memory caches.
+For mixed device lists, expiry of the bundle cache only triggers bundle requests
+for devices without a usable pinned session. Forced recovery still refreshes all
+eligible devices.

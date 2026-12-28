@@ -172,12 +172,16 @@ impl Ui {
   send(room,"room@conference.example.invalid/Alice",true);assert_eq!(original.text(),"typing...");
   send(peer,"bob@example.invalid/laptop",true);send(peer,"bob@example.invalid/phone",false);assert_eq!(original.text(),"typing...");
   send(peer,"bob@example.invalid/laptop",false);assert_eq!(original.text(),"Online");
-  ui.select_chat(room);ui.state.borrow_mut().current_mut().subtitle="Joined".into();ui.update_chat_subtitle();assert_eq!(subtitle().text(),"typing...");
-  send(room,"room@conference.example.invalid/Bob",true);send(room,"room@conference.example.invalid/Alice",false);assert_eq!(subtitle().text(),"typing...");
+  ui.select_chat(room);ui.state.borrow_mut().current_mut().subtitle="Joined".into();ui.update_chat_subtitle();assert_eq!(subtitle().text(),"Alice is typing...","a group names who is typing");
+  send(room,"room@conference.example.invalid/Bob",true);assert_eq!(subtitle().text(),"Alice and Bob are typing...","and says it for several people, in the order they began");
+  send(room,"room@conference.example.invalid/Bob",true);assert_eq!(subtitle().text(),"Alice and Bob are typing...","a repeated composing names nobody twice");
+  send(room,"room@conference.example.invalid/Alice",false);assert_eq!(subtitle().text(),"Bob is typing...");
   send(room,"room@conference.example.invalid/Bob",false);assert_eq!(subtitle().text(),"Joined");
   send(room,"room@conference.example.invalid/Bob",true);
   ui.typing.borrow_mut().values_mut().for_each(|at|*at=Instant::now()-crate::chat_states::TIMEOUT-Duration::from_secs(1));
-  let deadline=Instant::now()+Duration::from_millis(1400);while Instant::now()<deadline{glib::MainContext::default().iteration(false);std::thread::sleep(Duration::from_millis(1));}assert_eq!(subtitle().text(),"Joined");
+  // The one-second sweep clears it. Wait for that, not for a fixed time: with software rendering a
+  // main-loop iteration can take over 100 ms, and a fixed window then misses the sweep.
+  let deadline=Instant::now()+Duration::from_secs(10);while subtitle().text()!="Joined"&&Instant::now()<deadline{glib::MainContext::default().iteration(false);std::thread::sleep(Duration::from_millis(1));}assert_eq!(subtitle().text(),"Joined");
   ui.backend_event(ui.generation.get(),"other@example.invalid",crate::protocol::BackendEvent::Typing{peer:room.into(),sender:"room@conference.example.invalid/Eve".into(),composing:true});assert_eq!(subtitle().text(),"Joined");
   ui.select_chat(peer);ui.state.borrow_mut().current_mut().subtitle="Online".into();send(peer,"bob@example.invalid/phone",true);
   // Hidden/unknown presence does not mean that the person stopped typing.
@@ -186,7 +190,7 @@ impl Ui {
   send(peer,"bob@example.invalid/phone",true);ui.backend_event(ui.generation.get(),owner,crate::protocol::BackendEvent::Status{online:false,error:false,text:"Disconnected".into()});assert_ne!(subtitle().text(),"typing...");
   eprintln!("Native typing headers: immediate mapped subtitle, direct/MUC aggregation, stop/expiry/status restoration, account isolation");ui.window.close();
  }
- #[test]#[ignore="requires private GTK display, xdotool and D-Bus"]
+ #[test]#[ignore="requires private KWin Wayland and D-Bus"]
  fn focused_history_arrivals_send_acknowledgement_and_typing_subtitle(){
   let app=adw::Application::builder().application_id("com.negzero.MonogramReadTest").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
   let ui=Ui::new(&app,true);let owner="alice@example.invalid";let peer="bob@example.invalid";
@@ -194,7 +198,7 @@ impl Ui {
   let mut state=State::live(owner,vec![]);state.active=state.chat_for(peer).id.clone();
   for n in 0..100 {state.current_mut().messages.push(Message{id:format!("r{n:03}"),wire_id:format!("w{n}"),markable_id:format!("w{n}"),sender:peer.into(),text:format!("History row {n}\nSecond line"),timestamp:format!("2026-11-14T10:{:02}:{:02}Z",n/60,n%60),..Default::default()});}
   ui.store.save(&state).unwrap();ui.activate_state(ui.store.load_windowed(owner));ui.select_chat(peer);ui.window.set_default_size(900,520);ui.window.present();pump();
-  let ids=std::process::Command::new("xdotool").args(["search","--name","^Monogram$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&id]).status().unwrap().success());pump();assert!(ui.window.is_active());
+  let ids=crate::native_input::command().args(["search","--name","^Monogram$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(crate::native_input::command().args(["windowfocus","--sync",&id]).status().unwrap().success());pump();assert!(ui.window.is_active());
   ui.scroll.vadjustment().set_value(0.);pump();assert!(!ui.at_message_end());assert!(ui.reading_current_chat());
   assert!(ui.receive_message(owner,peer.into(),Message{id:"fresh".into(),wire_id:"fresh-wire".into(),markable_id:"fresh-wire".into(),sender:peer.into(),text:"New while reading older history".into(),timestamp:"2026-11-14T12:00:00Z".into(),..Default::default()},false,None));pump();
   assert_eq!(ui.state.borrow().current().unread,0);assert_eq!(ui.store.unread_count(owner,peer),0);

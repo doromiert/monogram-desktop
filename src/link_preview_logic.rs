@@ -1,13 +1,16 @@
 //! Account-owned preview jobs; GTK keeps cached cards while optional I/O runs off-thread.
 use crate::{
+    link_preview_sources::{Action, Rules},
     link_previews::{self, Permit, Preview, Privacy},
-    model::Message,
+    link_metadata::LinkMetadata,
+    model::{Chat, Message},
     storage::Store,
     ui::Ui,
 };
 use gtk::glib;
 use rusqlite::params;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
@@ -32,6 +35,14 @@ struct Job {
     url: String,
     permit: Option<Permit>,
     db: PathBuf,
+    /// Metadata the sender attached, with the link it is for. `url` is then a per-message cache
+    /// key, so a stranger's card is never shown for the same link in another message.
+    embedded: Option<(String, LinkMetadata)>,
+    /// Enhanced preview was on when this job was made.
+    enhanced: bool,
+    /// Look the link up again even though the stored card has not expired: this job exists to
+    /// replace a card built without Enhanced preview.
+    force: bool,
 }
 #[derive(Default)]
 pub struct Jobs {
@@ -39,6 +50,9 @@ pub struct Jobs {
     permissions: (bool, bool),
     saving: bool,
     policy: Option<Privacy>,
+    /// Explicit video playback is independent of automatic embeds, but source/account
+    /// changes must revoke its requests as well.
+    media_policy: Option<Privacy>,
     epoch: u64,
     next: u64,
     clock: u64,
@@ -50,6 +64,14 @@ pub struct Jobs {
     history_idle: bool,
     history_active: Option<(u64, Permit)>,
     history_attempts: VecDeque<HistoryAttempt>,
+    /// Links whose card has already been looked up again for Enhanced preview this session.
+    upgrades: HashSet<(String, String)>,
+}
+/// How long sending waits for a link lookup before the message goes out without a preview.
+const SEND_LOOKUP: Duration = Duration::from_secs(8);
+thread_local! {
+    /// Contacts that did or did not say they accept XEP-0511 metadata, and when we asked.
+    static ACCEPTS_METADATA: RefCell<HashMap<String, (Instant, bool)>> = RefCell::new(HashMap::new());
 }
 const CACHE_LIMIT: usize = 256;
 const QUEUE_LIMIT: usize = 150;
@@ -192,6 +214,9 @@ impl Jobs {
         if let Some(policy) = self.policy.take() {
             policy.cancel();
         }
+        if let Some(policy) = self.media_policy.take() {
+            policy.cancel();
+        }
         SETTINGS_SERIAL.fetch_add(1, Ordering::AcqRel);
         self.cancel_history();
         self.history_attempts.clear();
@@ -199,8 +224,21 @@ impl Jobs {
         self.saving = false;
         self.owner.clear();
         self.cache.clear();
+        self.upgrades.clear();
         self.queue.clear();
         self.pending.retain(|_, id| self.active.contains(id));
+    }
+    /// Whether to look `url` up again for Enhanced preview, recording the attempt. An attempt is
+    /// made once per link and session whatever it achieves: if it fails, or the page does not
+    /// give an enhanced card, trying again on every re-render is an endless loop, since each
+    /// finished lookup re-renders the chat.
+    fn take_upgrade(&mut self, owner: &str, url: &str, wanted: UpgradeWanted<'_>) -> bool {
+        let key = (owner.to_owned(), url.to_owned());
+        let go = wanted.go(self.upgrades.contains(&key));
+        if go {
+            self.upgrades.insert(key);
+        }
+        go
     }
     fn initialise(&mut self, owner: &str, permissions: (bool, bool)) {
         if self.owner != owner {
@@ -208,6 +246,7 @@ impl Jobs {
             self.owner = owner.into();
             self.permissions = permissions;
             self.policy = Some(Privacy::new(owner, permissions.0, permissions.1));
+            self.media_policy = Some(Privacy::new(owner, true, true));
         }
     }
 }
@@ -270,7 +309,51 @@ fn effective_permissions(
         (previous.0 && wanted.0, previous.1 && wanted.1)
     }
 }
-fn executor() -> &'static tokio::runtime::Runtime {
+fn message_consent_key(owner: &str, peer: &str, id: &str, identity: &str, url: &str) -> String {
+    // JSON keeps separators in untrusted IDs/URLs from making two scopes collide.
+    format!(
+        "link-preview-consent:{owner}\n{}",
+        serde_json::to_string(&(peer, id, identity, url)).expect("string tuple")
+    )
+}
+fn message_identity(message: &Message) -> String {
+    serde_json::to_string(&(message.own, &message.sender, &message.author)).expect("message identity")
+}
+fn message_consent(store: &Store, owner: &str, peer: &str, id: &str, identity: &str, url: &str) -> Option<bool> {
+    match store.pref(&message_consent_key(owner, peer, id, identity, url), "").as_str() {
+        "allow" => Some(true),
+        "deny" => Some(false),
+        _ => None,
+    }
+}
+fn effective_source_action(action: Action, consent: Option<bool>) -> Action {
+    match (action, consent) {
+        (Action::Block, _) | (_, Some(false)) => Action::Block,
+        (Action::Ask, Some(true)) => Action::Allow,
+        (action, _) => action,
+    }
+}
+fn source_display_allowed(action: Action) -> bool {
+    action == Action::Allow
+}
+fn history_source_allowed(action: Action) -> bool {
+    // This asks the account's XMPP archive for missing context, never the website.
+    action != Action::Block
+}
+fn outgoing_source_allowed(rules: &Rules, url: &str) -> bool {
+    rules.action(url) == Action::Allow
+}
+/// Whether a chat may start network preview fetches without the user asking. Fetching a link
+/// reveals the user's IP and read time to the link host, so strangers never qualify; encryption
+/// is not trust because anyone can encrypt. Source rules also gate cached previews.
+fn automatic_preview_allowed(own: bool, chat: &Chat) -> bool {
+    own || chat.contact || chat.group && chat.room_joined
+}
+fn message_fetch_allowed(own: bool, chat: &Chat, source: Action, consent: Option<bool>) -> bool {
+    effective_source_action(source, consent) == Action::Allow
+        && (automatic_preview_allowed(own, chat) || consent == Some(true))
+}
+pub(crate) fn executor() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -281,11 +364,70 @@ fn executor() -> &'static tokio::runtime::Runtime {
             .expect("preview executor")
     })
 }
+/// Previews that make this device contact a website are off until the user turns them on.
+/// Sender metadata and cached cards need no request, but source and message consent still apply.
 fn permissions(store: &Store, owner: &str) -> (bool, bool) {
     (
-        store.pref(&format!("link-previews-enabled:{owner}"), "true") == "true",
+        store.pref(&format!("link-previews-enabled:{owner}"), "false") == "true",
         store.pref(&format!("link-previews-encrypted:{owner}"), "true") == "true",
     )
+}
+/// What decides whether a card built without Enhanced preview is looked up again.
+struct UpgradeWanted<'a> {
+    /// The message is newer than the moment Enhanced preview was turned on.
+    applies: bool,
+    /// The link is on X or Instagram, the only pages that look different.
+    platform_link: bool,
+    /// Looking up is allowed right now.
+    permitted: bool,
+    cached: Option<&'a Preview>,
+}
+impl UpgradeWanted<'_> {
+    fn go(&self, tried: bool) -> bool {
+        self.applies
+            && self.platform_link
+            && self.permitted
+            && !tried
+            && self.cached.is_some_and(|card| !card.enhanced)
+    }
+}
+/// Whether the stored card is good enough to show without looking the link up. A job made to
+/// replace it must not accept it, or the card never changes and the upgrade repeats forever.
+fn stored_card_is_enough(expires: i64, now: i64, force: bool) -> bool {
+    !force && expires > now
+}
+/// A failed forced lookup keeps the card the user already sees; it must not be saved over it as
+/// "no preview".
+/// A lookup that just finished must not leave the card expired in memory. `no-store` pages and
+/// refused GIF cards have no stored expiry (0), so every row rebuild would fetch them again, and the
+/// fetch's own rebuild would start the next one: a connection loop. Keep it for an hour instead.
+fn remembered_expiry(stored: i64, now: i64) -> i64 {
+    if stored > now { stored } else { now + 60 * 60 * 1000 }
+}
+fn keep_card_after_failed_lookup(force: bool, found: bool) -> bool {
+    force && !found
+}
+fn enhanced_key(owner: &str) -> String {
+    format!("link-previews-enhanced:{owner}")
+}
+/// When the user turned Enhanced preview on, or `None` while it is off. The stored value is that
+/// moment (RFC 3339) or `false`.
+fn enhanced_since(store: &Store, owner: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(&store.pref(&enhanced_key(owner), "false"))
+        .ok()
+        .map(|since| since.with_timezone(&chrono::Utc))
+}
+/// Enhanced preview: the real picture of X and Instagram posts instead of a thumbnail. A separate
+/// choice that is off even when link previews are on, and only takes effect while they are.
+pub(crate) fn enhanced_enabled(store: &Store, owner: &str) -> bool {
+    enhanced_since(store, owner).is_some()
+}
+/// Enhanced preview reaches only messages dated after it was turned on. Turning it on never
+/// reaches back to look up links in messages that were already there.
+fn enhanced_applies(store: &Store, owner: &str, timestamp: &str) -> bool {
+    enhanced_since(store, owner).is_some_and(|since| {
+        chrono::DateTime::parse_from_rfc3339(timestamp).is_ok_and(|sent| sent >= since)
+    })
 }
 fn open_store(path: &Path, write: bool) -> rusqlite::Result<Store> {
     let flags = if write {
@@ -304,6 +446,20 @@ fn open_store(path: &Path, write: bool) -> rusqlite::Result<Store> {
     Ok(Store { db })
 }
 async fn load(job: &Job) -> Option<Entry> {
+    if let Some((_, metadata)) = &job.embedded {
+        let (owner, key, metadata) = (job.owner.clone(), job.url.clone(), metadata.clone());
+        let preview = tokio::task::spawn_blocking(move || {
+            link_previews::embedded_preview(&owner, &key, &metadata, &gtk::gio::Cancellable::new()).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        return Some(Entry {
+            preview: Some(preview),
+            expires: i64::MAX,
+            used: 0,
+        });
+    }
     let (owner, url, db) = (job.owner.clone(), job.url.clone(), job.db.clone());
     let mut cached = tokio::task::spawn_blocking(move || {
         let store = open_store(&db, false).ok()?;
@@ -316,7 +472,7 @@ async fn load(job: &Job) -> Option<Entry> {
     .await
     .ok()
     .flatten()?;
-    if cached.expires > link_previews::now_ms() {
+    if stored_card_is_enough(cached.expires, link_previews::now_ms(), job.force) {
         return Some(cached);
     }
     let Some(permit) = &job.permit else {
@@ -325,9 +481,12 @@ async fn load(job: &Job) -> Option<Entry> {
     if !permit.allowed() {
         return None;
     }
-    let fetched = link_previews::fetch(&job.url, permit).await.ok();
+    let fetched = link_previews::fetch(&job.url, permit, job.enhanced).await.ok();
     if !permit.allowed() {
         return None;
+    }
+    if keep_card_after_failed_lookup(job.force, fetched.is_some()) {
+        return Some(cached);
     }
     let (owner, url, permit, db) = (
         job.owner.clone(),
@@ -359,7 +518,7 @@ async fn load(job: &Job) -> Option<Entry> {
     .flatten();
     if let Some((preview, expires)) = result {
         cached.preview = preview.or(cached.preview);
-        cached.expires = expires;
+        cached.expires = remembered_expiry(expires, link_previews::now_ms());
     } else {
         // A cache failure must not cause a request storm while the chat stays open.
         cached.expires = link_previews::now_ms() + 60 * 60 * 1000;
@@ -367,6 +526,79 @@ async fn load(job: &Job) -> Option<Entry> {
     Some(cached)
 }
 impl Ui {
+    pub(crate) fn link_preview_media_permit(&self) -> Option<Permit> {
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty() {
+            return None;
+        }
+        let permissions = self.link_preview_permissions();
+        let rules = Rules::load(&self.store, &owner);
+        let mut jobs = self.link_preview_jobs.borrow_mut();
+        jobs.initialise(&owner, permissions);
+        jobs.media_policy.as_ref()?.ticket(false)
+            .map(|permit| permit.with_sources(rules, None))
+    }
+
+    pub(crate) fn link_preview_source_action(&self, message: &Message) -> Action {
+        let Some(url) = link_previews::candidate(message) else {
+            return Action::Block;
+        };
+        let state = self.state.borrow();
+        if state.account.is_empty() {
+            return Action::Block;
+        }
+        let consent = message_consent(
+            &self.store, &state.account, &state.current().jid, &message.id,
+            &message_identity(message), &url,
+        );
+        effective_source_action(Rules::load(&self.store, &state.account).action(&url), consent)
+    }
+    pub(crate) fn set_link_preview_message_consent(
+        self: &Rc<Self>, message: &Message, allow: bool,
+    ) -> Result<(), String> {
+        let url = link_previews::candidate(message).ok_or("This message has no preview link")?;
+        let (owner, peer) = {
+            let state = self.state.borrow();
+            // A callback from a row that was replaced or edited must not authorize its replacement.
+            if !state.current().messages.iter().any(|row| {
+                row.id == message.id && message_identity(row) == message_identity(message)
+                    && link_previews::candidate(row).as_deref() == Some(url.as_str())
+            }) {
+                return Err("This message changed".into());
+            }
+            (state.account.clone(), state.current().jid.clone())
+        };
+        if owner.is_empty() || self.link_preview_jobs.borrow().saving {
+            return Err("Link preview settings are unavailable".into());
+        }
+        self.store.set_pref(
+            &message_consent_key(&owner, &peer, &message.id, &message_identity(message), &url),
+            if allow { "allow" } else { "deny" },
+        ).map_err(|_| "Link preview consent could not be saved")?;
+        self.reset_link_preview_sources();
+        Ok(())
+    }
+    pub(crate) fn set_link_preview_sources(self: &Rc<Self>, rules: Rules) -> Result<(), String> {
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty() || self.link_preview_jobs.borrow().saving {
+            return Err("Link preview settings are unavailable".into());
+        }
+        let result = rules.save(&self.store, &owner);
+        // Even a failed save must not leave work/display state carrying old permits.
+        self.reset_link_preview_sources();
+        result
+    }
+    fn reset_link_preview_sources(self: &Rc<Self>) {
+        let owner = self.state.borrow().account.clone();
+        let permissions = self.link_preview_permissions();
+        {
+            let mut jobs = self.link_preview_jobs.borrow_mut();
+            jobs.cancel();
+            jobs.initialise(&owner, permissions);
+        }
+        self.invalidate_link_preview_rows();
+        self.prepare_link_previews();
+    }
     pub fn link_preview_permissions(&self) -> (bool, bool) {
         let owner = self.state.borrow().account.clone();
         let jobs = self.link_preview_jobs.borrow();
@@ -417,13 +649,17 @@ impl Ui {
         async move {
             let (previous, epoch, serial, db) = prepared?;
             let account = owner.clone();
-            let result = gtk::gio::spawn_blocking(move || -> Result<(), String> {
-                let store = open_store(&db, true)
-                    .map_err(|_| "Link preview settings could not be saved")?;
-                save_permissions(&store, &account, enabled, encrypted, serial)
-            })
+            let result = match Store::retry_blocking(std::sync::Arc::new(
+                move || -> rusqlite::Result<Result<(), String>> {
+                    let store = open_store(&db, true)?;
+                    Ok(save_permissions(&store, &account, enabled, encrypted, serial))
+                },
+            ))
             .await
-            .unwrap_or_else(|_| Err("Link preview settings could not be saved".into()));
+            {
+                Ok(result) => result,
+                Err(_) => Err("Link preview settings could not be saved".into()),
+            };
             let Some(ui) = weak
                 .upgrade()
                 .filter(|ui| ui.state.borrow().account == owner)
@@ -457,11 +693,37 @@ impl Ui {
             return None;
         }
         let permissions = self.link_preview_permissions();
+        if !source_display_allowed(self.link_preview_source_action(message)) {
+            return None;
+        }
+        let rules = Rules::load(&self.store, &owner);
+        let approved_url = (rules.action(&url) == Action::Ask).then_some(url.as_str());
         let visible = self
             .bubbles
             .borrow()
             .get(&message.id)
             .is_some_and(|widget| self.in_chat_viewport(widget));
+        if let Some(metadata) = message.link_metadata.as_ref().filter(|metadata| metadata.url == url) {
+            return self.embedded_link_preview(&owner, message, &url, metadata, permissions, visible);
+        }
+        // New messages only: see `enhanced_applies`. A platform link whose card was built before
+        // the switch is looked up again only for such a message.
+        let applies = permissions.0 && enhanced_applies(&self.store, &owner, &message.timestamp);
+        let platform_link = link_previews::safe_url(&url)
+            .ok()
+            .and_then(|link| link.host_str().map(crate::platform_media::platform_page))
+            .unwrap_or(false);
+        // Note-to-self counts as the user's own chat. Computed before borrowing the jobs.
+        let network_allowed = {
+            let state = self.state.borrow();
+            let chat = state.current();
+            let consent = message_consent(
+                &self.store, &owner, &chat.jid, &message.id, &message_identity(message), &url,
+            );
+            message_fetch_allowed(
+                message.own || chat.jid == owner, chat, rules.action(&url), consent,
+            )
+        };
         let cached = {
             let mut jobs = self.link_preview_jobs.borrow_mut();
             jobs.initialise(&owner, permissions);
@@ -470,20 +732,33 @@ impl Ui {
             let acknowledged = !message.own
                 || matches!(message.delivery.as_str(), "sent" | "delivered" | "read")
                 || (message.delivery == "stored" && self.state.borrow().current().jid == owner);
-            let permit = acknowledged
+            let permit = (acknowledged && network_allowed)
                 .then(|| {
                     jobs.policy
                         .as_ref()
                         .and_then(|policy| policy.ticket(message.encrypted))
                 })
-                .flatten();
+                .flatten()
+                .map(|permit| permit.with_sources(rules.clone(), approved_url));
+            let upgrade = jobs.take_upgrade(
+                &owner,
+                &url,
+                UpgradeWanted {
+                    applies,
+                    platform_link,
+                    permitted: permit.is_some(),
+                    cached: preview.as_ref(),
+                },
+            );
             let refresh = entry.is_none()
+                || upgrade
                 || permit.is_some()
                     && entry
                         .as_ref()
                         .is_some_and(|entry| entry.expires <= link_previews::now_ms());
             if refresh && let Some(db) = self.store.db.path().filter(|path| !path.is_empty()) {
                 jobs.next = jobs.next.wrapping_add(1);
+                let enhanced = applies;
                 let job = Job {
                     id: jobs.next,
                     epoch: jobs.epoch,
@@ -492,6 +767,9 @@ impl Ui {
                     db: PathBuf::from(db),
                     // Show a persisted stale card before starting optional network refresh.
                     permit: if entry.is_none() { None } else { permit },
+                    embedded: None,
+                    enhanced,
+                    force: upgrade,
                 };
                 jobs.enqueue(job, visible);
             }
@@ -499,6 +777,176 @@ impl Ui {
         };
         self.pump_link_previews();
         cached
+    }
+    /// Saves the Enhanced preview choice, stamped with the moment it was turned on. Nothing that
+    /// is already in a conversation is looked up again.
+    pub(crate) fn set_enhanced_previews(self: &Rc<Self>, enabled: bool) -> bool {
+        let owner = self.state.borrow().account.clone();
+        !owner.is_empty()
+            && self
+                .store
+                .set_pref(&enhanced_key(&owner), &if enabled { crate::model::now() } else { "false".into() })
+                .is_ok()
+    }
+    /// Whether `peer` says it accepts XEP-0511 metadata inside encrypted messages. Any failure
+    /// counts as no: a client that does not know the element may reject the whole message.
+    async fn peer_accepts_link_metadata(self: &Rc<Self>, peer: &str) -> bool {
+        const DISCO: &str = "http://jabber.org/protocol/disco#info";
+        let known = ACCEPTS_METADATA.with(|known| {
+            known
+                .borrow()
+                .get(peer)
+                .filter(|(asked, yes)| asked.elapsed() < Duration::from_secs(if *yes { 600 } else { 120 }))
+                .map(|(_, yes)| *yes)
+        });
+        if let Some(known) = known {
+            return known;
+        }
+        let Some(iq) = self
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| crate::iq::Client::new(session.tx.clone()))
+        else {
+            return false;
+        };
+        let query = tokio_xmpp::minidom::Element::builder("query", DISCO).build();
+        let reply = glib::future_with_timeout(
+            Duration::from_secs(4),
+            iq.request_on_main_loop(peer, crate::iq::Kind::Get, query),
+        )
+        .await;
+        let yes = matches!(&reply, Ok(Ok(Some(result)))
+            if result.is("query", DISCO)
+                && result.children().any(|feature| {
+                    feature.is("feature", DISCO) && feature.attr("var") == Some(crate::link_metadata::FEATURE)
+                }));
+        ACCEPTS_METADATA.with(|known| {
+            let mut known = known.borrow_mut();
+            if known.len() >= 256 {
+                known.clear();
+            }
+            known.insert(peer.into(), (Instant::now(), yes));
+        });
+        yes
+    }
+    /// What to attach to an outgoing message: this device looks up the first link and the
+    /// recipient only displays the result. Nothing is looked up unless previews are on, and
+    /// encrypted messages carry it only to a contact who said they accept it. Legacy OMEMO
+    /// protects just the body and encrypted rooms have no per-member check, so neither carries it.
+    pub(crate) async fn link_metadata_for_send(
+        self: &Rc<Self>,
+        peer: &str,
+        message: &Message,
+        mode: crate::encryption_policy::Mode,
+    ) -> Option<LinkMetadata> {
+        use crate::encryption_policy::Mode;
+        if mode == Mode::Legacy {
+            return None;
+        }
+        let url = link_previews::candidate(message)?;
+        let (enabled, encrypted) = self.link_preview_permissions();
+        if !enabled || mode.encrypted() && !encrypted {
+            return None;
+        }
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty()
+            || !outgoing_source_allowed(&Rules::load(&self.store, &owner), &url)
+            || message_consent(&self.store, &owner, peer, &message.id, &message_identity(message), &url) == Some(false)
+        {
+            return None;
+        }
+        if let Some(metadata) = message.link_metadata.as_ref().filter(|metadata| metadata.url == url) {
+            return Some(metadata.clone());
+        }
+        if mode.encrypted() {
+            let group = self
+                .state
+                .borrow()
+                .chats
+                .iter()
+                .find(|chat| chat.jid == peer)
+                .is_none_or(|chat| chat.group);
+            if group || !self.peer_accepts_link_metadata(peer).await {
+                return None;
+            }
+        }
+        if self.state.borrow().account != owner {
+            return None;
+        }
+        let rules = Rules::load(&self.store, &owner);
+        if !outgoing_source_allowed(&rules, &url)
+            || message_consent(&self.store, &owner, peer, &message.id, &message_identity(message), &url) == Some(false)
+        {
+            return None;
+        }
+        let permit = {
+            let mut jobs = self.link_preview_jobs.borrow_mut();
+            jobs.initialise(&owner, (enabled, encrypted));
+            jobs.policy.as_ref().and_then(|policy| policy.ticket(mode.encrypted()))
+        }?.with_sources(rules, None);
+        let work_permit = permit.clone();
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        executor().spawn(async move {
+            let result = async {
+                let preview = tokio::time::timeout(SEND_LOOKUP, link_previews::fetch(&url, &work_permit, false))
+                    .await
+                    .ok()?
+                    .ok()?;
+                tokio::task::spawn_blocking(move || {
+                    crate::link_metadata::from_preview(&url, &preview, &gtk::gio::Cancellable::new())
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            .await;
+            let _ = reply.send(result);
+        });
+        let metadata = receive.await.ok().flatten();
+        if !permit.allowed() || self.state.borrow().account != owner {
+            return None;
+        }
+        metadata
+    }
+    /// The card for metadata that came with the message. The caller applies preview/source
+    /// settings first. Never fetches anything or reuses another message's card.
+    fn embedded_link_preview(
+        self: &Rc<Self>,
+        owner: &str,
+        message: &Message,
+        url: &str,
+        metadata: &LinkMetadata,
+        permissions: (bool, bool),
+        visible: bool,
+    ) -> Option<Preview> {
+        let key = format!("embedded\n{}\n{url}", message.id);
+        let preview = {
+            let mut jobs = self.link_preview_jobs.borrow_mut();
+            jobs.initialise(owner, permissions);
+            let entry = jobs.cached(&key);
+            let preview = entry.as_ref().and_then(|entry| entry.preview.clone());
+            if entry.is_none()
+                && let Some(db) = self.store.db.path().filter(|path| !path.is_empty())
+            {
+                jobs.next = jobs.next.wrapping_add(1);
+                let job = Job {
+                    id: jobs.next,
+                    epoch: jobs.epoch,
+                    owner: owner.into(),
+                    url: key,
+                    db: PathBuf::from(db),
+                    permit: None,
+                    embedded: Some((url.into(), metadata.clone())),
+                    enhanced: false,
+                    force: false,
+                };
+                jobs.enqueue(job, visible);
+            }
+            preview
+        };
+        self.pump_link_previews();
+        preview
     }
     fn pump_link_previews(self: &Rc<Self>) {
         loop {
@@ -548,7 +996,7 @@ impl Ui {
                     current
                 };
                 if ui.state.borrow().account == job.owner {
-                    ui.refresh_link_preview_rows(&job.url);
+                    ui.refresh_link_preview_rows(job.embedded.as_ref().map_or(&job.url, |(url, _)| url));
                     if !current {
                         ui.prepare_loaded_link_previews();
                     }
@@ -611,9 +1059,10 @@ impl Ui {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             let (account, address) = (owner.clone(), peer.clone());
-            let messages = gtk::gio::spawn_blocking(move || {
-                open_store(&db, false).map(|store| store.history(&account, &address, None, 150))
-            })
+            let messages = Store::retry_blocking(std::sync::Arc::new(move || {
+                let store = open_store(&db, false)?;
+                store.try_history(&account, &address, None, 150)
+            }))
             .await;
             let Some(ui) = weak.upgrade().filter(|ui| {
                 let state = ui.state.borrow();
@@ -621,7 +1070,7 @@ impl Ui {
             }) else {
                 return;
             };
-            if let Ok(Ok(messages)) = messages {
+            if let Ok(messages) = messages {
                 for message in messages {
                     ui.request_preview_history(&message, true);
                     ui.link_preview_for_message(&message);
@@ -645,6 +1094,9 @@ impl Ui {
         let mut probe = message.clone();
         probe.preview_spoilers = Some(crate::spoilers::Context::clear());
         if link_previews::candidate(&probe).is_none() {
+            return;
+        }
+        if !history_source_allowed(self.link_preview_source_action(&probe)) {
             return;
         }
         let Ok(time) = chrono::DateTime::parse_from_rfc3339(&message.timestamp)
@@ -866,6 +1318,254 @@ impl Ui {
 mod tests {
     use super::*;
     #[test]
+    fn unknown_sources_can_recover_spoiler_context_without_authorizing_http() {
+        let message = Message {
+            id: "historical-link".into(),
+            text: "https://unknown.example/post".into(),
+            kind: "text".into(),
+            preview_spoilers: None,
+            ..Message::default()
+        };
+        assert!(link_previews::candidate(&message).is_none());
+        let mut probe = message;
+        probe.preview_spoilers = Some(crate::spoilers::Context::clear());
+        let url = link_previews::candidate(&probe).unwrap();
+        let rules = Rules::default();
+        assert!(history_source_allowed(rules.action(&url)), "server metadata recovery must not require permission to contact the website");
+        assert!(!history_source_allowed(Action::Block));
+        let policy = Privacy::new("owner@example.org", true, true);
+        let permit = policy.ticket(false).unwrap().with_sources(rules, None);
+        assert!(permit.check_url(&link_previews::safe_url(&url).unwrap()).is_err());
+    }
+    #[test]
+    fn consent_is_bound_to_account_peer_message_and_candidate_url() {
+        let store = Store::open(true).unwrap();
+        let key = message_consent_key("a", "peer", "m1", "sender", "https://example.org/a");
+        store.set_pref(&key, "allow").unwrap();
+        assert_eq!(message_consent(&store, "a", "peer", "m1", "sender", "https://example.org/a"), Some(true));
+        for (owner, peer, id, sender, url) in [
+            ("b", "peer", "m1", "sender", "https://example.org/a"),
+            ("a", "other", "m1", "sender", "https://example.org/a"),
+            ("a", "peer", "m2", "sender", "https://example.org/a"),
+            ("a", "peer", "m1", "other", "https://example.org/a"),
+            ("a", "peer", "m1", "sender", "https://example.org/edited"),
+        ] {
+            assert_eq!(message_consent(&store, owner, peer, id, sender, url), None);
+        }
+        assert_ne!(message_consent_key("a", "b:c", "m", "s", "u"), message_consent_key("a", "b", "c:m", "s", "u"));
+        assert!(key.starts_with("link-preview-consent:a\n"));
+        let incoming = Message { sender: "sender".into(), ..Message::default() };
+        let outgoing = Message { own: true, ..incoming.clone() };
+        assert_ne!(message_identity(&incoming), message_identity(&outgoing));
+    }
+
+    #[test]
+    fn source_decision_never_lets_consent_override_block_or_denial() {
+        use crate::link_preview_sources::Action;
+        assert_eq!(effective_source_action(Action::Ask, None), Action::Ask);
+        assert_eq!(effective_source_action(Action::Ask, Some(true)), Action::Allow);
+        assert_eq!(effective_source_action(Action::Block, Some(true)), Action::Block);
+        assert_eq!(effective_source_action(Action::Ask, Some(false)), Action::Block);
+        assert_eq!(effective_source_action(Action::Allow, Some(false)), Action::Block);
+    }
+
+    #[test]
+    fn source_display_is_independent_of_network_permissions() {
+        for (permissions, encrypted, may_fetch) in [
+            ((false, false), false, false),
+            ((false, true), true, false),
+            ((true, false), true, false),
+            ((true, true), true, true),
+        ] {
+            let policy = Privacy::new("owner@example.org", permissions.0, permissions.1);
+            assert!(source_display_allowed(Action::Allow), "local allowed cards need no network permission");
+            assert!(!source_display_allowed(Action::Ask));
+            assert!(!source_display_allowed(Action::Block));
+            assert_eq!(policy.ticket(encrypted).is_some(), may_fetch);
+        }
+    }
+
+    #[test]
+    fn explicit_message_consent_allows_manual_stranger_fetch_only() {
+        let stranger = Chat::default();
+        assert!(!message_fetch_allowed(false, &stranger, Action::Ask, None));
+        assert!(!message_fetch_allowed(false, &stranger, Action::Ask, Some(false)));
+        assert!(!message_fetch_allowed(false, &stranger, Action::Allow, None));
+        assert!(message_fetch_allowed(false, &stranger, Action::Ask, Some(true)));
+        assert!(!message_fetch_allowed(false, &stranger, Action::Block, Some(true)));
+        assert!(!automatic_preview_allowed(false, &stranger), "manual consent does not change automatic trust");
+        let contact = Chat { contact: true, ..Chat::default() };
+        assert!(message_fetch_allowed(false, &contact, Action::Allow, None));
+        assert!(!message_fetch_allowed(false, &contact, Action::Ask, None));
+        assert!(!message_fetch_allowed(false, &contact, Action::Allow, Some(false)));
+    }
+
+    #[test]
+    fn a_denial_survives_reload_and_unknown_outgoing_sources_are_not_eligible() {
+        use crate::link_preview_sources::{Action, Rules};
+        let store = Store::open(true).unwrap();
+        store.set_pref(&message_consent_key("a", "peer", "m", "sender", "https://example.org/a"), "deny").unwrap();
+        let consent = message_consent(&store, "a", "peer", "m", "sender", "https://example.org/a");
+        assert_eq!(effective_source_action(Action::Ask, consent), Action::Block);
+        assert_eq!(
+            effective_source_action(Action::Ask, message_consent(&store, "a", "peer", "other", "sender", "https://example.org/a")),
+            Action::Ask,
+            "denying one row does not deny another row with the same URL",
+        );
+        store.set_pref(&message_consent_key("a", "peer", "m", "sender", "https://example.org/a"), "allow").unwrap();
+        assert_eq!(
+            effective_source_action(Action::Ask, message_consent(&store, "a", "peer", "other", "sender", "https://example.org/a")),
+            Action::Ask,
+            "a cached card approved for one row remains gated in an unapproved row",
+        );
+        assert!(!outgoing_source_allowed(&Rules::default(), "https://unlisted-preview-source.invalid/a"));
+        assert!(outgoing_source_allowed(&Rules::default(), "https://github.com/example/project"));
+    }
+
+    #[test]
+    fn a_new_account_starts_with_website_previews_off() {
+        let store = Store::open(true).unwrap();
+        let owner = "newcomer@example.invalid";
+        assert!(!permissions(&store, owner).0, "nothing contacts a website until the user opts in");
+        store.migrate_chat_defaults(owner).unwrap();
+        assert!(!permissions(&store, owner).0, "the one-time defaults upgrade leaves it off");
+        // A choice already made stays as it is.
+        store.set_pref(&format!("link-previews-enabled:{owner}"), "true").unwrap();
+        store.migrate_chat_defaults(owner).unwrap();
+        assert!(permissions(&store, owner).0);
+    }
+    #[test]
+    fn enhanced_preview_stays_off_when_link_previews_are_turned_on() {
+        let store = Store::open(true).unwrap();
+        let owner = "newcomer@example.invalid";
+        store.set_pref(&format!("link-previews-enabled:{owner}"), "true").unwrap();
+        store.migrate_chat_defaults(owner).unwrap();
+        assert!(permissions(&store, owner).0);
+        assert!(!enhanced_enabled(&store, owner), "a separate choice, off by default");
+        store.set_pref(&enhanced_key(owner), &crate::model::now()).unwrap();
+        assert!(enhanced_enabled(&store, owner));
+    }
+    fn card(enhanced: bool) -> Preview {
+        Preview {
+            url: "https://x.com/a/status/1".into(),
+            display_url: "x.com".into(),
+            site_name: "X".into(),
+            title: "Post".into(),
+            description: String::new(),
+            kind: link_previews::Kind::Article,
+            thumbnail: None,
+            media: None,
+            enhanced,
+            direct_image: false,
+            cache: link_previews::Cache::Default,
+        }
+    }
+    fn wanting(cached: Option<&Preview>) -> UpgradeWanted<'_> {
+        UpgradeWanted { applies: true, platform_link: true, permitted: true, cached }
+    }
+
+    /// The chat used to move faster and faster: a lookup that changed nothing re-rendered the
+    /// chat, the render asked for the same lookup again, and so on. Whatever the lookup achieves,
+    /// including nothing, it is asked for once.
+    #[test]
+    fn a_lookup_that_changes_nothing_is_not_asked_for_again_and_again() {
+        let mut jobs = Jobs::default();
+        let stuck = card(false);
+        let mut asked = 0;
+        for _ in 0..50 {
+            // Each pass is a re-render after the previous lookup finished, with the same card.
+            if jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))) {
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, 1, "one lookup, however many times the chat is rendered");
+    }
+
+    #[test]
+    fn each_link_gets_its_own_single_lookup_and_a_fresh_start_after_a_reset() {
+        let mut jobs = Jobs::default();
+        let stuck = card(false);
+        assert!(jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))));
+        assert!(jobs.take_upgrade("me@example.org", "https://x.com/b/status/2", wanting(Some(&stuck))));
+        assert!(jobs.take_upgrade("other@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))));
+        assert!(!jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))));
+        jobs.cancel();
+        assert!(
+            jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))),
+            "turning the setting off and on again may try once more"
+        );
+    }
+
+    #[test]
+    fn nothing_is_looked_up_again_unless_every_condition_holds() {
+        let plain = card(false);
+        let done = card(true);
+        let mut jobs = Jobs::default();
+        let url = "https://x.com/a/status/1";
+        let ask = |jobs: &mut Jobs, wanted: UpgradeWanted<'_>| jobs.take_upgrade("me@example.org", url, wanted);
+        assert!(!ask(&mut jobs, UpgradeWanted { applies: false, ..wanting(Some(&plain)) }), "an older message");
+        assert!(!ask(&mut jobs, UpgradeWanted { platform_link: false, ..wanting(Some(&plain)) }), "another site");
+        assert!(!ask(&mut jobs, UpgradeWanted { permitted: false, ..wanting(Some(&plain)) }), "no permission");
+        assert!(!ask(&mut jobs, wanting(None)), "no card yet: the ordinary lookup handles that");
+        assert!(!ask(&mut jobs, wanting(Some(&done))), "already enhanced");
+        assert!(jobs.upgrades.is_empty(), "refusals leave no mark, so a later real chance still works");
+        assert!(ask(&mut jobs, wanting(Some(&plain))));
+    }
+
+    #[test]
+    fn a_job_made_to_replace_a_card_does_not_accept_the_card_it_replaces() {
+        let (now, later) = (1_000, 5_000);
+        assert!(stored_card_is_enough(later, now, false), "an ordinary job keeps a fresh card");
+        assert!(!stored_card_is_enough(now, later, false), "an expired card is looked up again");
+        assert!(!stored_card_is_enough(later, now, true), "a forced job looks up even a fresh card");
+    }
+
+    #[test]
+    fn a_finished_lookup_is_never_left_expired() {
+        assert_eq!(remembered_expiry(0, 1_000), 1_000 + 3_600_000);
+        assert_eq!(remembered_expiry(1_000, 1_000), 1_000 + 3_600_000);
+        assert_eq!(remembered_expiry(9_000_000, 1_000), 9_000_000);
+    }
+    #[test]
+    fn a_failed_forced_lookup_keeps_the_card_that_is_shown() {
+        assert!(keep_card_after_failed_lookup(true, false));
+        assert!(!keep_card_after_failed_lookup(true, true), "a found card is saved");
+        assert!(!keep_card_after_failed_lookup(false, false), "an ordinary failure is remembered as before");
+    }
+
+    #[test]
+    fn enhanced_preview_reaches_only_messages_from_after_it_was_turned_on() {
+        let store = Store::open(true).unwrap();
+        let owner = "newcomer@example.invalid";
+        let at = |text: &str| text.to_owned();
+        assert!(!enhanced_applies(&store, owner, &at("2030-01-01T00:00:00+00:00")), "off: nothing");
+        store.set_pref(&enhanced_key(owner), "2026-12-07T12:00:00.000000+00:00").unwrap();
+        assert!(!enhanced_applies(&store, owner, &at("2026-12-07T11:59:59.999999+00:00")), "an older message");
+        assert!(!enhanced_applies(&store, owner, &at("2026-01-01T00:00:00+00:00")), "history loaded later");
+        assert!(enhanced_applies(&store, owner, &at("2026-12-07T12:00:00.000000+00:00")));
+        assert!(enhanced_applies(&store, owner, &at("2026-12-07T15:30:00+03:00")), "other time zones compare by instant");
+        assert!(!enhanced_applies(&store, owner, &at("not a time")));
+        store.set_pref(&enhanced_key(owner), "true").unwrap();
+        assert!(!enhanced_enabled(&store, owner), "an old yes/no value is off, not 'everything'");
+        store.set_pref(&enhanced_key(owner), "false").unwrap();
+        assert!(!enhanced_applies(&store, owner, &at("2030-01-01T00:00:00+00:00")), "off again");
+    }
+    #[test]
+    fn automatic_preview_requires_own_contact_or_joined_room() {
+        let mut chat = Chat::default();
+        assert!(!automatic_preview_allowed(false, &chat), "stranger");
+        chat.contact = true;
+        assert!(automatic_preview_allowed(false, &chat), "contact");
+        chat.contact = false;
+        chat.group = true;
+        assert!(!automatic_preview_allowed(false, &chat), "unjoined room");
+        chat.room_joined = true;
+        assert!(automatic_preview_allowed(false, &chat), "joined room");
+        chat.group = false;
+        chat.room_joined = false;
+        assert!(automatic_preview_allowed(true, &chat), "own");
+    }
+    #[test]
     fn bounded_cache_queue_recovery_and_atomic_settings() {
         let owner = "controller@example.invalid";
         {
@@ -891,6 +1591,9 @@ mod tests {
                 url,
                 permit: Some(Privacy::new(owner, true, true).ticket(false).unwrap()),
                 db: PathBuf::from("/unused-fixture.sqlite"),
+                embedded: None,
+                enhanced: false,
+                force: false,
             };
             let queued = (0..200)
                 .map(|i| job(i, format!("queued-{i}")))
@@ -909,6 +1612,9 @@ mod tests {
                     url: "visible".into(),
                     permit: None,
                     db: PathBuf::new(),
+                    embedded: None,
+                    enhanced: false,
+                    force: false,
                 },
                 true,
             );

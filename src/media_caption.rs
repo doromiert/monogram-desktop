@@ -428,7 +428,7 @@ mod tests {
         let mut messages = pair();
         messages[0].upload = Some(crate::model::UploadDraft {
             uri: "file:///private/photo.jpg".into(), name: "photo.jpg".into(),
-            error: None, sticker: false, local_sticker: None,
+            error: None, sticker: false, voice: false, local_sticker: None,
         });
         messages[0].attachment = None;
         messages[0].delivery = "sending".into();

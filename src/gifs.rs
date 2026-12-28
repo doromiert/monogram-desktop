@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Account-private GIF library and opt-in direct GIPHY, matching mobile MonogramGiphy.
 //! Only provider credentials enter Secret Service; no request URL or key is logged.
-use crate::{downloads, file_share::Attachment};
+use crate::{
+    downloads,
+    file_share::Attachment,
+    gif_providers::{self as providers, Provider},
+};
 use gtk::{gio, prelude::*};
 use openssl::hash::{Hasher, MessageDigest};
 use reqwest::{Url, header};
@@ -24,7 +28,11 @@ use zeroize::Zeroizing;
 const JSON_LIMIT: usize = 4 * 1024 * 1024;
 const PREVIEW_LIMIT: u64 = 10 * 1024 * 1024;
 const CACHE_SECONDS: i64 = 300;
-const SERVICE: &str = "giphy";
+/// An expired page stays usable as an offline/rate-limit fallback for this long.
+const STALE_SECONDS: i64 = 24 * 60 * 60;
+const CACHE_PAGES: i64 = 64;
+/// Only this many GIFs are kept as recents; the oldest drop out first.
+pub const RECENT_LIMIT: usize = 20;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -33,6 +41,8 @@ pub enum Error {
     KeyRejected,
     RateLimited,
     InvalidKey,
+    InvalidLink,
+    InvalidCategory,
     InvalidQuery,
     NoMoreResults,
     InvalidAsset,
@@ -50,33 +60,37 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Cancelled => "GIF request cancelled.",
-            Self::KeyRequired => "Add a GIPHY API key to search online.",
-            Self::KeyRejected => "GIPHY rejected the API key. Add a replacement key.",
-            Self::RateLimited => "GIPHY's request limit was reached. Try again later.",
-            Self::InvalidKey => "Enter a valid GIPHY API key.",
+            Self::KeyRequired => "Add an API key for a GIF provider to search online.",
+            Self::KeyRejected => "The GIF provider rejected the API key. Add a replacement key.",
+            Self::RateLimited => "The GIF provider's request limit was reached. Try again later.",
+            Self::InvalidKey => "Enter a valid API key (letters, digits, - and _ only).",
+            Self::InvalidLink => {
+                "Only direct .gif links from GIPHY, Tenor, Gfycat, KLIPY, Gifbox or Discord are accepted."
+            }
+            Self::InvalidCategory => "Category names use 1 to 32 characters, up to 24 categories.",
             Self::InvalidQuery => "GIF searches can contain up to 50 characters.",
             Self::NoMoreResults => "No more GIFs available.",
             Self::InvalidAsset => "Invalid GIF source or image.",
             Self::TooLarge => "This GIF exceeds the download or automatic preview limit.",
             Self::Unavailable => {
-                "Could not load GIFs. Check your connection and saved GIPHY API key."
+                "Could not load GIFs. Check your connection and saved API key."
             }
             Self::Storage => "The GIF library could not be saved or read.",
             Self::KeyringLocked => "The system keyring is locked. Saved GIFs remain available.",
             Self::KeyringUnavailable => {
-                "The system keyring could not save or load the GIPHY API key."
+                "The system keyring could not save or load the GIF provider API key."
             }
             Self::InvalidAccount => "The account changed. Reopen GIFs on the intended account.",
             Self::LibraryFull => {
                 "Saved GIF metadata exceeds 4 MiB. Remove saved GIFs before adding more."
             }
             Self::MissingFile => "This saved GIF file is no longer available.",
-            Self::Busy => "The GIPHY API key is still being changed.",
+            Self::Busy => "The GIF provider API key is still being changed.",
         })
     }
 }
 impl std::error::Error for Error {}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GifAsset {
     pub url: Option<String>,
     pub path: Option<PathBuf>,
@@ -106,7 +120,7 @@ impl GifAsset {
         Some(file)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GifItem {
     pub id: String,
     pub title: String,
@@ -114,30 +128,34 @@ pub struct GifItem {
     pub preview: GifAsset,
     pub favorite: bool,
     pub recent: bool,
+    /// Provider tags, kept for searching and for suggesting favorite categories.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// User-chosen favorites category; `None` is the "Uncategorized" placeholder.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Page {
     pub items: Vec<GifItem>,
-    pub next_offset: Option<u32>,
+    /// Provider-specific continuation (offset, page number or opaque cursor).
+    pub next: Option<String>,
+    /// The provider that served this page, for attribution ("Powered by …").
+    #[serde(default)]
+    pub provider: Option<Provider>,
+    /// Served from an expired cache entry because the provider could not be reached.
+    #[serde(skip)]
+    pub stale: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub favorites: Vec<GifItem>,
     pub recents: Vec<GifItem>,
 }
-#[derive(Clone, Debug, Default)]
-pub struct Progress {
-    pub stage: String,
-    pub bytes: u64,
-    pub total: Option<u64>,
-    pub active: bool,
-    pub error: Option<String>,
-}
 #[derive(Clone)]
 pub struct Request {
     cancelled: Arc<AtomicBool>,
     changed: Arc<tokio::sync::watch::Sender<bool>>,
-    progress: Arc<Mutex<Progress>>,
     decoder: gio::Cancellable,
 }
 impl Default for Request {
@@ -151,11 +169,6 @@ impl Request {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             changed: Arc::new(changed),
-            progress: Arc::new(Mutex::new(Progress {
-                stage: "Preparing GIF".into(),
-                active: true,
-                ..Default::default()
-            })),
             decoder: gio::Cancellable::new(),
         }
     }
@@ -163,23 +176,6 @@ impl Request {
         self.cancelled.store(true, Ordering::Release);
         self.decoder.cancel();
         self.changed.send_replace(true);
-    }
-    fn update(&self, stage: &str, bytes: u64, total: Option<u64>) {
-        *self.progress.lock().unwrap() = Progress {
-            stage: stage.into(),
-            bytes,
-            total,
-            active: true,
-            error: None,
-        };
-    }
-    fn finish<T>(&self, result: &Result<T>) {
-        let mut p = self.progress.lock().unwrap();
-        p.active = false;
-        p.error = result.as_ref().err().map(ToString::to_string);
-        if result.is_ok() {
-            p.stage = "Complete".into();
-        }
     }
 }
 struct Owner {
@@ -319,11 +315,17 @@ impl Library {
         &self,
         key: &str,
         query: &str,
-        offset: u32,
+        cursor: Option<String>,
         page: Page,
     ) {
         let owner = self.owner.clone();
-        let id = hash(format!("{key}\n{query}\n{offset}").as_bytes());
+        let id = hash(
+            format!(
+                "giphy\n{key}\n{query}\n{}",
+                cursor.as_deref().unwrap_or("")
+            )
+            .as_bytes(),
+        );
         worker(move || {
             let _gate = owner.gate.lock().unwrap();
             open_db(&owner)?
@@ -345,29 +347,55 @@ impl Library {
     pub fn cancel(&self) {
         self.owner.invalidate();
     }
-    pub async fn configured(&self) -> Result<bool> {
+    /// Providers that have a saved key, in `Provider::ALL` order.
+    pub async fn configured_providers(&self) -> Result<Vec<Provider>> {
         let owner = self.owner.clone();
         executor()
             .spawn(async move {
+                let mut found = Vec::new();
+                for provider in Provider::ALL {
+                    check_owner(&owner)?;
+                    let key = crate::credentials::load_service(&owner.account, provider.service())
+                        .await
+                        .map_err(key_error)?;
+                    if key.is_some() {
+                        found.push(provider);
+                    }
+                }
                 check_owner(&owner)?;
-                let key = crate::credentials::load_service(&owner.account, SERVICE)
-                    .await
-                    .map_err(key_error)?;
-                check_owner(&owner)?;
-                Ok(key.is_some())
+                Ok(found)
             })
             .await
             .map_err(|_| Error::KeyringUnavailable)?
     }
-    pub async fn save_key(&self, value: Zeroizing<String>) -> Result<()> {
+    pub async fn configured(&self) -> Result<bool> {
+        Ok(!self.configured_providers().await?.is_empty())
+    }
+    /// The provider used for search: the saved choice when it has a key, else the first with one.
+    pub async fn active_provider(&self) -> Result<Option<Provider>> {
+        let configured = self.configured_providers().await?;
+        let owner = self.owner.clone();
+        let chosen = worker(move || {
+            let _gate = owner.gate.lock().unwrap();
+            meta_get(&open_db(&owner)?, "provider")
+        })
+        .await?
+        .and_then(|value| Provider::from_service(&value));
+        Ok(chosen
+            .filter(|provider| configured.contains(provider))
+            .or_else(|| configured.first().copied()))
+    }
+    pub async fn save_key(&self, provider: Provider, value: Zeroizing<String>) -> Result<()> {
         let key = Zeroizing::new(value.trim().to_owned());
-        if !key.is_empty() && !valid_key(&key) {
+        if !key.is_empty() && !providers::valid_key(&key) {
             return Err(Error::InvalidKey);
         }
         check_owner(&self.owner)?;
         self.owner.key_saving.store(true, Ordering::Release);
         let epoch = self.owner.bump();
         let owner = self.owner.clone();
+        let service = provider.service();
+        let removing = key.is_empty();
         executor()
             .spawn(async move {
                 let _keys = KEYS.lock().await;
@@ -377,25 +405,29 @@ impl Library {
                         return Err(Error::Cancelled);
                     }
                     if key.is_empty() {
-                        crate::credentials::remove_service(&owner.account, SERVICE)
+                        crate::credentials::remove_service(&owner.account, service)
                             .await
                             .map_err(key_error)?;
                     } else {
-                        crate::credentials::save_service(&owner.account, SERVICE, key)
+                        crate::credentials::save_service(&owner.account, service, key)
                             .await
                             .map_err(key_error)?;
                     }
                     if !owner.valid.load(Ordering::Acquire) {
-                        let _ = crate::credentials::remove_service(&owner.account, SERVICE).await;
+                        let _ = crate::credentials::remove_service(&owner.account, service).await;
                         return Err(Error::InvalidAccount);
                     }
                     let owner = owner.clone();
                     worker(move || {
                         let _gate = owner.gate.lock().unwrap();
                         check_owner(&owner)?;
-                        open_db(&owner)?
-                            .execute("DELETE FROM pages", [])
+                        let db = open_db(&owner)?;
+                        db.execute("DELETE FROM pages", [])
                             .map_err(|_| Error::Storage)?;
+                        // A newly saved key becomes the search provider.
+                        if !removing {
+                            let _ = meta_set(&db, "provider", service);
+                        }
                         Ok(())
                     })
                     .await
@@ -409,8 +441,8 @@ impl Library {
             .await
             .map_err(|_| Error::KeyringUnavailable)?
     }
-    pub async fn remove_key(&self) -> Result<()> {
-        self.save_key(Zeroizing::new(String::new())).await
+    pub async fn remove_key(&self, provider: Provider) -> Result<()> {
+        self.save_key(provider, Zeroizing::new(String::new())).await
     }
     async fn operation<
         T: Send + 'static,
@@ -419,10 +451,8 @@ impl Library {
         &self,
         request: Request,
         search: bool,
-        stage: &str,
         work: impl FnOnce(Context) -> F + Send + 'static,
     ) -> Result<T> {
-        request.update(stage, 0, None);
         let context = Context {
             owner: self.owner.clone(),
             request: request.clone(),
@@ -432,12 +462,11 @@ impl Library {
         let task=executor().spawn(async move{context.check()?;tokio::select!{biased;_=cancel.cancellation()=>{cancel.request.cancel();Err(Error::Cancelled)},result=work(context)=>result}});
         let mut guard = Abort {
             abort: task.abort_handle(),
-            request: request.clone(),
+            request,
             finished: false,
         };
         let result = task.await.unwrap_or(Err(Error::Unavailable));
         guard.finished = true;
-        request.finish(&result);
         result
     }
     pub async fn snapshot(&self) -> Result<Snapshot> {
@@ -452,11 +481,11 @@ impl Library {
     pub async fn search(
         &self,
         query: String,
-        offset: Option<u32>,
+        cursor: Option<String>,
         request: Request,
     ) -> Result<Page> {
-        self.operation(request, true, "Searching GIFs", move |context| async move {
-            search(context, query, offset.unwrap_or(0)).await
+        self.operation(request, true, move |context| async move {
+            search(context, query, cursor).await
         })
         .await
     }
@@ -464,7 +493,6 @@ impl Library {
         self.operation(
             request,
             false,
-            "Loading GIF preview",
             move |context| async move { preview(context, item).await },
         )
         .await
@@ -473,7 +501,6 @@ impl Library {
         self.operation(
             request,
             false,
-            "Downloading GIF",
             move |context| async move { asset(context, item.original, false).await },
         )
         .await
@@ -496,8 +523,53 @@ impl Library {
         remove_recent: bool,
         request: Request,
     ) -> Result<GifItem> {
-        self.operation(request, false, "Saving GIF", move |context| async move {
+        self.operation(request, false, move |context| async move {
             change_library(context, item, favorite, remove_recent).await
+        })
+        .await
+    }
+    /// Add a pasted direct `.gif` link from an allowlisted host as a favorite.
+    pub async fn add_link(&self, address: &str, request: Request) -> Result<GifItem> {
+        let url = providers::sanitize_link(address).ok_or(Error::InvalidLink)?;
+        let item = GifItem {
+            id: format!("link-{}", hash(url.as_str().as_bytes())),
+            title: url
+                .path_segments()
+                .and_then(|mut segments| segments.next_back().map(str::to_owned))
+                .map(|name| name.trim_end_matches(".gif").chars().take(64).collect())
+                .unwrap_or_default(),
+            original: GifAsset {
+                url: Some(url.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut item = item;
+        item.preview = item.original.clone();
+        self.change(item, Some(true), false, request).await
+    }
+    /// The favorite whose stored bytes equal this file, if any (used by the star on chat GIFs).
+    pub async fn favorite_for_file(&self, path: PathBuf) -> Result<Option<GifItem>> {
+        let owner = self.owner.clone();
+        worker(move || {
+            let sha = file_sha(&path)?;
+            let _gate = owner.gate.lock().unwrap();
+            check_owner(&owner)?;
+            Ok(read_snapshot(&owner)?
+                .favorites
+                .into_iter()
+                .find(|item| item.original.sha256.as_deref() == Some(sha.as_str())))
+        })
+        .await
+    }
+    /// Put a favorite into a category, or back into the placeholder with `None`.
+    pub async fn set_category(&self, item: &GifItem, category: Option<String>) -> Result<GifItem> {
+        let id = library_id(item)?;
+        let owner = self.owner.clone();
+        worker(move || {
+            let _gate = owner.gate.lock().unwrap();
+            check_owner(&owner)?;
+            set_category(&owner, &id, category)
         })
         .await
     }
@@ -507,7 +579,7 @@ impl Library {
         title: String,
         request: Request,
     ) -> Result<GifItem> {
-        self.operation(request, false, "Importing GIF", move |context| async move {
+        self.operation(request, false, move |context| async move {
             import_local(context, path, title).await
         })
         .await
@@ -527,33 +599,39 @@ fn check_owner(owner: &Owner) -> Result<()> {
         .then_some(())
         .ok_or(Error::InvalidAccount)
 }
+#[cfg(test)]
 pub fn valid_key(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    providers::valid_key(value)
 }
 pub fn valid_asset_url(address: &str) -> bool {
     asset_url(address).is_ok()
 }
 fn asset_url(address: &str) -> Result<Url> {
-    if address.contains('#') {
-        return Err(Error::InvalidAsset);
+    providers::asset_url(address).ok_or(Error::InvalidAsset)
+}
+fn file_sha(path: &Path) -> Result<String> {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Err(Error::MissingFile);
     }
-    let url = crate::link_previews::safe_url(address).map_err(|_| Error::InvalidAsset)?;
-    let host = url.host_str().ok_or(Error::InvalidAsset)?;
-    if !(host == "giphy.com"
-        || host.strip_suffix(".giphy.com").is_some_and(|prefix| {
-            !prefix.is_empty() && prefix.split('.').all(|label| !label.is_empty())
-        }))
-        || url
-            .query_pairs()
-            .any(|(key, _)| key.eq_ignore_ascii_case("api_key"))
-    {
-        return Err(Error::InvalidAsset);
+    let mut input = fs::File::open(path).map_err(|_| Error::MissingFile)?;
+    if input.metadata().map_err(|_| Error::Storage)?.len() > crate::file_share::MAX {
+        return Err(Error::TooLarge);
     }
-    Ok(url)
+    let mut sha = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
+    let mut buffer = [0; 65536];
+    let mut count = 0u64;
+    loop {
+        let n = input.read(&mut buffer).map_err(|_| Error::Storage)?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        if count > crate::file_share::MAX {
+            return Err(Error::TooLarge);
+        }
+        sha.update(&buffer[..n]).map_err(|_| Error::Storage)?;
+    }
+    Ok(hex(&sha.finish().map_err(|_| Error::Storage)?))
 }
 fn hash(bytes: &[u8]) -> String {
     hex(&openssl::sha::sha256(bytes))
@@ -597,15 +675,32 @@ fn private_dir(path: &Path) -> Result<()> {
 fn open_db(owner: &Owner) -> Result<Connection> {
     check_owner(owner)?;
     let path = owner.path.join("gifs.sqlite3");
-    let db = Connection::open(&path).map_err(|_| Error::Storage)?;
-    db.busy_timeout(Duration::from_millis(250))
-        .map_err(|_| Error::Storage)?;
+    // Runs on the GIF executor, never the UI thread: a busy database gets 5 attempts with a
+    // back-off, and then a longer busy wait for every statement on the connection.
+    let mut attempt = 0u64;
+    let db = loop {
+        let opened = Connection::open(&path).and_then(|db| {
+            db.busy_timeout(Duration::from_millis(1000))?;
+            // Taking the lock once proves the file is usable before the caller's statements run.
+            db.execute_batch("PRAGMA user_version")?;
+            Ok(db)
+        });
+        match opened {
+            Ok(db) => break db,
+            Err(e) if attempt < 4 && crate::storage::Store::transient(&e) => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(100 * attempt));
+                check_owner(owner)?;
+            }
+            Err(_) => return Err(Error::Storage),
+        }
+    };
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| Error::Storage)?;
     Ok(db)
 }
 fn init_schema(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS library(id TEXT PRIMARY KEY,body TEXT NOT NULL,favorite INTEGER NOT NULL,recent INTEGER NOT NULL,position INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,body TEXT NOT NULL,used INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY,body TEXT NOT NULL,expires INTEGER NOT NULL);").map_err(|_| Error::Storage)
+    db.execute_batch("CREATE TABLE IF NOT EXISTS library(id TEXT PRIMARY KEY,body TEXT NOT NULL,favorite INTEGER NOT NULL,recent INTEGER NOT NULL,position INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,body TEXT NOT NULL,used INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY,body TEXT NOT NULL,expires INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);").map_err(|_| Error::Storage)
 }
 fn seconds() -> i64 {
     SystemTime::now()
@@ -614,86 +709,29 @@ fn seconds() -> i64 {
         .as_secs()
         .min(i64::MAX as u64) as i64
 }
-fn number(value: Option<&serde_json::Value>) -> Option<u64> {
-    let value = value?;
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+fn meta_get(db: &Connection, key: &str) -> Result<Option<String>> {
+    db.query_row("SELECT value FROM meta WHERE key=?", [key], |row| row.get(0))
+        .optional()
+        .map_err(|_| Error::Storage)
 }
-fn parse_asset(value: &serde_json::Value) -> Option<GifAsset> {
-    let address = value.get("url")?.as_str()?;
-    let url = asset_url(address).ok()?;
-    let width = u32::try_from(number(value.get("width"))?).ok()?;
-    let height = u32::try_from(number(value.get("height"))?).ok()?;
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return None;
-    }
-    Some(GifAsset {
-        url: Some(url.to_string()),
-        path: None,
-        width,
-        height,
-        size: number(value.get("size")).unwrap_or(0),
-        sha256: None,
-    })
+fn meta_set(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )
+    .map_err(|_| Error::Storage)?;
+    Ok(())
 }
-pub fn parse_page(bytes: &[u8], trending: bool) -> Result<Page> {
-    if bytes.len() > JSON_LIMIT {
-        return Err(Error::TooLarge);
+/// Random per-install identifier some providers want for personalization; it is not derived
+/// from the account address.
+fn customer_id(owner: &Owner) -> Result<String> {
+    let db = open_db(owner)?;
+    if let Some(id) = meta_get(&db, "customer")?.filter(|id| id.len() == 32) {
+        return Ok(id);
     }
-    let response: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| Error::Unavailable)?;
-    let data = response
-        .get("data")
-        .and_then(|v| v.as_array())
-        .ok_or(Error::Unavailable)?;
-    let mut page = Page::default();
-    for gif in data.iter().take(25) {
-        let Some(id) = gif.get("id").and_then(|v| v.as_str()).filter(|id| {
-            !id.is_empty() && id.encode_utf16().count() <= 128 && !id.chars().any(char::is_control)
-        }) else {
-            continue;
-        };
-        let Some(images) = gif.get("images") else {
-            continue;
-        };
-        let Some(original) = images.get("original").and_then(parse_asset) else {
-            continue;
-        };
-        let preview = images
-            .get("fixed_width")
-            .and_then(parse_asset)
-            .unwrap_or_else(|| original.clone());
-        let title = gif
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(256)
-            .collect();
-        page.items.push(GifItem {
-            id: format!("giphy-{id}"),
-            title,
-            original,
-            preview,
-            favorite: false,
-            recent: false,
-        });
-    }
-    if let Some(pagination) = response.get("pagination") {
-        let offset = number(pagination.get("offset")).unwrap_or(0);
-        let count = number(pagination.get("count")).unwrap_or(data.len() as u64);
-        if let Some(next) = offset.checked_add(count) {
-            let total = number(pagination.get("total_count")).unwrap_or(next);
-            if !data.is_empty()
-                && next > offset
-                && next < total
-                && next <= if trending { 499 } else { 4999 }
-            {
-                page.next_offset = Some(next as u32);
-            }
-        }
-    }
-    Ok(page)
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    meta_set(&db, "customer", &id)?;
+    Ok(id)
 }
 fn library_id(item: &GifItem) -> Result<String> {
     if let Some(url) = &item.original.url {
@@ -709,7 +747,7 @@ fn library_id(item: &GifItem) -> Result<String> {
         Err(Error::InvalidAsset)
     }
 }
-fn gif_dimensions(header: &[u8]) -> Result<(u32, u32)> {
+pub(crate) fn gif_dimensions(header: &[u8]) -> Result<(u32, u32)> {
     if header.len() < 13 || !(header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
         return Err(Error::InvalidAsset);
     }
@@ -808,65 +846,70 @@ async fn provider_client(url: &Url, connect: u64, read: u64) -> Result<reqwest::
         .build()
         .map_err(|_| Error::Unavailable)
 }
-async fn search(context: Context, query: String, offset: u32) -> Result<Page> {
+async fn search(context: Context, query: String, cursor: Option<String>) -> Result<Page> {
     if query.chars().count() > 50 {
         return Err(Error::InvalidQuery);
-    }
-    if offset > if query.is_empty() { 499 } else { 4999 } {
-        return Err(Error::NoMoreResults);
     }
     if context.owner.key_saving.load(Ordering::Acquire) {
         return Err(Error::Busy);
     }
-    let key = crate::credentials::load_service(&context.owner.account, SERVICE)
+    let library = Library {
+        owner: context.owner.clone(),
+    };
+    let provider = library
+        .active_provider()
+        .await?
+        .ok_or(Error::KeyRequired)?;
+    let trending = query.is_empty();
+    if let Some(cursor) = &cursor
+        && !providers::valid_cursor(provider, trending, cursor)
+    {
+        return Err(Error::NoMoreResults);
+    }
+    let key = crate::credentials::load_service(&context.owner.account, provider.service())
         .await
         .map_err(key_error)?
         .ok_or(Error::KeyRequired)?;
-    if !valid_key(&key) {
+    if !providers::valid_key(&key) {
         return Err(Error::InvalidKey);
     }
     context.check()?;
-    let material = Zeroizing::new(format!("{}\n{query}\n{offset}", key.as_str()));
+    let material = Zeroizing::new(format!(
+        "{}\n{}\n{query}\n{}",
+        provider.service(),
+        key.as_str(),
+        cursor.as_deref().unwrap_or("")
+    ));
     let cache_id = hash(material.as_bytes());
     let owner = context.owner.clone();
     let lookup = cache_id.clone();
+    let customer = {
+        let owner = context.owner.clone();
+        worker(move || {
+            let _gate = owner.gate.lock().unwrap();
+            customer_id(&owner)
+        })
+        .await?
+    };
     let cached = worker(move || {
         let _gate = owner.gate.lock().unwrap();
-        let db = open_db(&owner)?;
-        let body = db
-            .query_row(
-                "SELECT body FROM pages WHERE id=? AND expires>?",
-                params![lookup, seconds()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|_| Error::Storage)?;
-        Ok(body.and_then(|body| serde_json::from_str::<Page>(&body).ok()))
+        cache_lookup(&open_db(&owner)?, &lookup, seconds())
     })
     .await
     .unwrap_or(None);
-    if let Some(page) = cached {
-        return decorate(context, page).await;
+    let mut stale = None;
+    match cached {
+        Some((mut page, true)) => {
+            page.provider = Some(provider);
+            return decorate(context, page).await;
+        }
+        Some((page, false)) => stale = Some(page),
+        None => {}
     }
     let _slot = SEARCHES.acquire().await.map_err(|_| Error::Unavailable)?;
     context.check()?;
-    let endpoint = if query.is_empty() {
-        "trending"
-    } else {
-        "search"
-    };
-    let mut url = Url::parse(&format!("https://api.giphy.com/v1/gifs/{endpoint}")).unwrap();
-    {
-        let mut values = url.query_pairs_mut();
-        values
-            .append_pair("api_key", &key)
-            .append_pair("limit", "25")
-            .append_pair("offset", &offset.to_string())
-            .append_pair("rating", "r");
-        if !query.is_empty() {
-            values.append_pair("q", &query);
-        }
-    }
+    let url = providers::request_url(provider, &key, &query, cursor.as_deref(), &customer)
+        .ok_or(Error::InvalidKey)?;
     let fetched = async {
         let client = provider_client(&url, 10, 15).await?;
         context.check()?;
@@ -901,25 +944,55 @@ async fn search(context: Context, query: String, offset: u32) -> Result<Page> {
                 return Err(Error::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
-            context.request.update(
-                "Searching GIFs",
-                bytes.len() as u64,
-                response.content_length(),
-            );
         }
-        parse_page(&bytes, query.is_empty())
+        providers::parse_page(provider, &bytes, trending).ok_or(Error::Unavailable)
     };
-    let page = tokio::time::timeout(Duration::from_secs(30), fetched)
+    let fetched = tokio::time::timeout(Duration::from_secs(30), fetched)
         .await
-        .map_err(|_| Error::Unavailable)??;
+        .map_err(|_| Error::Unavailable)
+        .and_then(|result| result);
+    let mut page = match fetched {
+        Ok(page) => page,
+        // Offline, rate limited or a provider outage: show what was cached, marked stale.
+        Err(Error::Unavailable | Error::RateLimited) if stale.is_some() => {
+            let mut page = stale.take().unwrap();
+            page.provider = Some(provider);
+            page.stale = true;
+            return decorate(context, page).await;
+        }
+        Err(error) => return Err(error),
+    };
+    page.provider = Some(provider);
     context.check()?;
     let owner = context.owner.clone();
     let stored = page.clone();
     let save = context.clone();
     let _=worker(move||{let _gate=owner.gate.lock().unwrap();save.check()?;let db=open_db(&owner)?;let body=serde_json::to_string(&stored).map_err(|_|Error::Storage)?;
         db.execute("INSERT INTO pages VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,expires=excluded.expires",params![cache_id,body,seconds()+CACHE_SECONDS]).map_err(|_|Error::Storage)?;
-        db.execute("DELETE FROM pages WHERE expires<=? OR id NOT IN(SELECT id FROM pages ORDER BY expires DESC,id LIMIT 64)",[seconds()]).map_err(|_|Error::Storage)?;Ok(())}).await;
+        prune_pages(&db,seconds())?;Ok(())}).await;
     decorate(context, page).await
+}
+/// `Some((page, fresh))`; entries older than the stale grace period are ignored.
+fn cache_lookup(db: &Connection, id: &str, now: i64) -> Result<Option<(Page, bool)>> {
+    let row: Option<(String, i64)> = db
+        .query_row(
+            "SELECT body,expires FROM pages WHERE id=? AND expires>?",
+            params![id, now - STALE_SECONDS],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| Error::Storage)?;
+    Ok(row.and_then(|(body, expires)| {
+        Some((serde_json::from_str::<Page>(&body).ok()?, expires > now))
+    }))
+}
+fn prune_pages(db: &Connection, now: i64) -> Result<()> {
+    db.execute(
+        "DELETE FROM pages WHERE expires<=? OR id NOT IN(SELECT id FROM pages ORDER BY expires DESC,id LIMIT ?)",
+        params![now - STALE_SECONDS, CACHE_PAGES],
+    )
+    .map_err(|_| Error::Storage)?;
+    Ok(())
 }
 async fn decorate(context: Context, mut page: Page) -> Result<Page> {
     context.check()?;
@@ -942,6 +1015,7 @@ async fn decorate(context: Context, mut page: Page) -> Result<Page> {
             {
                 item.favorite = local.favorite;
                 item.recent = local.recent;
+                item.category = local.category.clone();
                 if local.original.path.is_some() {
                     item.original = local.original.clone();
                 }
@@ -984,7 +1058,6 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
         .map_err(|_| Error::InvalidAsset)?;
     let (width, height) = gif_dimensions(&header)?;
     let mut count = 13u64;
-    let mut last = std::time::Instant::now();
     fn skip(file: &mut impl Read, length: usize, count: &mut u64) -> Result<()> {
         let mut bytes = [0; 768];
         file.read_exact(&mut bytes[..length])
@@ -996,7 +1069,6 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
         file: &mut impl Read,
         context: &Context,
         count: &mut u64,
-        last: &mut std::time::Instant,
     ) -> Result<()> {
         loop {
             context.check()?;
@@ -1008,10 +1080,6 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
                 return Ok(());
             }
             skip(file, length[0] as usize, count)?;
-            if last.elapsed() > Duration::from_millis(80) {
-                context.request.update("Checking GIF", *count, None);
-                *last = std::time::Instant::now();
-            }
         }
     }
     if header[10] & 0x80 != 0 {
@@ -1030,7 +1098,7 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
         match tag[0] {
             0x21 => {
                 skip(&mut file, 1, &mut count)?;
-                blocks(&mut file, context, &mut count, &mut last)?;
+                blocks(&mut file, context, &mut count)?;
             }
             0x2c => {
                 let mut image = [0; 9];
@@ -1065,7 +1133,7 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
                 if !(2..=8).contains(&code[0]) {
                     return Err(Error::InvalidAsset);
                 }
-                blocks(&mut file, context, &mut count, &mut last)?;
+                blocks(&mut file, context, &mut count)?;
                 frames += 1;
             }
             0x3b => {
@@ -1129,7 +1197,6 @@ fn digest_file(context: &Context, path: &Path, limit: u64) -> Result<String> {
     let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
     let mut buffer = [0; 65536];
     let mut total = 0;
-    let mut last = std::time::Instant::now();
     loop {
         context.check()?;
         let n = file.read(&mut buffer).map_err(|_| Error::Storage)?;
@@ -1141,10 +1208,6 @@ fn digest_file(context: &Context, path: &Path, limit: u64) -> Result<String> {
             return Err(Error::TooLarge);
         }
         hasher.update(&buffer[..n]).map_err(|_| Error::Storage)?;
-        if last.elapsed() > Duration::from_millis(80) {
-            context.request.update("Checking GIF", total, Some(size));
-            last = std::time::Instant::now();
-        }
     }
     if total != size {
         return Err(Error::InvalidAsset);
@@ -1160,7 +1223,6 @@ fn finish_file(
     preview: bool,
     decode: bool,
 ) -> Result<GifAsset> {
-    context.request.update("Preparing GIF", size, Some(size));
     let (width, height) = inspect(&part.0, context, decode)?;
     let dir = if preview {
         &context.owner.cache
@@ -1332,7 +1394,6 @@ async fn download(
             let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
             let mut count = 0;
             let mut complete = false;
-            let mut last = std::time::Instant::now();
             while let Some(chunk) = receive.blocking_recv() {
                 writing.check()?;
                 match chunk {
@@ -1343,18 +1404,6 @@ async fn download(
                         }
                         file.write_all(&bytes).map_err(|_| Error::Storage)?;
                         hasher.update(&bytes).map_err(|_| Error::Storage)?;
-                        if last.elapsed() > Duration::from_millis(80) {
-                            writing.request.update(
-                                if preview {
-                                    "Loading GIF preview"
-                                } else {
-                                    "Downloading GIF"
-                                },
-                                count,
-                                expected,
-                            );
-                            last = std::time::Instant::now();
-                        }
                     }
                     Chunk::Complete => {
                         complete = true;
@@ -1474,7 +1523,6 @@ fn copy_into(
     let mut sha = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
     let mut buffer = [0; 65536];
     let mut count = 0;
-    let mut last = std::time::Instant::now();
     loop {
         context.check()?;
         let n = input.read(&mut buffer).map_err(|_| Error::Storage)?;
@@ -1487,10 +1535,6 @@ fn copy_into(
         }
         output.write_all(&buffer[..n]).map_err(|_| Error::Storage)?;
         sha.update(&buffer[..n]).map_err(|_| Error::Storage)?;
-        if last.elapsed() > Duration::from_millis(80) {
-            context.request.update("Saving GIF", count, Some(size));
-            last = std::time::Instant::now();
-        }
     }
     drop(output);
     if count != size {
@@ -1541,7 +1585,7 @@ async fn import_local(context: Context, path: PathBuf, title: String) -> Result<
         preview: original.clone(),
         original,
         favorite: true,
-        recent: false,
+        ..Default::default()
     };
     let owner = context.owner.clone();
     let commit = context.clone();
@@ -1607,6 +1651,7 @@ fn update_library(
 ) -> Result<GifItem> {
     let id = library_id(&item)?;
     let db = open_db(owner)?;
+    let mut dropped = Vec::new();
     let transaction = db.unchecked_transaction().map_err(|_| Error::Storage)?;
     let flags: Option<(bool, bool, String)> = transaction
         .query_row(
@@ -1623,6 +1668,10 @@ fn update_library(
         }
         if item.preview.path.is_none() {
             item.preview = previous.preview;
+        }
+        item.category = previous.category;
+        if item.tags.is_empty() {
+            item.tags = previous.tags;
         }
         (favorite, recent)
     } else {
@@ -1658,10 +1707,133 @@ fn update_library(
         transaction
             .execute("DELETE FROM library WHERE id=?", [id])
             .map_err(|_| Error::Storage)?;
+        dropped.push(item.clone());
     }
+    dropped.extend(trim_recents(&transaction)?);
+    check_owner(owner)?;
+    transaction.commit().map_err(|_| Error::Storage)?;
+    remove_unreferenced(owner, &db, &dropped);
+    Ok(item)
+}
+/// Keep only the newest `RECENT_LIMIT` recents. Older ones that are not favorites are removed;
+/// favorites just lose their recent flag. Returns the removed items.
+fn trim_recents(transaction: &rusqlite::Transaction<'_>) -> Result<Vec<GifItem>> {
+    let mut removed = Vec::new();
+    let rows: Vec<(String, String)> = {
+        let mut query = transaction
+            .prepare("SELECT id,body FROM library WHERE recent=1 ORDER BY position DESC,id LIMIT -1 OFFSET ?")
+            .map_err(|_| Error::Storage)?;
+        query
+            .query_map([RECENT_LIMIT as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| Error::Storage)?
+            .flatten()
+            .collect()
+    };
+    for (id, body) in rows {
+        let Ok(mut old) = serde_json::from_str::<GifItem>(&body) else {
+            transaction
+                .execute("DELETE FROM library WHERE id=?", [&id])
+                .map_err(|_| Error::Storage)?;
+            continue;
+        };
+        old.recent = false;
+        if old.favorite {
+            let body = serde_json::to_string(&old).map_err(|_| Error::Storage)?;
+            transaction
+                .execute(
+                    "UPDATE library SET recent=0,body=? WHERE id=?",
+                    params![body, id],
+                )
+                .map_err(|_| Error::Storage)?;
+        } else {
+            transaction
+                .execute("DELETE FROM library WHERE id=?", [&id])
+                .map_err(|_| Error::Storage)?;
+            removed.push(old);
+        }
+    }
+    Ok(removed)
+}
+/// Delete the private files of items that left the library, unless another entry shares them
+/// (the same bytes are stored once per hash).
+fn remove_unreferenced(owner: &Owner, db: &Connection, dropped: &[GifItem]) {
+    for item in dropped {
+        for asset in [&item.original, &item.preview] {
+            let (Some(path), Some(sha)) = (&asset.path, asset.sha256.as_deref()) else {
+                continue;
+            };
+            if decode_hash(sha).is_none() || !owned_path(owner, path) {
+                continue;
+            }
+            let pattern = format!("%{sha}%");
+            // A failed lookup counts as shared: keep the file rather than risk deleting a used one.
+            let shared = db
+                .query_row(
+                    "SELECT 1 FROM library WHERE body LIKE ? LIMIT 1",
+                    [pattern],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_or(true, |found| found.is_some());
+            if !shared {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+fn set_category(owner: &Owner, id: &str, category: Option<String>) -> Result<GifItem> {
+    let category = match category {
+        Some(name) => Some(providers::clean_category(&name).ok_or(Error::InvalidCategory)?),
+        None => None,
+    };
+    let db = open_db(owner)?;
+    let transaction = db.unchecked_transaction().map_err(|_| Error::Storage)?;
+    let body: String = transaction
+        .query_row("SELECT body FROM library WHERE id=? AND favorite=1", [id], |row| row.get(0))
+        .map_err(|_| Error::Storage)?;
+    let mut item: GifItem = serde_json::from_str(&body).map_err(|_| Error::Storage)?;
+    if let Some(name) = &category {
+        let mut query = transaction
+            .prepare("SELECT body FROM library WHERE favorite=1 AND id!=?")
+            .map_err(|_| Error::Storage)?;
+        let used: std::collections::HashSet<String> = query
+            .query_map([id], |row| row.get::<_, String>(0))
+            .map_err(|_| Error::Storage)?
+            .flatten()
+            .filter_map(|body| serde_json::from_str::<GifItem>(&body).ok()?.category)
+            .collect();
+        if !used.contains(name) && used.len() >= providers::MAX_CATEGORIES {
+            return Err(Error::InvalidCategory);
+        }
+    }
+    item.category = category;
+    let body = serde_json::to_string(&item).map_err(|_| Error::Storage)?;
+    transaction
+        .execute("UPDATE library SET body=? WHERE id=?", params![body, id])
+        .map_err(|_| Error::Storage)?;
     check_owner(owner)?;
     transaction.commit().map_err(|_| Error::Storage)?;
     Ok(item)
+}
+/// A verified descriptor for a GIF file we wrote ourselves (hash, size and dimensions are read
+/// from the file), for the sandboxed animation player. Blocking: call from a worker.
+pub fn file_attachment(path: &Path) -> Result<Attachment> {
+    let sha = file_sha(path)?;
+    let mut input = fs::File::open(path).map_err(|_| Error::MissingFile)?;
+    let size = input.metadata().map_err(|_| Error::Storage)?.len();
+    let mut header = [0; 13];
+    input.read_exact(&mut header).map_err(|_| Error::InvalidAsset)?;
+    let (width, height) = gif_dimensions(&header)?;
+    GifAsset {
+        url: None,
+        path: Some(path.to_owned()),
+        width,
+        height,
+        size,
+        sha256: Some(sha),
+    }
+    .attachment()
+    .ok_or(Error::InvalidAsset)
 }
 /// Account removal. The shared credentials account purge separately removes provider secrets.
 pub async fn forget(account: &str) -> Result<()> {
@@ -1699,36 +1871,13 @@ mod tests {
         assert!(valid_key("a-valid_key"));
         assert!(!valid_key("bad key"));
         assert!(!valid_key(&"a".repeat(257)));
-        for unsafe_url in [
-            "http://media.giphy.com/a.gif",
-            "https://giphy.com.evil.org/a.gif",
-            "https://evilgiphy.com/a.gif",
-            "https://user@media.giphy.com/a.gif",
-            "https://media.giphy.com:444/a.gif",
-            "https://media.giphy.com/a.gif#key",
-            "https://media.giphy.com/a.gif?api_key=private",
-        ] {
-            assert!(!valid_asset_url(unsafe_url));
-        }
+        assert!(!valid_asset_url("http://media.giphy.com/a.gif"));
+        assert!(valid_asset_url("https://media.giphy.com/a.gif"));
         let body=br#"{"data":[{"id":"fixture","title":"GIF","images":{"original":{"url":"https://media.giphy.com/a.gif","width":"1","height":"1","size":"35"},"fixed_width":{"url":"https://media.giphy.com/b.gif","width":"1","height":"1","size":"35"}}}],"pagination":{"offset":0,"count":25,"total_count":1000}}"#;
-        let page = parse_page(body, true).unwrap();
+        let page = providers::parse_page(Provider::Giphy, body, true).unwrap();
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.next_offset, Some(25));
+        assert_eq!(page.next.as_deref(), Some("25"));
         assert_eq!(page.items[0].id, "giphy-fixture");
-        let bad = String::from_utf8(body.to_vec())
-            .unwrap()
-            .replace("media.giphy.com/a.gif", "evil.org/a.gif");
-        assert!(parse_page(bad.as_bytes(), true).unwrap().items.is_empty());
-        let last = String::from_utf8(body.to_vec())
-            .unwrap()
-            .replace("\"offset\":0", "\"offset\":499");
-        assert!(
-            parse_page(last.as_bytes(), true)
-                .unwrap()
-                .next_offset
-                .is_none()
-        );
-        assert!(parse_page(&vec![0; JSON_LIMIT + 1], false).is_err());
         let root =
             std::env::temp_dir().join(format!("monogram-gif-check-{}", uuid::Uuid::new_v4()));
         let path = root.join("data");
@@ -1791,6 +1940,228 @@ mod tests {
         assert_eq!(context.check(), Err(Error::Cancelled));
         owner.invalidate();
         assert_eq!(context.check(), Err(Error::InvalidAccount));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn scratch_owner() -> (Arc<Owner>, PathBuf) {
+        let root = std::env::temp_dir().join(format!("monogram-gif-recents-{}", uuid::Uuid::new_v4()));
+        let (path, cache) = (root.join("data"), root.join("cache"));
+        private_dir(&path).unwrap();
+        private_dir(&cache).unwrap();
+        private_dir(&path.join("originals")).unwrap();
+        let (changed, _) = tokio::sync::watch::channel(0);
+        let owner = Arc::new(Owner {
+            account: "recents@example.invalid".into(),
+            path,
+            cache,
+            gate: Mutex::new(()),
+            valid: AtomicBool::new(true),
+            key_saving: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            changed,
+        });
+        init_schema(&open_db(&owner).unwrap()).unwrap();
+        (owner, root)
+    }
+    fn remote(n: usize) -> GifItem {
+        let asset = GifAsset {
+            url: Some(format!("https://media.giphy.com/{n}.gif")),
+            width: 2,
+            height: 2,
+            ..Default::default()
+        };
+        GifItem {
+            id: format!("giphy-{n}"),
+            tags: vec!["cat".into()],
+            preview: asset.clone(),
+            original: asset,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recents_hold_twenty_and_drop_the_oldest_but_favorites_survive() {
+        let (owner, root) = scratch_owner();
+        update_library(&owner, remote(0), Some(true), false).unwrap();
+        update_library(&owner, remote(0), None, false).unwrap();
+        for n in 1..=24 {
+            update_library(&owner, remote(n), None, false).unwrap();
+        }
+        let snapshot = read_snapshot(&owner).unwrap();
+        assert_eq!(snapshot.recents.len(), RECENT_LIMIT);
+        let ids: Vec<_> = snapshot.recents.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids[0], "giphy-24", "newest first");
+        assert!(ids.contains(&"giphy-5") && !ids.contains(&"giphy-4"), "oldest dropped");
+        assert!(!ids.contains(&"giphy-0"), "a favorite that aged out is no longer a recent");
+        assert_eq!(snapshot.favorites.len(), 1);
+        assert_eq!(snapshot.favorites[0].id, "giphy-0");
+        assert!(!snapshot.favorites[0].recent);
+        assert_eq!(snapshot.favorites[0].tags, ["cat"], "tags are stored with the GIF");
+        // Re-using an old recent moves it to the front instead of growing the list.
+        update_library(&owner, remote(5), None, false).unwrap();
+        let snapshot = read_snapshot(&owner).unwrap();
+        assert_eq!(snapshot.recents.len(), RECENT_LIMIT);
+        assert_eq!(snapshot.recents[0].id, "giphy-5");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn favorites_take_one_category_and_the_placeholder_is_none() {
+        let (owner, root) = scratch_owner();
+        let item = update_library(&owner, remote(1), Some(true), false).unwrap();
+        assert_eq!(item.category, None, "uncategorized placeholder");
+        let id = library_id(&item).unwrap();
+        let moved = set_category(&owner, &id, Some("  Reactions\n".into())).unwrap();
+        assert_eq!(moved.category.as_deref(), Some("Reactions"));
+        // Toggling the favorite from a search result keeps the chosen category.
+        let again = update_library(&owner, remote(1), Some(true), false).unwrap();
+        assert_eq!(again.category.as_deref(), Some("Reactions"));
+        assert_eq!(set_category(&owner, &id, None).unwrap().category, None);
+        assert!(set_category(&owner, &id, Some("\u{7}".into())).is_err());
+        for n in 0..providers::MAX_CATEGORIES {
+            let item = update_library(&owner, remote(100 + n), Some(true), false).unwrap();
+            set_category(&owner, &library_id(&item).unwrap(), Some(format!("c{n}"))).unwrap();
+        }
+        assert_eq!(
+            set_category(&owner, &id, Some("one too many".into())).err(),
+            Some(Error::InvalidCategory),
+            "categories stay bounded"
+        );
+        assert!(set_category(&owner, &id, Some("c3".into())).is_ok(), "joining an existing one is fine");
+        // Categories only exist for favorites.
+        let recent = update_library(&owner, remote(999), None, false).unwrap();
+        assert!(set_category(&owner, &library_id(&recent).unwrap(), Some("x".into())).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const TINY: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    fn local(owner: &Owner, bytes: &[u8], n: usize) -> GifItem {
+        let sha = hash(bytes);
+        let path = owner.path.join("originals").join(format!("{sha}.gif"));
+        fs::write(&path, bytes).unwrap();
+        let asset = GifAsset {
+            url: Some(format!("https://media.giphy.com/{n}.gif")),
+            path: Some(path),
+            width: 1,
+            height: 1,
+            size: bytes.len() as u64,
+            sha256: Some(sha),
+        };
+        GifItem {
+            id: format!("giphy-{n}"),
+            preview: asset.clone(),
+            original: asset,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn links_from_other_hosts_are_refused_before_any_request() {
+        let (owner, root) = scratch_owner();
+        let library = Library { owner };
+        for bad in [
+            "https://evil.example/a.gif",
+            "http://media.giphy.com/a.gif",
+            "https://media.giphy.com/page",
+            "https://media.giphy.com/a.gif?api_key=x",
+            "javascript:alert(1)",
+        ] {
+            let result = executor().block_on(library.add_link(bad, Request::new()));
+            assert_eq!(result.err(), Some(Error::InvalidLink), "{bad}");
+        }
+        assert!(read_snapshot(&library.owner).unwrap().favorites.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_favorite_is_found_by_the_bytes_of_a_file() {
+        let (owner, root) = scratch_owner();
+        let item = local(&owner, TINY, 1);
+        update_library(&owner, item, Some(true), false).unwrap();
+        let library = Library { owner: owner.clone() };
+        let copy = root.join("received.gif");
+        fs::write(&copy, TINY).unwrap();
+        let found = executor().block_on(library.favorite_for_file(copy.clone())).unwrap();
+        assert_eq!(found.map(|i| i.id), Some("giphy-1".to_string()));
+        let mut other = TINY.to_vec();
+        other[6] = 2;
+        fs::write(&copy, &other).unwrap();
+        assert!(executor().block_on(library.favorite_for_file(copy.clone())).unwrap().is_none());
+        // Symlinks and missing files are refused rather than followed.
+        let link = root.join("link.gif");
+        std::os::unix::fs::symlink(&copy, &link).unwrap();
+        assert!(executor().block_on(library.favorite_for_file(link)).is_err());
+        assert!(executor().block_on(library.favorite_for_file(root.join("none.gif"))).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_leave_with_the_last_entry_that_uses_them() {
+        let (owner, root) = scratch_owner();
+        let kept = local(&owner, TINY, 0);
+        let kept_path = kept.original.path.clone().unwrap();
+        update_library(&owner, kept, Some(true), false).unwrap();
+        // A different entry sharing the same bytes must not lose the file when it ages out.
+        let mut twin = local(&owner, TINY, 1);
+        twin.id = "giphy-1".into();
+        update_library(&owner, twin, None, false).unwrap();
+        let mut unique = TINY.to_vec();
+        unique[6] = 3;
+        let lone = local(&owner, &unique, 2);
+        let lone_path = lone.original.path.clone().unwrap();
+        update_library(&owner, lone, None, false).unwrap();
+        for n in 10..40 {
+            update_library(&owner, remote(n), None, false).unwrap();
+        }
+        assert!(!lone_path.exists(), "unshared file of an aged-out recent is deleted");
+        assert!(kept_path.exists(), "bytes still used by a favorite are kept");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_customer_id_is_random_stable_and_not_the_account() {
+        let (owner, root) = scratch_owner();
+        let first = customer_id(&owner).unwrap();
+        assert_eq!(first, customer_id(&owner).unwrap());
+        assert_eq!(first.len(), 32);
+        assert!(!first.contains("recents"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_pages_are_fresh_then_stale_then_gone_and_the_cache_is_bounded() {
+        let (owner, root) = scratch_owner();
+        let db = open_db(&owner).unwrap();
+        let page = Page { items: vec![remote(1)], ..Default::default() };
+        let put = |id: &str, expires: i64| {
+            db.execute(
+                "INSERT OR REPLACE INTO pages VALUES(?,?,?)",
+                params![id, serde_json::to_string(&page).unwrap(), expires],
+            )
+            .unwrap();
+        };
+        let now = 1_000_000;
+        put("fresh", now + 10);
+        put("stale", now - 10);
+        put("ancient", now - STALE_SECONDS - 10);
+        assert!(cache_lookup(&db, "fresh", now).unwrap().unwrap().1);
+        let (stale, fresh) = cache_lookup(&db, "stale", now).unwrap().unwrap();
+        assert!(!fresh && stale.items.len() == 1, "expired pages remain as a fallback");
+        assert!(cache_lookup(&db, "ancient", now).unwrap().is_none());
+        assert!(cache_lookup(&db, "missing", now).unwrap().is_none());
+        db.execute("UPDATE pages SET body='not json' WHERE id='fresh'", []).unwrap();
+        assert!(cache_lookup(&db, "fresh", now).unwrap().is_none(), "corrupt entries are ignored");
+        for n in 0..100 {
+            put(&format!("p{n}"), now + 100 + n);
+        }
+        prune_pages(&db, now).unwrap();
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, CACHE_PAGES);
+        let ancient: i64 = db
+            .query_row("SELECT COUNT(*) FROM pages WHERE id='ancient'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ancient, 0);
+        drop(db);
         fs::remove_dir_all(root).unwrap();
     }
 }

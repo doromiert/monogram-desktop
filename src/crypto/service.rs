@@ -14,7 +14,7 @@ use crate::{
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, thread};
 use tokio::sync::{mpsc as channel, oneshot};
 use tokio_xmpp::minidom::Element;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Status {
     pub enabled: bool,
     pub ready: bool,
@@ -33,10 +33,11 @@ impl Default for Status {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Review {
     pub peer: String,
     pub device: u32,
+    #[serde(with = "crate::wire::key_hex")]
     pub key: [u8; 32],
     pub trust: String,
 }
@@ -91,7 +92,7 @@ impl Handle {
         events: mpsc::Sender<Envelope>,
     ) -> Self {
         let (tx, mut rx) = channel::unbounded_channel();
-        let (frames, mut incoming) = channel::channel(32);
+        let (frames, mut incoming) = channel::channel(crate::crypto::INCOMING_CAPACITY);
         let (previews, mut preview_frames) = channel::channel(150);
         let (cancel, stopped) = oneshot::channel();
         let origin = owner.clone();
@@ -231,7 +232,7 @@ impl From<pep::Error> for PreparationError {
 impl PreparationError {
     fn fallback(&self) -> bool {
         match self {
-            Self::NoDevices | Self::Crypto(Error::TrustRequired | Error::InvalidBundle(_)) => true,
+            Self::NoDevices | Self::Crypto(Error::InvalidBundle(_)) => true,
             Self::Pep(error) => error.access_denied() || error.unsupported(),
             Self::Crypto(_) => false,
         }

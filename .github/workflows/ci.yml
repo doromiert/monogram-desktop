@@ -1,0 +1,22 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install native build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl rust python pkgconf protobuf cmake ninja glib2-devel \
+            gtk4 libadwaita glycin glycin-gtk4 libclapper-gtk libultrahdr \
+            gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly \
+            gst-libav gst-plugin-gtk4 gst-plugin-dav1d libepoxy openssl sqlite \
+            protobuf-c bubblewrap
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-libomemo-c
+      - name: Clippy warning gate
+        env:
+          PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
+        run: python3 tools/clippy-warning-gate.py

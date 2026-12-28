@@ -125,14 +125,21 @@ impl Ui {
         let generation = self.generation.get();
         let page = adw::PreferencesPage::new();
         let group = adw::PreferencesGroup::builder()
-            .description("Only you and your paired devices see these details.")
+            .title("Appearance")
+            .description("Overrides this contact’s profile for you and your paired devices. Their shared profile is unchanged.")
             .build();
         let name = adw::EntryRow::builder()
             .title("Local nickname")
             .text(&value.nickname)
             .build();
         group.add(&name);
+        let reset_name = crate::widgets::icon_button("edit-undo-symbolic", "Use the contact’s profile name");
+        reset_name.set_valign(gtk::Align::Center);
+        name.add_suffix(&reset_name);
+        let nickname=name.clone();
+        reset_name.connect_clicked(move |_| nickname.set_text(""));
         let photo = adw::ActionRow::builder().title("Local picture").build();
+        photo.set_subtitle("Replaces the shared picture only for you");
         let preview = adw::Avatar::new(48, Some(&value.nickname), true);
         if let Some(texture) = self.local_contact_avatars.borrow().get(&peer) {
             preview.set_custom_image(Some(texture));
@@ -142,11 +149,13 @@ impl Ui {
         choose.set_valign(gtk::Align::Center);
         photo.add_suffix(&choose);
         let clear = crate::widgets::icon_button("edit-clear-symbolic", "Remove local picture");
+        clear.set_sensitive(value.avatar.is_some());
         clear.set_valign(gtk::Align::Center);
         photo.add_suffix(&clear);
         group.add(&photo);
         page.add(&group);
-        let notes = adw::PreferencesGroup::builder().title("Notes").build();
+        let notes = adw::PreferencesGroup::builder().title("Private Notes")
+            .description("Not sent to this contact. Synced only with your paired devices.").build();
         let text = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
             .height_request(160)
@@ -156,6 +165,7 @@ impl Ui {
             .right_margin(12)
             .build();
         text.add_css_class("card");
+        text.update_property(&[gtk::accessible::Property::Label("Private notes about this contact")]);
         text.buffer().set_text(&value.note);
         notes.add(&text);
         page.add(&notes);
@@ -164,7 +174,7 @@ impl Ui {
         let feedback = adw::PreferencesGroup::new();
         feedback.add(&status);
         page.add(&feedback);
-        let (dialog, header) = self.dialog("Local Contact Details", &page, 480, 520);
+        let (dialog, header) = self.dialog("Local Contact Details", &page, 480, 560);
         let save = gtk::Button::with_label("Save");
         save.add_css_class("suggested-action");
         header.pack_end(&save);
@@ -172,9 +182,10 @@ impl Ui {
         let temporary = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
         let selection = chosen.clone();
         let avatar = preview.clone();
-        clear.connect_clicked(move |_| {
+        clear.connect_clicked(move |button| {
             selection.borrow_mut().take();
             avatar.set_custom_image(gtk::gdk::Paintable::NONE);
+            button.set_sensitive(false);
         });
         let weak = Rc::downgrade(self);
         let selection = chosen.clone();
@@ -249,6 +260,7 @@ impl Ui {
                         pending.borrow_mut().push(path.clone());
                         selection.replace(Some(path));
                         avatar.set_custom_image(Some(&texture));
+                        clear_picture.set_sensitive(true);
                         feedback.set_text("");
                     }
                     Ok(Err(error)) => feedback.set_text(&error),
