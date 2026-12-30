@@ -95,8 +95,7 @@ Direct live messages and MAM previews accept a stanza containing both classic
 OMEMO 2 and legacy OMEMO elements, as emitted by slixmpp-omemo for mixed recipient
 devices. Routing selects OMEMO 2 without retrying legacy on authentication failure.
 Mixed PQ profiles remain unsupported. Regression tests cover worker dispatch and
-retaining ciphertext for retry. The user confirmed that this fix restored
-Fier-to-desktop reception; the automated checks do not exercise the desktop UI.
+retaining ciphertext for retry; the automated checks do not exercise the desktop UI.
 
 The package runs Rust tests, the unchanged mobile Java/JNI ratchet comparison,
 fixed payload vectors from freshly compiled mobile Java, and real GNOME Secret
