@@ -1969,7 +1969,9 @@ fn preview_metadata(
     let modern = xml.get_child("encrypted", "urn:xmpp:omemo:2").is_some();
     let classic = xml.get_child("encrypted", legacy::NS).is_some();
     let post_quantum = xml.get_child("encrypted", crate::crypto::pq::NS).is_some();
-    if u8::from(modern) + u8::from(classic) + u8::from(post_quantum) == 1 {
+    // slixmpp-omemo can include legacy for other devices alongside authenticated SCE.
+    // Prefer OMEMO 2 without retrying legacy on failure; mixed PQ remains unsupported.
+    if (!post_quantum && (modern || classic)) || (post_quantum && !modern && !classic) {
         let frame = modern::Frame {
             xml: xml.clone(),
             archive: Some((archive.0.into(), archive.1.into())),
@@ -2106,7 +2108,9 @@ fn deliver(
     let modern = xml.get_child("encrypted", "urn:xmpp:omemo:2").is_some();
     let classic = xml.get_child("encrypted", legacy::NS).is_some();
     let post_quantum = xml.get_child("encrypted", crate::crypto::pq::NS).is_some();
-    if u8::from(modern) + u8::from(classic) + u8::from(post_quantum) == 1 {
+    // Different recipient devices may need different OMEMO versions in the same stanza.
+    // Select SCE when present, rather than bypassing crypto or falling back to legacy.
+    if (!post_quantum && (modern || classic)) || (post_quantum && !modern && !classic) {
         let frame = modern::Frame {
             xml: xml.clone(),
             archive: archive.map(|(id, stamp)| (id.into(), stamp.into())),
@@ -2140,6 +2144,39 @@ async fn send(client: &mut Client, root: Element) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_omemo_live_stanzas_reach_crypto_and_preserve_retry_ciphertext() {
+        let owner = "alice@example.invalid";
+        let (network, _network) = channel::unbounded_channel();
+        let (events, received) = mpsc::channel();
+        // Keep workers offline: dispatch must retain ciphertext without accessing any keys or accounts.
+        let crypto = modern::Handle::start(owner.into(), 1, network.clone(), events.clone());
+        let legacy = legacy::service::Handle::start(owner.into(), 1, network.clone(), events.clone());
+        let pq = pq::Handle::start(owner.into(), 1, network, events.clone());
+        let xml: Element = "<message xmlns='jabber:client' from='bob@example.invalid/phone' to='alice@example.invalid' type='chat' id='mixed'><encrypted xmlns='eu.siacs.conversations.axolotl'><payload>AA==</payload></encrypted><encrypted xmlns='urn:xmpp:omemo:2'><header sid='101'><keys jid='alice@example.invalid'><key rid='202' kex='true'>AA==</key></keys></header><payload>AA==</payload></encrypted></message>".parse().unwrap();
+        deliver(&crypto, &legacy, &pq, &|event| {
+            events.send((1, owner.into(), event)).unwrap();
+        }, &xml, owner, None, false, None);
+        let (_, _, event) = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let BackendEvent::Message { message, .. } = event else { panic!("expected retryable ciphertext"); };
+        assert!(message.unavailable);
+        assert!(!message.ciphertext.is_empty(), "mixed ciphertext bypassed the crypto worker");
+        assert_eq!(message.mode(), Mode::Omemo2);
+    }
+    #[test]
+    fn mixed_omemo_archive_stanzas_are_queued_for_decryption() {
+        let owner = "alice@example.invalid";
+        let (network, _network) = channel::unbounded_channel();
+        let (events, _received) = mpsc::channel();
+        let crypto = modern::Handle::start(owner.into(), 1, network.clone(), events.clone());
+        let legacy = legacy::service::Handle::start(owner.into(), 1, network.clone(), events.clone());
+        let pq = pq::Handle::start(owner.into(), 1, network, events);
+        let rooms = crate::rooms::Rooms::new(owner.into());
+        let xml: Element = "<message xmlns='jabber:client' from='bob@example.invalid/phone' to='alice@example.invalid' type='chat'><encrypted xmlns='urn:xmpp:omemo:2'><payload>AA==</payload></encrypted><encrypted xmlns='eu.siacs.conversations.axolotl'><payload>AA==</payload></encrypted></message>".parse().unwrap();
+        let queued = preview_metadata(&rooms, &crypto, &legacy, &pq, &|_| {}, &xml, owner,
+            ("archive-1", "2026-12-30T00:00:00Z")).unwrap();
+        assert!(queued.is_some(), "mixed archived ciphertext bypassed the crypto worker");
+    }
     #[test]
     fn backend_event_kind_name_is_readable_and_excludes_payload() {
         let event = BackendEvent::History {

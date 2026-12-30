@@ -49,6 +49,9 @@ Android baseline: `ec4a3fa3e9f7167e7e4976427dee290d3bbc3e02` / 0.2.197.
 The desktop implementation is Rust with GTK 4/libadwaita; its Python predecessor
 is replaced, preserving the SQLite schema and account-specific data.
 See [LIVE_XMPP.md](LIVE_XMPP.md) for verified behavior and security limits.
+Classic OMEMO 2 live/MAM dispatch now accepts mixed legacy/OMEMO 2 stanzas from
+slixmpp-omemo, preferring SCE without a legacy retry. Routing regressions cover this,
+and the user confirmed that the fix restored Fier-to-Monogram reception.
 A form, switch or fixture is not a working server feature. "Preview" below means
 an in-memory interaction or surface; "planned" means it is still absent.
 
