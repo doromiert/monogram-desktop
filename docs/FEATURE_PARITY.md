@@ -22,6 +22,11 @@ Desktop GTK acceptance now uses a private headless Wayland compositor and native
 instead of X11 input/screenshot tools; this is test infrastructure, not an additional mobile-parity
 feature. See [TESTING.md](TESTING.md) for the input regression and remaining acceptance requirements.
 
+The [2026-12-31 emoji memory optimization](../PERF.md) shares immutable GTK
+catalog payloads across existing picker/search consumers. It changes desktop
+memory ownership only, not ordering, favorites, recents, persistence or protocol
+behavior; it adds no feature-parity claim.
+
 The [2026-11-30 performance investigation](../PERF.md) preserves existing
 protocol, crypto, media quality and history semantics. Desktop startup uses an
 indexed reference lookup and deferred, incrementally populated media panel;

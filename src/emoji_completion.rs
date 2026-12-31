@@ -5,11 +5,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
-#[derive(Clone)]
-pub struct EmojiEntry {
+/// Pickers and search results share the immutable catalog payload, including its search terms.
+pub type EmojiEntry = Arc<EmojiData>;
+
+pub struct EmojiData {
     pub id: String,
     pub text: String,
     pub name: String,
@@ -56,13 +58,13 @@ fn index() -> &'static Vec<EmojiEntry> {
                     .chain(annotations.iter().map(String::as_str))
                     .map(normalized)
                     .collect();
-                Some(EmojiEntry {
+                Some(Arc::new(EmojiData {
                     id: emoji_id(&text),
                     text,
                     name,
                     group,
                     terms,
-                })
+                }))
             })
             .collect()
     })
@@ -577,6 +579,27 @@ pub(crate) fn only_emojis(body: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[gtk::test]
+    #[ignore = "requires a private native GTK display for its emoji resource"]
+    fn emoji_catalog_sharing_clones_and_search_keep_one_payload() {
+        let entry = super::catalog_entry("🦊").expect("GTK's catalog includes fox");
+        let cloned = super::EmojiEntry::clone(entry);
+        assert_eq!(cloned.text, "🦊");
+        assert_eq!(cloned.group, 3);
+        assert!(std::ptr::eq(entry.id.as_ptr(), cloned.id.as_ptr()), "cloning copied the emoji ID");
+        assert!(std::ptr::eq(entry.text.as_ptr(), cloned.text.as_ptr()), "cloning copied the emoji text");
+        assert!(std::ptr::eq(entry.name.as_ptr(), cloned.name.as_ptr()), "cloning copied the emoji name");
+        assert!(std::ptr::eq(entry.terms.as_ptr(), cloned.terms.as_ptr()), "cloning copied the search terms");
+
+        let found = super::search("FOX");
+        assert!(found.iter().any(|entry| entry.text == "🦊"));
+        assert!(super::search("not-a-real-emoji-name-918273").is_empty());
+        for result in &found {
+            let original = super::catalog_entry(&result.text).unwrap();
+            assert!(std::ptr::eq(original.terms.as_ptr(), result.terms.as_ptr()), "search copied the search terms");
+        }
+    }
+
     #[test]
     fn most_used_first_even_over_an_exact_name() {
         // (tier, index): index 7 is an exact name, 2 and 5 and 9 are prefix matches.

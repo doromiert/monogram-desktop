@@ -1,5 +1,57 @@
 # Performance investigations
 
+## Emoji picker retained memory — 2026-12-31
+
+The picker cached deep copies of `EmojiEntry`, including every name, ID and
+search-term string, then copied them again into its row models. Search results
+and mixed built-in/custom emoji library rows also cloned this payload. Entries
+now use an `Arc<EmojiData>`: the existing process-wide GTK catalog owns the
+immutable payload and these consumers clone only a shared handle. No search,
+ordering, favorite/recent, widget, persistence or protocol behavior changes.
+
+Measurement: debug binaries built from the same working tree before/after the
+ownership change; private D-Bus/KWin virtual compositor, Cairo, glibc allocator,
+no allocation profiler. Each app gets a fresh SQLite account row with no active
+owner, so the real UI shows bundled fictional conversations without credentials
+or reconnection. Wait three seconds, open the panel with native F9 input, wait
+three seconds, close, then repeat two more open/close cycles with one-second
+waits. Read `/proc/PID/smaps_rollup` at each step. Five runs per binary alternate
+baseline/candidate order; the table uses the final closed-panel sample. All app
+instances exit normally; all final samples have zero swap.
+
+| Metric | Baseline median (range), KiB | Shared median (range), KiB |
+| --- | --- | --- |
+| Anonymous memory (primary) | 50,624 (50,476–50,716) | 47,420 (47,404–47,740) |
+| Total RSS | 175,216 (174,868–175,280) | 169,288 (169,100–169,736) |
+| Anonymous growth from unopened panel | 27,676 (27,584–27,756) | 24,272 (24,104–24,336) |
+
+| Attempt | Result | Verdict |
+| --- | --- | --- |
+| Share immutable catalog payloads | Steady anonymous memory −3,204 KiB (3.13 MiB / 6.3%); RSS −5,928 KiB (5.79 MiB), beyond run-to-run variation | Kept |
+| Measure copied binaries from `/tmp/opencode` | Inconsistent RSS: `/tmp` is tmpfs and executable pages had unequal swap residency | Invalid measurement; repeated with both binaries on disk |
+
+Unopened-panel anonymous memory increased slightly (median 22,920 → 23,148 KiB)
+from shared-entry bookkeeping. The retained saving is after catalog rows are
+built. Closing/reopening did not produce continuing growth in this fixture.
+These numbers are not a release-build, GPU or live-account memory guarantee.
+
+Reproduce with saved before/after executables on a disk-backed filesystem:
+
+```sh
+TMPDIR=/tmp/opencode HEADLESS_BACKEND=kwin GSK_RENDERER=cairo \
+  tools/headless-gtk-test.sh --command python3 tools/emoji-memory-probe.py \
+  target/emoji-memory-probe/baseline-desktop target/emoji-memory-probe/shared-desktop
+```
+
+The probe emits JSON lines in KiB; compare the five `closed-2` samples per build.
+Focused `emoji_catalog_sharing` GTK regressions failed on the old deep copies
+and pass with shared payloads. They guard payload sharing through cloning,
+search and full picker rows at six/eight columns, preserving all catalog entries,
+category sections, favorites and recents. `cargo check --all-targets` passes
+with existing warnings. The full suite and Clippy were not run for this change.
+An earlier allocation-profiled full smoke exceeded its heartbeat limit; it is
+not counted as a passing correctness or timing check.
+
 ## FLAC audio preview probe — 2026-12-19
 
 Fixture: 5-minute stereo 44.1 kHz 16-bit FLAC (pink noise plus a tone, 52 MB, the

@@ -1746,6 +1746,55 @@ mod native_regressions {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[gtk::test]
+    #[ignore = "requires a private native GTK display for its emoji resource"]
+    fn emoji_catalog_sharing_picker_rows_preserve_sections() {
+        for columns in [6, 8] {
+            for query in ["", "fox"] {
+                let favorites = vec![crate::emoji_completion::catalog_entry("🦊").unwrap().clone()];
+                let recent = ["🐱", "🦊", "not-in-the-catalog"].map(str::to_owned);
+                let (rows, anchors) = build_rows(query, true, favorites, &recent, columns);
+                let mut sections = std::collections::BTreeMap::<String, Vec<String>>::new();
+                let mut heading = "";
+                for row in &rows {
+                    match row {
+                        EmojiRow::Heading(title) => {
+                            heading = title;
+                            sections.entry(title.clone()).or_default();
+                        }
+                        EmojiRow::Items(entries, favorite) => {
+                            assert!(!entries.is_empty() && entries.len() <= columns);
+                            assert_eq!(*favorite, heading == "Favorites");
+                            for entry in entries {
+                                let original = crate::emoji_completion::catalog_entry(&entry.text).unwrap();
+                                assert!(std::ptr::eq(original.text.as_ptr(), entry.text.as_ptr()), "picker rows copied catalog text");
+                                sections.get_mut(heading).unwrap().push(entry.text.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if query.is_empty() {
+                    assert!(matches!(rows.first(), Some(EmojiRow::Quick)));
+                    assert_eq!(sections["Favorites"], ["🦊"]);
+                    assert_eq!(sections["Recent"], ["🐱", "🦊"]);
+                    assert!(sections["Animals and Nature"].iter().any(|text| text == "🦊"));
+                    let category_items = sections
+                        .iter()
+                        .filter(|(title, _)| !matches!(title.as_str(), "Favorites" | "Recent"))
+                        .flat_map(|(_, entries)| entries)
+                        .collect::<std::collections::HashSet<_>>();
+                    assert_eq!(category_items.len(), crate::emoji_completion::catalog().len(), "picker lost catalog entries");
+                    assert_eq!(anchors.len(), 11);
+                } else {
+                    assert_eq!(sections.len(), 1);
+                    assert!(sections["Search Results"].iter().any(|text| text == "🦊"));
+                    assert_eq!(anchors.keys().copied().collect::<Vec<_>>(), [-3]);
+                }
+            }
+        }
+    }
+
     fn descendants(widget: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
         let mut pending = vec![widget.clone().upcast::<gtk::Widget>()];
         let mut result = Vec::new();
