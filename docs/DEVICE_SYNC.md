@@ -79,6 +79,14 @@ waiting feedback immediately. Transfers are bounded to 128 MiB per record,
 Imports are staged and authenticated before replacement. Interrupted transfers
 retry later. Restart removes abandoned plaintext export stages from private storage.
 
+The sync core accepts at most four concurrent incoming connections, with at most
+two from one TCP source IP. Capacity is automatically returned when a handler exits,
+including on failure. Incoming TLS and pairing/authentication must finish within
+15 seconds of admission: sending occasional bytes does not extend this deadline.
+After a paired exchange authenticates, its transfers keep the existing 15-second
+idle read/write timeouts rather than the handshake's absolute deadline. These
+limits do not alter the wire format or require a peer upgrade.
+
 See the [local protocol proposal](xeps/monogram-lan-sync.md), which is not an
 assigned or accepted XMPP extension. Remaining platform gaps are tracked in
 [the parity ledger](FEATURE_PARITY.md).

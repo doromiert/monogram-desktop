@@ -1,5 +1,22 @@
 # Feature parity ledger
 
+Security hardening (2026-12-31): desktop strips invisible/direction-changing
+formatting characters from received attachment filenames, including URL-derived
+names and attachments restored from history; outgoing names use the same character
+policy. Unicode letters and emoji joiners remain intact. The LAN sync core now
+limits incoming connections to four total and two per TCP source IP, releases
+capacity on all handler exits, and enforces a 15-second absolute authentication
+deadline even when bytes keep arriving. Authenticated exchanges retain the
+existing idle I/O timeouts. Filename regressions and all 26 sync-core tests pass.
+The desktop main suite reports 1,046 passed, one unrelated runtime-guard failure
+in unchanged `src/banner_ui.rs`, and 530 ignored; the transport target reports
+1,043 passed and 516 ignored, and helper/system-dependency targets pass.
+`cargo check --all-targets` passes for desktop and sync-core. Clippy completes
+without errors (834 warnings across desktop targets, three in sync-core); the
+warning baseline was not changed. The mobile reference checkout is unavailable,
+so mobile filename behavior and deployment of the hardened sync core remain
+unverified; these changes do not establish feature parity.
+
 Desktop chat stickers now reuse the picker's lightweight artwork-only enlargement,
 not the media viewer: mouse or touch hold previews until release; ordinary click
 does not open it. Sticker-list hold-to-preview/browse remains unchanged.

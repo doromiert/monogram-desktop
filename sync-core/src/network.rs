@@ -1,4 +1,6 @@
+mod limits;
 mod numeric;
+use limits::{HANDSHAKE_TIMEOUT, HandshakeDeadline, Incoming};
 use crate::{Meta, Peer, Result, Store, constant, failure, hash, now, random, wire};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rustls::{
@@ -124,7 +126,7 @@ pub struct Mesh {
     addresses: Mutex<Vec<SocketAddr>>,
     sockets: Mutex<Vec<(u64, String, TcpStream, Option<u64>)>>,
     serial: std::sync::atomic::AtomicU64,
-    active: AtomicUsize,
+    incoming: Arc<Incoming>,
     code_attempts: AtomicUsize,
     numeric: AtomicBool,
     candidates: Mutex<BTreeMap<String, numeric::Candidate>>,
@@ -212,7 +214,7 @@ impl Mesh {
             addresses: Mutex::new(endpoints(port)),
             sockets: Mutex::new(vec![]),
             serial: std::sync::atomic::AtomicU64::new(1),
-            active: AtomicUsize::new(0),
+            incoming: Arc::new(Incoming::default()),
             code_attempts: AtomicUsize::new(0),
             numeric: AtomicBool::new(false),
             candidates: Mutex::new(BTreeMap::new()),
@@ -228,15 +230,16 @@ impl Mesh {
                 };
                 match listener.accept() {
                     Ok((stream, address)) if local(address.ip()) => {
-                        if mesh.active.fetch_add(1, Ordering::AcqRel) >= 4 {
-                            mesh.active.fetch_sub(1, Ordering::AcqRel);
-                            continue;
-                        }
-                        thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                            let _ = mesh.accept(stream, address);
-                            mesh.active.fetch_sub(1, Ordering::AcqRel);
+                        let Some(slot) = mesh.incoming.reserve(address.ip()) else { continue };
+                        let Ok(deadline) = HandshakeDeadline::new(&stream, HANDSHAKE_TIMEOUT) else { continue };
+                        let _ = thread::Builder::new().name("monogram-sync-incoming".into()).spawn(move || {
+                            let _slot = slot;
+                            if stream.set_read_timeout(Some(Duration::from_secs(15))).is_err()
+                                || stream.set_write_timeout(Some(Duration::from_secs(15))).is_err()
+                            {
+                                return;
+                            }
+                            let _ = mesh.accept(stream, address, deadline);
                         });
                     }
                     _ => {
@@ -439,7 +442,7 @@ impl Mesh {
         }
         Err(unreachable(invite.endpoints.first().map_or(45950,SocketAddr::port)))
     }
-    fn accept(&self, stream: TcpStream, address: SocketAddr) -> Result<()> {
+    fn accept(&self, stream: TcpStream, address: SocketAddr, deadline: HandshakeDeadline) -> Result<()> {
         let socket_guard = self.watch(&stream, "")?;
         let generation=self.pairing_token();
         let connection = ServerConnection::new(self.server.clone()).map_err(failure)?;
@@ -526,6 +529,9 @@ impl Mesh {
             .filter(|p| constant(&p.token, &hello.token) && p.pin == hello.pin)
             .ok_or("Device is no longer paired.")?;
         let _ = peer;
+        // Paired transfers retain idle I/O timeouts, not the pre-authentication deadline.
+        // Pair/code branches above keep their deadline through the entire handshake.
+        drop(deadline);
         let local: Vec<_> = store
             .metas()
             .into_iter()
@@ -686,6 +692,71 @@ mod tests {
             std::env::temp_dir().join(format!("monogram-sync-test-{}", uuid::Uuid::new_v4()));
         Mesh::start(Store::open(root, random(), name.into()).unwrap()).unwrap()
     }
+
+    fn incoming_socket(
+        mesh: &Arc<Mesh>,
+        timeout: Duration,
+    ) -> (StreamOwned<ClientConnection, TcpStream>, thread::JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let pin = mesh.store.lock().unwrap().pin().unwrap();
+        let stream = client(listener.local_addr().unwrap(), &pin).unwrap();
+        stream.sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, address) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        server.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let deadline = HandshakeDeadline::new(&server, timeout).unwrap();
+        let mesh = mesh.clone();
+        let worker = thread::spawn(move || mesh.accept(server, address, deadline));
+        (stream, worker)
+    }
+
+    #[test]
+    fn incoming_tls_without_a_complete_hello_cannot_outlive_authentication_deadline() {
+        use std::io::{Read, Write};
+        let mesh = node("hello-deadline");
+        let (mut stream, worker) = incoming_socket(&mesh, Duration::from_millis(300));
+        stream.write_all(&100u32.to_be_bytes()).unwrap();
+        stream.write_all(b"{").unwrap();
+        stream.flush().unwrap();
+        let start = std::time::Instant::now();
+        assert!(!matches!(stream.read(&mut [0]), Ok(1)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(worker.join().unwrap().is_err());
+        assert!(mesh.store.lock().unwrap().state.peers.is_empty());
+        mesh.stop();
+    }
+
+    #[test]
+    fn authenticated_exchange_can_continue_after_the_handshake_deadline() {
+        let mesh = node("exchange-deadline");
+        let peer = Peer {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Fixture peer".into(),
+            pin: "00".repeat(32),
+            token: "fixture-token".into(),
+            endpoint: String::new(),
+        };
+        mesh.store.lock().unwrap().state.peers.insert(peer.id.clone(), peer.clone());
+        let (mut stream, worker) = incoming_socket(&mesh, Duration::from_millis(500));
+        wire::send(&mut stream, &Hello {
+            version: 1,
+            action: "exchange".into(),
+            id: peer.id,
+            name: peer.name,
+            pin: peer.pin,
+            endpoint: 45950,
+            excluded: vec![],
+            token: peer.token,
+            manifest: vec![],
+        }).unwrap();
+        let _: Exchange = wire::read(&mut stream).unwrap();
+        thread::sleep(Duration::from_millis(700));
+        wire::send(&mut stream, &0usize).unwrap();
+        assert_eq!(wire::read::<usize>(&mut stream).unwrap(), 0);
+        assert!(worker.join().unwrap().is_ok());
+        mesh.stop();
+    }
+
     #[test]
     fn unreachable_device_reports_its_tcp_port_and_discovery_port() {
         let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();let address=listener.local_addr().unwrap();drop(listener);
