@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.6.0](https://github.com/doromiert/monogram-desktop/compare/v0.5.1...v0.6.0) (2026-12-31)
+
+
+### Features
+
+* add background service and link preview foundations ([769b2fe](https://github.com/doromiert/monogram-desktop/commit/769b2fe31d4e10c27792baa5b7c11bd33be6b373))
+* **audio:** offer Open in app when a downloaded file cannot be previewed ([af3df07](https://github.com/doromiert/monogram-desktop/commit/af3df07f34db42806e208fe28468efa7b3e8ad86))
+* **audio:** offer Open in app when a downloaded file cannot be previewed ([110b84f](https://github.com/doromiert/monogram-desktop/commit/110b84f6200f5638b3c91facc4a37ab9eccc1b6c))
+* **audio:** play FLAC in the sandboxed audio preview ([38879cb](https://github.com/doromiert/monogram-desktop/commit/38879cb9af07f7f2cd1429a04df1d2a5a9fc3122))
+* **media:** show a download card instead of a preview when media is held back ([63bf35c](https://github.com/doromiert/monogram-desktop/commit/63bf35cf3e3c232b49eb17ceb676bb8bfe71a816))
+* **media:** show a download card instead of a preview when media is held back ([2c1d3f6](https://github.com/doromiert/monogram-desktop/commit/2c1d3f6be5ce8436c35d49bbd1e31dcf8fbce7f9))
+* optional HDR build, chat groups, room reactions and fixes ([4100234](https://github.com/doromiert/monogram-desktop/commit/410023463c5895b09928bb5e0ba985bf505756da))
+* **profile:** add activity and Movim banner support ([d9b9c7a](https://github.com/doromiert/monogram-desktop/commit/d9b9c7a9e71028de3aef1d9f52c4692d5eb4fa5d))
+* **protocol:** advertise dynamic XMPP capabilities ([4b23092](https://github.com/doromiert/monogram-desktop/commit/4b230922b5d06320bb76c57ae399b4c8d8531245))
+* **send:** show a notice when encrypted sends take longer than three seconds ([8ca25db](https://github.com/doromiert/monogram-desktop/commit/8ca25db6e6e69efcc6da90492a7d3555116d181b))
+* **sticker:** add stable hold-to-preview enlargement in chats ([7758b0f](https://github.com/doromiert/monogram-desktop/commit/7758b0f2303586b5a83854883ace7bad757991fd))
+* **stories:** add persistent hub and progressive playback ([509bb5c](https://github.com/doromiert/monogram-desktop/commit/509bb5c18ee4eaccab3a41a451e2c3d2ab3e4dea))
+* **tray:** add StatusNotifierItem background menu ([0b5d65d](https://github.com/doromiert/monogram-desktop/commit/0b5d65d3d02301f0f9d9a5f32ec1039b9d286629))
+* **tray:** refine unread and mute indicators ([78f6dd7](https://github.com/doromiert/monogram-desktop/commit/78f6dd71217e88bba3cf9d39956e381aa2bbdbbf))
+
+
+### Bug Fixes
+
+* **app:** handle SIGINT through normal quit ([e49cef3](https://github.com/doromiert/monogram-desktop/commit/e49cef3141081de6bccd8fae99467fd9797aba1d))
+* **composer:** preserve edit width after send transition ([7901edc](https://github.com/doromiert/monogram-desktop/commit/7901edcc9b05993b68dab9a37c3eb1f1f90cbde5))
+* **contacts:** clarify local profile editing ([2762bd4](https://github.com/doromiert/monogram-desktop/commit/2762bd40400515dd82f175f4f31e807838fc9ee2))
+* **crypto:** decrypt mixed OMEMO 2 and legacy stanzas ([be07abf](https://github.com/doromiert/monogram-desktop/commit/be07abfbc02cbb983d6ea7d3d5dcc0df57c8d8d8))
+* **diagnostics:** label slow backend events ([493a232](https://github.com/doromiert/monogram-desktop/commit/493a232274466f24b673aa6d928f950c2ac7e399))
+* **downloads:** retry attachment downloads that fail transiently ([4b7dee8](https://github.com/doromiert/monogram-desktop/commit/4b7dee82814ffa6d433ca9fc2872e21ca423dd43))
+* **files:** sanitize invisible characters in attachment names ([a218da1](https://github.com/doromiert/monogram-desktop/commit/a218da1bfd0e966f447358ba0cdfe54463b6ba3b))
+* **gif-star:** stop clicks on the star's margin from opening the link card ([f3034b7](https://github.com/doromiert/monogram-desktop/commit/f3034b747147fc1991f8f6792b08264cab16d898))
+* **gif-star:** stop clicks on the star's margin from opening the link card ([c65a0cc](https://github.com/doromiert/monogram-desktop/commit/c65a0cc1efa67cd214ec98ed4ac6c50621dcc365))
+* **history:** recover missed archive pages after reconnect ([d280a3a](https://github.com/doromiert/monogram-desktop/commit/d280a3a2765741e25a3015aef8f72d7ac41e88dd))
+* **menu:** hide participants in direct chats ([c6bda17](https://github.com/doromiert/monogram-desktop/commit/c6bda17922e9cc9ff9b67c2dfd50054fada9d119))
+* **messages:** keep fitting URLs on one line ([73f9c31](https://github.com/doromiert/monogram-desktop/commit/73f9c31036b33df38d13bba55193205d8b4567ad))
+* resolve Clippy baseline warnings ([001ecff](https://github.com/doromiert/monogram-desktop/commit/001ecfff34c137e82a3d81bf34f8ff281981f09b))
+* **rooms:** refresh offline participant entries ([a96da19](https://github.com/doromiert/monogram-desktop/commit/a96da19f3ba9bbfa1a1fb85e4e57c8fb40ac59e4))
+* **stories:** accept timestamp-less Atom entries ([4c57e13](https://github.com/doromiert/monogram-desktop/commit/4c57e1380311f39392cf472f447601d14120aeab))
+* **style:** correct attachment button spacing and check GTK styles ([2986b05](https://github.com/doromiert/monogram-desktop/commit/2986b05abd552af4051b9c7c80c6ab342bd8a6c6))
+* **sync:** bound incoming connections and authentication time ([90e182e](https://github.com/doromiert/monogram-desktop/commit/90e182eef7d8ae2dcc8fb644d9dc29ded6ab2e27))
+* **video:** size the bubble to the video when it plays in place ([eb10eb7](https://github.com/doromiert/monogram-desktop/commit/eb10eb7dda29fccc2d965e2e70155d7a95bf235b))
+* **video:** size the bubble to the video when it plays in place ([84e3f09](https://github.com/doromiert/monogram-desktop/commit/84e3f096422565e0dbd09d80305f4c53f9bb354b))
+
+
+### Performance Improvements
+
+* **audio:** decode FLAC on its own thread in the preview helper ([8f9315f](https://github.com/doromiert/monogram-desktop/commit/8f9315fe7ee3b6e64cc690cf6b3936945754649c))
+* **emoji:** share immutable catalog entries ([6fd6f72](https://github.com/doromiert/monogram-desktop/commit/6fd6f72a5b471114da8d007c8bd8fca9d0dce1e6))
+* **omemo:** reuse established PQ sessions after bundle cache expiry ([bc15a61](https://github.com/doromiert/monogram-desktop/commit/bc15a6190357fa6aba93522e7cf02bd300981576))
+
 ## [0.5.1](https://github.com/raluvy95/monogram-desktop/compare/v0.5.0...v0.5.1) (2026-12-18)
 
 
