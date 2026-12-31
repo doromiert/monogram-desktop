@@ -7,7 +7,7 @@
 
 /// Characters that change or hide how text reads without adding anything visible. The zero-width
 /// joiner and non-joiner are kept: emoji sequences and some scripts need them.
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'

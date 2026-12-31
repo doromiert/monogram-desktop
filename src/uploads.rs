@@ -327,6 +327,7 @@ pub(crate) fn name(value: &str) -> String {
                 c
             }
         })
+        .filter(|c| !crate::text_safety::invisible(*c))
         .take_while(|c| {
             units += c.len_utf16();
             units <= 200
@@ -1560,6 +1561,9 @@ mod tests {
                 .is_some_and(|e| e == "part"))
         );
         assert_eq!(name("../file\n.txt"), ".._file_.txt");
+        assert_eq!(name("notes\u{202e}vsc.txt"), "notesvsc.txt");
+        assert_eq!(name("\u{202e}\u{2069}"), "attachment");
+        assert_eq!(name("résumé 👩\u{200d}💻.pdf"), "résumé 👩\u{200d}💻.pdf");
         assert!(name(&"🦀".repeat(101)).encode_utf16().count() <= 200);
     }
     fn input(path: &Path, plain: &[u8], cipher: Option<Crypter>) -> Input {

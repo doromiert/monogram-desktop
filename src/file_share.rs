@@ -103,7 +103,7 @@ impl Drop for Link {
     }
 }
 fn safe_name(value: &str) -> String {
-    value
+    let name: String = value
         .chars()
         .map(|c| {
             if c.is_control() || matches!(c, '/' | '\\') {
@@ -112,11 +112,18 @@ fn safe_name(value: &str) -> String {
                 c
             }
         })
-        .collect()
+        .filter(|c| !crate::text_safety::invisible(*c))
+        .collect();
+    if name.is_empty() { "attachment".into() } else { name }
+}
+fn deserialize_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map(|name| safe_name(&name))
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Attachment {
     pub wire_url: String,
+    // History and service frames must not restore pre-hardening display/save names.
+    #[serde(deserialize_with = "deserialize_name")]
     pub name: String,
     pub mime: String,
     pub size: Option<u64>,
@@ -718,6 +725,37 @@ mod tests {
         let key = changed.key();
         changed.hashes.insert("sha-256".into(), vec![1; 32]);
         assert_ne!(key, changed.key());
+    }
+    #[test]
+    fn incoming_filenames_strip_direction_controls_without_losing_unicode() {
+        for (name, expected) in [
+            ("notes\u{202e}vsc.txt", "notesvsc.txt"),
+            ("\u{2066}résumé\u{2069}.pdf", "résumé.pdf"),
+            ("العربية 👩\u{200d}💻.txt", "العربية 👩\u{200d}💻.txt"),
+            ("a\u{200b}\u{feff}b.txt", "ab.txt"),
+            ("\u{202e}\u{2069}", "attachment"),
+            ("a/b\\c\n.txt", "a_b_c_.txt"),
+        ] {
+            let mut original = Attachment::bare("https://files.example.org/opaque").unwrap();
+            original.name = name.into();
+            let mut root = Element::builder("message", CLIENT).build();
+            root.append_child(original.element());
+            let received = Attachment::incoming(&root, "", false).unwrap();
+            assert_eq!(received.name, expected);
+        }
+        let file = Attachment::bare("https://files.example.org/notes%E2%80%AEvsc.txt").unwrap();
+        assert_eq!(file.name, "notesvsc.txt", "URL-derived names use the same policy");
+    }
+
+    #[test]
+    fn restored_attachments_also_sanitize_previously_saved_filenames() {
+        let mut old = Attachment::bare("https://files.example.org/opaque").unwrap();
+        old.name = "notes\u{202e}vsc.txt".into();
+        let stored = serde_json::to_string(&old).unwrap();
+        let restored: Attachment = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.name, "notesvsc.txt");
+        assert_eq!(restored.wire_url, old.wire_url);
+        assert_eq!(restored.key(), old.key(), "sanitization must not invalidate cached files");
     }
     #[test]
     fn exposed_file_extensions_cannot_supply_private_urls() {
